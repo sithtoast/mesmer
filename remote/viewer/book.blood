@@ -1,0 +1,196 @@
+/// The list of PCs: which one is shown, and adding, naming and forgetting them. Its questions don't hold anything up,
+/// so the picture goes on behind them.
+namespace viewer
+
+/// A question in front of the window. `field` is where a name is typed.
+struct Talk { alert: Obj, session: u64, field: Option<Obj> }
+
+fn Talk.new(head: str, detail: str, buttons: Vec<str>, name: Option<str>) -> Talk needs { Sys, Cf, App, std.Unsafe } {
+    let a = App.init(App.alloc(App.alert_class()))
+    App.headline(a, text(head))
+    App.detail(a, text(detail))
+    for b in buttons { let _ = App.add_button(a, text(b)) }
+    let field: Option<Obj> = .None
+    if name is .Some(n) {
+        let f = App.init_field(App.alloc(App.field_class()), Rect { x: 0.0, y: 0.0, w: 240.0, h: 24.0 })
+        App.fill(f, text(n))
+        App.add_field(a, f)
+        // Before the window is shown, or the first key goes nowhere
+        App.arrange(a)
+        App.start_in(App.window_of(a), f)
+        field = .Some(f)
+    }
+    let app = App.shared(App.app_class())
+    App.activate(app, true)
+    Talk { alert: a, session: App.begin_talk(app, App.window_of(a)), field }
+}
+
+/// Handle what was clicked and typed. 0 while it's open, then 1 for the first button and so on.
+fn Talk.step(t: Talk) -> i64 needs { App } {
+    let r = App.go_on(App.shared(App.app_class()), t.session)
+    // -1002 means go on. 1000 is the first button.
+    if r == -1002 { 0 } else if r >= 1000 { r - 999 } else { 2 }
+}
+
+fn Talk.typed(t: Talk) -> str needs { App, Board, std.Unsafe } {
+    if t.field is .Some(f) { std.text.from_utf8_lossy(text_bytes(App.typed(f))) } else { "" }
+}
+
+fn Talk.close(t: Talk) needs { App, Cf } {
+    App.end_talk(App.shared(App.app_class()), t.session)
+    App.hide(App.window_of(t.alert), 0)
+    if t.field is .Some(f) { Cf.release(f.raw()) }
+    Cf.release(t.alert.raw())
+}
+
+@derive(Copy, Eq)
+enum Step { Rest, Calling, Comparing, Naming, Renaming, Forgetting }
+
+/// What came of a question.
+@derive(Copy, Eq)
+pub enum News { Nothing, Changed, Go(u64), Quit }
+
+/// `now` is the PC that's shown. `secret` is our key for the one that's being paired, and `met` is its key.
+pub struct Book { all: Vec<Pairing>, now: u64, talk: Option<Talk>, step: Step, mac: Option<remote.PairMac>, secret: [u8; 32], met: [u8; 32] }
+
+/// Open the list at the PC that was used last.
+pub fn Book.new(all: Vec<Pairing>) -> Book needs { std.sys.Env, std.sys.Fs } {
+    let last = std.sys.Fs.read_text(ours("last") ?? "") ?? ""
+    Book { all: all.clone(), now: which(all, last.trim()), talk: .None, step: .Rest, mac: .None, secret: [0; 32], met: [0; 32] }
+}
+
+fn which(all: Vec<Pairing>, id: str) -> u64 {
+    for i in 0..all.len() { if all[i].id() == id { return i } }
+    0
+}
+
+pub fn Book.name(b: Book) -> str { if b.now < b.all.len() { b.all[b.now].name.clone() } else { "the PC" } }
+pub fn Book.id(b: Book) -> str { if b.now < b.all.len() { b.all[b.now].id() } else { "none" } }
+pub fn Book.names(b: Book) -> Vec<str> { [p.name.clone() for p in b.all] }
+
+/// Show another PC from now on, also the next time.
+pub fn Book.turn(mut b: Book, to: u64) needs { std.sys.Env, std.sys.Fs } {
+    if to >= b.all.len() { return }
+    b.now = to
+    std.sys.write_text(ours("last") ?? return, b.id()) ?? ()
+}
+
+/// Wait for a PC that we don't know yet.
+pub fn Book.pair(mut b: Book) needs { std.sys.Random, std.sys.Stdio, std.sys.Net, Sys, Cf, App, Vault, std.Unsafe } fails { std.os.Errno } {
+    if b.talk is .Some(_) { return }
+    b.secret = remote.arr32(std.sys.Random.bytes(32)?)
+    b.mac = .Some(remote.PairMac.new(b.secret, remote.arr32(std.sys.Random.bytes(32)?), mac_name()))
+    let how = "server.exe pair ${addresses()}"
+    say("To pair, run this on the PC:  $how")
+    b.talk = .Some(Talk.new("Pair a PC", "Run this on the PC as administrator:\n\n$how\n\nThen both show a code to compare.", ["Cancel"], .None))
+    b.step = .Calling
+}
+
+/// Answer a PC that wants to pair, while that is wanted here.
+pub fn Book.hear(mut b: Book, fd: std.os.Fd, from: std.sys.SocketAddr, p: [u8]) needs { std.sys.Net } {
+    let .Some(mac) = b.mac.clone() else { return }
+    if mac.answer(p) is .Some(m) { let _ = std.sys.Net.send_to(fd, from, m) ?? 0 }
+    b.mac = .Some(mac)
+}
+
+pub fn Book.rename(mut b: Book) needs { Sys, Cf, App, std.Unsafe } {
+    if b.talk is .Some(_) || b.all.len() == 0 { return }
+    b.talk = .Some(Talk.new("Rename ${b.name()}", "The name is only for you. The PC doesn't notice.", ["Rename", "Cancel"], .Some(b.name())))
+    b.step = .Renaming
+}
+
+pub fn Book.forget(mut b: Book) needs { Sys, Cf, App, std.Unsafe } {
+    if b.talk is .Some(_) || b.all.len() == 0 { return }
+    b.talk = .Some(Talk.new("Forget ${b.name()}?", "This Mac deletes its key for that PC. To see the PC again, you have to pair it again.", ["Forget", "Cancel"], .None))
+    b.step = .Forgetting
+}
+
+pub fn Book.asks(b: Book) -> bool { b.talk is .Some(_) }
+
+fn Book.close(mut b: Book) needs { App, Cf } {
+    if b.talk is .Some(t) { t.close() }
+    b.talk = .None
+    b.step = .Rest
+}
+
+/// Go on with an open question. Call it often.
+pub fn Book.go_on(mut b: Book) -> News needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Sys, Cf, App, Board, Vault, std.Unsafe }
+    fails { AppleError, std.NotFound, std.sys.IoError } {
+    let .Some(talk) = b.talk else { return .Nothing }
+    let hit = talk.step()
+    if b.step == .Calling && b.mac is .Some(mac) && mac.done() is .Some(r) {
+        b.close()
+        b.met = r.key
+        say("Code: ${r.code}")
+        b.talk = .Some(Talk.new("Does the PC show this code?   ${r.code}", "If the code is different, another computer may be pretending to be your PC.", ["Same code", "Different"], .None))
+        b.step = .Comparing
+        return .Nothing
+    }
+    if hit == 0 { return .Nothing }
+    let (step, typed) = (b.step, talk.typed())
+    b.close()
+    if step == .Comparing && hit == 1 {
+        // Pairing again keeps the name
+        let name = "PC ${b.all.len() + 1}"
+        for p in b.all { if p.pc == b.met { name = p.name.clone() } }
+        b.talk = .Some(Talk.new("Paired. What should this PC be called?", "For example Gaming PC. You can change it later.", ["Save"], .Some(name)))
+        b.step = .Naming
+        return .Nothing
+    }
+    if step == .Calling || step == .Comparing { b.mac = .None; b.secret = [0; 32]; return if b.all.len() == 0 { .Quit } else { .Nothing } }
+    if step == .Naming {
+        b.mac = .None
+        let p = Pairing { me: b.secret, pc: b.met, name: tidy_name(typed, "PC ${b.all.len() + 1}") }
+        b.secret = [0; 32]
+        b.all = with_pc(b.all, p)
+        save(b.all)?
+        return .Go(which(b.all, p.id()))
+    }
+    if step == .Renaming && hit == 1 {
+        b.all[b.now].name = tidy_name(typed, b.name())
+        save(b.all)?
+        return .Changed
+    }
+    if step == .Forgetting && hit == 1 {
+        let left: Vec<Pairing> = []
+        for i in 0..b.all.len() { if i != b.now { left.push(b.all[i].clone()) } }
+        if left.len() == 0 { return .Nothing }
+        let id = b.id()
+        b.all = left
+        save(b.all)?
+        std.sys.Fs.remove(ours("settings-$id")?) ?? ()
+        // The file from before there was a list may hold the same key
+        std.sys.Fs.remove(ours("paired")?) ?? ()
+        return .Go(0)
+    }
+    .Nothing
+}
+
+/// Black over the picture of the PC that was left, until the next one sends its own.
+pub struct Cover { on: Obj, black: Obj, shown: bool }
+
+pub fn Cover.new(w: Window) -> Cover needs { App, Box, Cf, Sys, std.Unsafe } {
+    let black = App.init(App.alloc(Box.plain()))
+    App.back_color(black, Box.cg(Box.gray(App.color_class(), 0.0, 1.0)))
+    Cover { on: w.layer, black, shown: false }
+}
+
+pub fn Cover.show(mut c: Cover, yes: bool, w: Window) needs { App, Box } {
+    if !yes && !c.shown { return }
+    let t = App.transaction_class()
+    Box.begin(t)
+    Box.at_once(t, true)
+    if yes {
+        Box.place(c.black, App.bounds(App.view(w.window)))
+        // Below the control strip and the notices
+        if !c.shown { Box.insert(c.on, c.black, 0) }
+    } else { Box.remove(c.black) }
+    c.shown = yes
+    Box.commit(t)
+}
+
+test "the list opens at the PC that was used last" {
+    let (a, b) = (std.crypto.sha256([1]), std.crypto.sha256([2]))
+    let all: Vec<Pairing> = [Pairing { me: a, pc: a, name: "A" }, Pairing { me: a, pc: b, name: "B" }]
+    assert which(all, all[1].id()) == 1 && which(all, all[0].id()) == 0 && which(all, "") == 0
+}

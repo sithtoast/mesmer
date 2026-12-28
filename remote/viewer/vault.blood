@@ -1,6 +1,6 @@
-/// Our secret key and the paired PC's key, kept in one file that's of no use by itself. It's encrypted to
-/// a key inside the Mac's Secure Enclave, which only decrypts it after Touch ID or the Mac's password.
-/// So another program that copies the file can't connect to the PC with it.
+/// The paired PCs: a secret key of ours for each, its own key and its name, kept in one file that's of no use by
+/// itself. It's encrypted to a key inside the Mac's Secure Enclave, which only decrypts it after Touch ID or the
+/// Mac's password. So another program that copies the file can't connect to a PC with it.
 namespace viewer
 
 pub extern service Vault {
@@ -33,13 +33,85 @@ pub extern service Vault {
     @c_symbol("kSecKeyAlgorithmECIESEncryptionCofactorX963SHA256AESGCM") fn k_how() -> std.ffi.Ptr<u64>;
 }
 
-pub struct Secrets { me: [u8; 32], pc: [u8; 32] }
+/// A paired PC. `me` is our secret key for it, and `pc` is its public one.
+@derive(Eq)
+pub struct Pairing { me: [u8; 32], pc: [u8; 32], name: str }
+
+/// As many as the menus have room for.
+pub const MOST_PCS: u64 = 8
+/// Letters in a name.
+const LONGEST: u64 = 24
+
+/// What to call a PC in the names of files.
+pub fn Pairing.id(p: Pairing) -> str { remote.hex(p.pc)[0..16].clone() }
+
+/// A name as the person typed it, without what would break a list or a menu, or `other` if nothing is left.
+pub fn tidy_name(typed: str, other: str) -> str {
+    let s = ""
+    let n: u64 = 0
+    for c in typed.trim().chars() {
+        if n == LONGEST { break }
+        if c < ' ' || c == '\u{7f}' { continue }
+        std.text.push_char(mut s, c)
+        n += 1
+    }
+    let t = s.trim()
+    if t.is_empty() { other.clone() } else { t.clone() }
+}
+
+/// The list with a PC added, or in the place of an older pairing with the same PC.
+pub fn with_pc(all: Vec<Pairing>, p: Pairing) -> Vec<Pairing> {
+    let out: Vec<Pairing> = []
+    let known = false
+    for old in all { if old.pc == p.pc { out.push(p.clone()); known = true } else { out.push(old.clone()) } }
+    if !known { out.push(p.clone()) }
+    out
+}
+
+/// One line for each PC: our secret key, its key and its name.
+fn pack_pcs(all: Vec<Pairing>) -> str { std.text.join([ "${remote.hex(p.me)} ${remote.hex(p.pc)} ${p.name}" for p in all ], "\n") }
+
+/// Lists from before there could be several PCs hold just the two keys.
+fn unpack_pcs(b: [u8]) -> Vec<Pairing> fails { std.Malformed, remote.BadPacket } {
+    if b.len == 64 { return [Pairing { me: remote.arr32(b[0..32]), pc: remote.arr32(b[32..64]), name: "My PC" }] }
+    let out: Vec<Pairing> = []
+    for l in std.text.split(std.text.from_utf8_slice(b)?, "\n") {
+        // Two keys of 64 digits with a space after each
+        if l.len() < 131 { fail remote.BadPacket {} }
+        out.push(Pairing { me: remote.arr32(remote.unhex(l[0..64])?), pc: remote.arr32(remote.unhex(l[65..129])?), name: tidy_name(l[130..l.len()], "PC") })
+    }
+    out
+}
+
+test "a list of PCs survives, and so does a single one from before" {
+    let (a, b, c) = (std.crypto.sha256([1]), std.crypto.sha256([2]), std.crypto.sha256([3]))
+    let all: Vec<Pairing> = [Pairing { me: a, pc: b, name: "Gaming PC" }, Pairing { me: b, pc: c, name: "Büro 2" }]
+    try {
+        assert unpack_pcs(std.bytes.of_str(pack_pcs(all)))? == all
+        let old = a.to_vec()
+        for x in b { old.push(x) }
+        assert unpack_pcs(old)? == [Pairing { me: a, pc: b, name: "My PC" }]
+    } catch { std.Malformed { .. } | remote.BadPacket {} => assert false }
+    assert (try { let _ = unpack_pcs([1, 2, 3])?; false } catch { std.Malformed { .. } | remote.BadPacket {} => true })
+    // Pairing again with a PC replaces its keys, wherever it is in the list
+    let again = with_pc(all, Pairing { me: c, pc: b, name: "Big" })
+    assert again.len() == 2 && again[0].name == "Big" && again[0].me == c && again[1] == all[1]
+    assert with_pc(all, Pairing { me: a, pc: a, name: "VM" }).len() == 3
+    assert all[0].id() != all[1].id() && all[0].id().len() == 16
+}
+
+test "names fit into a line and a menu" {
+    assert tidy_name("  Gaming PC \n", "PC 2") == "Gaming PC" && tidy_name(" \t ", "PC 2") == "PC 2"
+    assert tidy_name("a\nb", "") == "ab" && tidy_name("ääääääääääääääääääääääääääääääääää", "").len() == 48
+}
 
 const UTF8: u32 = 0x08000100
 
-fn file() -> str needs { std.sys.Env } fails { std.NotFound } { "${std.sys.home_dir() ?? fail std.NotFound {}}/.blood-remote/paired" }
+/// A file of ours in the home folder.
+pub fn ours(name: str) -> str needs { std.sys.Env } fails { std.NotFound } { "${std.sys.home_dir() ?? fail std.NotFound {}}/.blood-remote/$name" }
 
-pub fn is_paired() -> bool needs { std.sys.Env, std.sys.Fs } fails { std.NotFound, std.sys.IoError } { std.sys.Fs.exists(file()?)? }
+/// `pcs` has the list. `paired` is from before there was one, and stays as it was, so that an older Mesmer still works.
+pub fn is_paired() -> bool needs { std.sys.Env, std.sys.Fs } fails { std.NotFound, std.sys.IoError } { std.sys.Fs.exists(ours("pcs")?)? || std.sys.Fs.exists(ours("paired")?)? }
 
 fn check(o: u64, err: u64, step: str) -> u64 needs { Vault } fails { AppleError } {
     if o == 0 { fail AppleError { step: step.clone(), status: if err != 0 { Vault.error_code(err).to_i32() } else { 0 } } }
@@ -59,8 +131,8 @@ fn wrapped_name() -> u64 needs { Sys, Vault, std.Unsafe } {
     Vault.text(0, c, UTF8)
 }
 
-/// Store the keys, locked. Needs no Touch ID, only opening does.
-pub fn save(s: Secrets) needs { std.sys.Env, std.sys.Fs, Sys, Cf, Vault, std.Unsafe } fails { AppleError, std.NotFound, std.sys.IoError } {
+/// Store the list, locked with a new key. Needs no Touch ID, only opening does.
+pub fn save(all: Vec<Pairing>) needs { std.sys.Env, std.sys.Fs, Sys, Cf, Vault, std.Unsafe } fails { AppleError, std.NotFound, std.sys.IoError } {
     let err: u64 = 0
     // 1: someone has to be there, with Touch ID or the password. 1 << 30: for using a private key.
     let rules = check(Vault.rules(0, Vault.k_unlocked().read(), 0x40000001, mut err), err, "make rules for the key")?
@@ -87,23 +159,22 @@ pub fn save(s: Secrets) needs { std.sys.Env, std.sys.Fs, Sys, Cf, Vault, std.Uns
     let wrapped = check(Vault.find(about, name), 0, "store the enclave key")?
     let public = check(Vault.public(key), 0, "read the enclave's public key")?
     defer Cf.release(public)
-    let both = std.bytes.Bytes.with_capacity(64)
-    both.push_bytes(s.me)
-    both.push_bytes(s.pc)
-    let plain = Vault.data(0, both.view_of(), 64)
+    let list = std.bytes.of_str(pack_pcs(all))
+    let plain = Vault.data(0, list, list.len().to_i64())
     defer Cf.release(plain)
     let locked = check(Vault.encrypt(public, Vault.k_how().read(), plain, mut err), err, "lock the keys")?
     defer Cf.release(locked)
-    let path = file()?
-    let dir = path[0..path.len() - 7].clone()
+    let dir = ours("")?
     // Only this user may look inside
     if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? }
-    std.sys.write_text(path, "${remote.hex(bytes_of(wrapped))}\n${remote.hex(bytes_of(locked))}\n")?
+    // In one go, so that the old list is there until the new one is complete
+    std.sys.write_text(ours("pcs.new")?, "${remote.hex(bytes_of(wrapped))}\n${remote.hex(bytes_of(locked))}\n")?
+    std.sys.Fs.rename(ours("pcs.new")?, ours("pcs")?)?
 }
 
-/// Unlock the keys. macOS asks for Touch ID or the password, and this waits for it.
-pub fn unlock() -> Secrets needs { std.sys.Env, std.sys.Fs, Sys, Cf, Vault, std.Unsafe } fails { AppleError, std.NotFound, std.sys.IoError, std.Malformed, remote.BadPacket } {
-    let lines = std.text.split(std.sys.Fs.read_text(file()?)?, "\n")
+/// Unlock the list. macOS asks for Touch ID or the password once, and this waits for it.
+pub fn unlock() -> Vec<Pairing> needs { std.sys.Env, std.sys.Fs, Sys, Cf, Vault, std.Unsafe } fails { AppleError, std.NotFound, std.sys.IoError, std.Malformed, remote.BadPacket } {
+    let lines = std.text.split(std.sys.Fs.read_text(ours(if std.sys.Fs.exists(ours("pcs")?)? { "pcs" } else { "paired" })?)?, "\n")
     if lines.len() < 2 { fail remote.BadPacket {} }
     let (w, l) = (remote.unhex(lines[0])?, remote.unhex(lines[1])?)
     let wrapped = Vault.data(0, w, w.len().to_i64())
@@ -125,9 +196,9 @@ pub fn unlock() -> Secrets needs { std.sys.Env, std.sys.Fs, Sys, Cf, Vault, std.
     defer Cf.release(key)
     let plain = check(Vault.decrypt(key, Vault.k_how().read(), locked, mut err), err, "unlock the keys")?
     defer Cf.release(plain)
-    let b = bytes_of(plain)
-    if b.len() != 64 { fail remote.BadPacket {} }
-    Secrets { me: remote.arr32(b.view_of()[0..32]), pc: remote.arr32(b.view_of()[32..64]) }
+    let all = unpack_pcs(bytes_of(plain))?
+    if all.len() == 0 { fail remote.BadPacket {} }
+    all
 }
 
 /// This Mac's name on the local network, so the PC can find it if its address changes.

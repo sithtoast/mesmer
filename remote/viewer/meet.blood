@@ -1,4 +1,4 @@
-/// Pairing on the Mac: wait for the PC to ask, then let the person compare the codes.
+/// Where a PC finds this Mac.
 namespace viewer
 
 /// Whether an address is one of Tailscale's, 100.64.0.0 to 100.127.255.255.
@@ -14,44 +14,4 @@ pub fn addresses() -> str needs { std.sys.Net } {
     }
     for t in last { out.push(t.clone()) }
     std.text.join(out, " ")
-}
-
-/// The new keys once the person has confirmed, or nothing if they closed the window or said no.
-pub fn meet(fd: std.os.Fd) -> Option<Secrets>
-    needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.Unsafe, Sys, Cf, Gpu, App, Input, Queue, Vault }
-    fails { AppleError, std.os.Errno, std.NotFound, std.sys.IoError } {
-    let secret = remote.arr32(std.sys.Random.bytes(32)?)
-    let p = remote.PairMac.new(secret, remote.arr32(std.sys.Random.bytes(32)?), mac_name())
-    let pool = Gpu.pool_push()
-    defer Gpu.pool_pop(pool)
-    let how = "To pair, run this on the PC:  server.exe pair ${addresses()}"
-    let win = open_window(how)?
-    defer win.hide()
-    say(how)
-    let hands = Hands.new()
-    let out = remote.InputOut.new()
-    let grip = Grip.new()
-    let packet = std.bytes.Bytes.with_capacity(2048)
-    let since: f64 = 0.0
-    loop {
-        if !win.pump(mut hands, mut out, mut grip) { return .None }
-        packet.clear()
-        let from = std.sys.Net.recv_from(fd, mut packet, 2048) ?? {
-            // Stay a moment after the last message, in case the PC missed our answer
-            if since > 0.0 && Sys.now() > since + 0.6 { break }
-            let _ = Sys.poll(0, 0, 5)
-            continue
-        }
-        if from.len > 0 && p.answer(packet.view_of()) is .Some(m) {
-            let _ = std.sys.Net.send_to(fd, from.addr, m) ?? 0
-            if p.done() is .Some(_) { since = Sys.now() }
-        }
-    }
-    let .Some(r) = p.done() else { return .None }
-    say("Code: ${r.code}")
-    let same = ask("Does the PC show this code?   ${r.code}", "If the code is different, another computer may be pretending to be your PC.", "Same code", "Different")
-    if !same { return .None }
-    let s = Secrets { me: secret, pc: r.key }
-    save(s)?
-    .Some(s)
 }

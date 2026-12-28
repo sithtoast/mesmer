@@ -453,7 +453,7 @@ Decoding with [angiogram](https://github.com/sithtoast/angiogram) instead of our
 
 - **Now:** it's on from the start, ignores a pointer that flashes up for less than 50 ms, hides the Mac's pointer completely, and says once how to get the mouse back. Only the Mac app changed.
 - **Tested** with a stand-in game that hides and recenters its pointer and reads raw movement. With Game Mode off it got no movement at all, only positions. With it on, 1440 of 1440 units arrived, and clicks landed where they should.
-- **Open:** in 1 of 20 runs, right after a quick reconnect, the PC got no input for the whole connection while the picture was fine. It didn't happen again, and the cause is unknown.
+- **Solved, lost input after a quick restart:** the PC sometimes got no input for the whole connection while the picture was fine. The connection wasn't at fault: in 63 quick reconnects every key and move arrived. When one Mesmer had just closed, macOS gave the keyboard to the app behind it a moment after the new one got it (2 of 38 restarts), and only a click brought it back. Mesmer now asks for it back once in its first 2 seconds, unless someone clicked elsewhere.
 - **Unknown:** whether Fortnite's anti-cheat accepts movement from us.
 
 **Game controllers. Built and tested in the VM on 26 December 2026. Not yet tried with a real controller, a game, or the real PC.**
@@ -510,6 +510,16 @@ So there's a fourth way: light in HDR's range of colors, where nothing is below 
 
 - **Tested in the VM:** Direct2D's part, to within 1 of 1023, also with plain white at 240 nits. The VM's card can't do the rest.
 - **Works on the real PC:** the new way gets all the test colors right, to within 1 of 1023, and the server uses it. The control strip says "Showing HDR". AMD's encoder takes 3.2 ms per picture for HDR in HEVC (middle, 1920x1200), and 4.6 ms for plain color in H.264.
+
+#### Several PCs
+
+Built on 28 December 2026. Only the Mac app changed.
+
+- **One list, one Touch ID.** `pcs` holds a key pair and a name for each PC, locked by one key in the Secure Enclave. A new key locks it each time it changes, so adding a PC needs no further Touch ID. The older file `paired` is read if there's no list yet, and is only deleted when you forget a PC.
+- **PCs can't mix.** Each has its own secret on the Mac. Only the chosen PC's call fits the keys in use, and the others go on calling without an answer.
+- **Questions don't stop the picture.** Pairing, naming and forgetting run beside the connection, so the PC you see stays connected.
+- **Tested** with the VM and a pretend PC in it: 15 switches took 0.1 to 0.7 seconds, and both PCs got input every time. Also taking over a pairing made by the old version, a first start, cancelling, renaming, forgetting, and waiting for a PC that's off.
+- **Not tested:** two real PCs with somebody signed in, and Touch ID on a list with more than one PC. The test key asks for no fingerprint, and everything else about it is the same.
 
 ## Security
 

@@ -16,11 +16,20 @@ That copies it to `C:\Program Files\Blood Remote` and starts it as a service, no
 
 ## Pair, once
 
-1. Open **Mesmer** on the Mac. Its title bar shows what to run on the PC.
+1. Open **Mesmer** on the Mac. It shows what to run on the PC.
 2. Run that on the PC, in the same administrator window, such as `.\server.exe pair 192.168.1.20`. If the Mac has several addresses, it lists them all.
 3. Both show a 6-digit code. If they're the same, say yes on both.
+4. Give the PC a name, such as "Gaming PC". Only your Mac uses it.
 
-To pair with another PC, run `"out/Mesmer.app/Contents/MacOS/viewer" pair`. The Mac remembers one PC at a time.
+## Several PCs
+
+The Mac remembers up to 8 PCs. You see one at a time, and one Touch ID when you open Mesmer is enough for all of them.
+
+- **To add one,** install the server on it, choose **PC > Pair Another PC** and follow the steps above.
+- **To switch,** choose a PC in the **PC** menu or under the monitor icon in the control strip. The PC you leave gets its resolution and windows back, as if you had closed Mesmer. If the other one is off, Mesmer waits for it, and you can switch back meanwhile.
+- **Each PC has its own settings,** such as resolution, windows, sound and HDR. Mesmer opens the PC you used last.
+- **Rename** or **forget** the PC you see in the same menu. A PC you paired before there was a list is called "My PC" at first.
+- **If the list can't be opened,** run `"out/Mesmer.app/Contents/MacOS/viewer" pair` to start a new one.
 
 ## More than one address
 
@@ -48,7 +57,7 @@ At the bottom left of the picture is a strip like the one in Mac OS 9. Each icon
 
 | Icon | Shows | Menu |
 |---|---|---|
-| Monitor | A green light while connected, a red one if not | The PC's version, close Mesmer |
+| Monitor | A green light while connected, a red one if not | Your PCs, the PC's version, close Mesmer |
 | Bars | Pictures a second. 0 means that nothing moves on the PC | What the PC draws and sends, and how long encoding and the network take |
 | Frame | | Resolution |
 | Sun | Bright while you see HDR | HDR on or off, and why you don't see it |
@@ -62,7 +71,7 @@ At the bottom left of the picture is a strip like the one in Mac OS 9. Each icon
 
 ## Resolution
 
-The **Resolution** menu at the top of the Mac's screen has three kinds of choices. The Mac remembers yours.
+The **Resolution** menu at the top of the Mac's screen has three kinds of choices. The Mac remembers yours for each PC.
 
 - **The PC's Own** changes nothing on the PC.
 - **Match This Mac** switches the PC to the closest resolution it has, so text is easier to read. In full screen, black bars remain if the PC has none of the Mac's shape.

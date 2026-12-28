@@ -8,6 +8,19 @@ fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
 /// uses the first answer it gets, so `pending` has the latest few.
 struct Door { me: [u8; 32], peer: [u8; 32], session: remote.Session, live: bool, pending: Vec<remote.Session>, pc: std.sys.SocketAddr, heard: f64, fresh: bool }
 
+/// `me` and `peer` are the keys for the PC that's shown. Any other PC that calls is left waiting.
+fn Door.new() -> Door {
+    Door { me: [0; 32], peer: [0; 32], session: remote.Session.unused(), live: false, pending: [], pc: std.sys.SocketAddr.unspecified(0), heard: 0.0, fresh: false }
+}
+
+/// Say goodbye to this PC, and wait for the call of another one. If the goodbyes get lost, it notices by itself.
+fn Door.turn(mut d: Door, fd: std.os.Fd, to: Pairing) needs { std.sys.Net } fails { remote.BadPacket } {
+    for _ in 0..3 { d.send(fd, [remote.MSG_BYE])? }
+    d = Door.new()
+    d.me = to.me
+    d.peer = to.pc
+}
+
 fn Door.send(mut d: Door, fd: std.os.Fd, m: [u8]) needs { std.sys.Net } fails { remote.BadPacket } {
     if !d.live { return }
     let p = d.session.seal(m)?
@@ -17,6 +30,8 @@ fn Door.send(mut d: Door, fd: std.os.Fd, m: [u8]) needs { std.sys.Net } fails { 
 /// Read one packet. Returns its message, or nothing for a hello.
 fn Door.handle(mut d: Door, fd: std.os.Fd, from: std.sys.SocketAddr, p: [u8]) -> Vec<u8>
     needs { std.sys.Net, std.sys.Random, Sys } fails { remote.BadPacket, std.os.Errno } {
+    // Without a pairing the keys are all zeros, which anyone could know
+    if d.peer == [0; 32] { fail remote.BadPacket {} }
     if p[0] == remote.HELLO {
         let e = remote.arr32(std.sys.Random.bytes(32)?)
         let (h, _) = remote.read_hello(d.me, e, d.peer, std.bytes.of_str(remote.VERSION), p[1..p.len])?
@@ -256,6 +271,8 @@ test "a game that keeps the mouse is mentioned once" {
     assert r.notice(40.0) is .None
 }
 
+fn Pointer.new() -> Pointer { Pointer { join: remote.ShapeJoin.new(), known: [], id: 0, shows: true, from_w: 0, drawn: (0, true, 0), asked: 0.0, hidden: 0.0 } }
+
 fn Pointer.find(p: Pointer, id: u64) -> Option<remote.Shape> {
     for (have, shape) in p.known { if have == id { return .Some(shape.clone()) } }
     .None
@@ -279,6 +296,9 @@ fn Pointer.show(mut p: Pointer, mut win: Window) needs { Sys, Cf, App, Input, st
     p.drawn = now
     win.set_pointer(if p.shows { shape } else { .None }, p.from_w)
 }
+
+/// The window's title until a PC calls.
+fn waiting(name: str) -> str needs { std.sys.Net } { "Waiting for $name. This Mac is at ${addresses()}" }
 
 /// What to say if the PC doesn't run the same release. `pc` is its version, or nothing if it never answered.
 fn mismatch(pc: Option<str>) -> Option<(str, str)> {
@@ -305,15 +325,25 @@ test "only another release is worth a word" {
 @derive(Copy)
 struct Shown { buffer: Obj, drawn: u64, pc: u64 }
 
-/// Show the stream until the window closes, or for `seconds` if that isn't 0.
+/// Show the stream until the window closes, or for `seconds` if that isn't 0. `pair` is whether to begin with pairing.
 ///
 /// `lose` throws away that many of every 1000 packets, to test recovery.
-fn watch(mut d: Door, fd: std.os.Fd, seconds: u64, lose: u64)
-    needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.Unsafe, Sys, Cf, Vt, Gpu, App, Input, Queue, Menu, Board, Box, Audio, Image, Play, Art } fails { AppleError, remote.BadPacket } {
+fn watch(mut book: Book, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.Unsafe, Sys, Cf, Vt, Gpu, App, Input, Queue, Vault, Menu, Board, Box, Audio, Image, Play, Art }
+    fails { AppleError, std.NotFound, std.sys.IoError, std.os.Errno, remote.BadPacket } {
     let first = Gpu.pool_push()
-    let win = open_window("Waiting for the PC. This Mac is at ${addresses()}")?
+    let win = open_window("Mesmer")?
     let menus = open_menus(win)
-    let choice = load_choice()
+    let d = Door.new()
+    let choice = load_choice(book.id())
+    // Another PC is shown as soon as this has its number. The last one is opened the same way.
+    let next: Option<u64> = if book.all.len() > 0 { .Some(book.now) } else { .None }
+    if next is .None { win.set_title("Pairing with a PC") }
+    if pair { book.pair()? }
+    menus.list(book.names(), book.now)
+    // When the wait for this PC began, and whether the window kept the keyboard after it opened
+    let turned = Sys.now()
+    let (had_keys, settled) = (false, false)
     // Whether a game gets the mouse whenever the PC hides its pointer
     let game = true
     menus.mark(choice, game)
@@ -369,16 +399,52 @@ fn watch(mut d: Door, fd: std.os.Fd, seconds: u64, lose: u64)
     tidy(clipboard.paths())
     let box = NoticeBox.new(win)
     let strip = Strip.new(win)
+    let cover = Cover.new(win)
     let noticed: f64 = 0.0
     let gather: u8 = 0
     let (wished, looked, chosen): (f64, f64, f64) = (0.0, 0.0, Sys.now())
-    let pointer = Pointer { join: remote.ShapeJoin.new(), known: [], id: 0, shows: true, from_w: 0, drawn: (0, true, 0), asked: 0.0, hidden: 0.0 }
+    let pointer = Pointer.new()
     let referee = Referee { said: .None, said_at: 0.0, moving: 0.0, told: false }
     loop {
         let pool = Gpu.pool_push()
         defer Gpu.pool_pop(pool)
-        let open = win.pump(mut hands, mut out, mut strip.grip)
+        let open = if book.asks() { win.rest(mut hands) } else { win.pump(mut hands, mut out, mut strip.grip) }
         let t = Sys.now()
+        match book.go_on()? {
+            .Quit => { say("Not paired."); break }
+            .Go(i) => next = .Some(i)
+            .Changed => { menus.list(book.names(), book.now); if !d.live { win.set_title(waiting(book.name())) } }
+            .Nothing => {}
+        }
+        // When another Mesmer has just closed, macOS may give the keyboard to the app behind it, a moment after we got
+        // it. Then nothing would reach the PC until a click. Ask for it back, once, unless someone chose that.
+        if !settled {
+            if t > turned + 2.0 { settled = true }
+            if win.has_keys() { had_keys = true } else if had_keys && !book.asks() { settled = true; if untouched(t - turned) { win.front() } }
+        }
+        if next is .Some(to) {
+            next = .None
+            win.capture(false, mut hands)
+            files.stop(t)
+            book.turn(to)
+            d.turn(fd, book.all[book.now])?
+            choice = choice.moving_to(load_choice(book.id()))
+            choice.store(book.id())
+            menus.list(book.names(), book.now)
+            menus.mark(choice, game)
+            strip.grip.shut()
+            win.set_title(waiting(book.name()))
+            if img != 0 { Cf.release(img); img = 0 }
+            info = remote.FrameInfo { id: 0, key: false, hdr: false, w: 0, h: 0, at: 0, capture: 0, convert: 0, encode: 0 }
+            overdue = 0
+            glow = remote.Glow { on: false, peak: 400 }
+            pointer = Pointer.new()
+            gather = 0
+            compared = false
+            turned = t
+            chosen = t
+            cover.show(true, win)
+        }
         // The PC lets go of everything after a silence like this. The next key brings Shift and so on back.
         if t > d.heard + 1.5 { hands.let_go() }
         for e in hands.take() { if d.live { out.push(e) } }
@@ -389,6 +455,10 @@ fn watch(mut d: Door, fd: std.os.Fd, seconds: u64, lose: u64)
                 game = !game
                 if game { referee.say("Game Mode is on", "Games get the mouse when they hide the pointer", t) } else { referee.say("Game Mode is off", "Control-Option-Command-G turns it on again", t) }
             }
+            if win.picked >= PCS && win.picked < PCS + book.all.len().to_i64() && win.picked != PCS + book.now.to_i64() { next = .Some((win.picked - PCS).to_u64()) }
+            if win.picked == PAIR { if book.all.len() < MOST_PCS { book.pair()? } else { referee.say("There's no room for another PC", "Forget one of them first", t) } }
+            if win.picked == RENAME { book.rename() }
+            if win.picked == FORGET { if book.all.len() > 1 { book.forget() } else { referee.say("This is the only PC", "Pair another one before you forget it", t) } }
             if win.picked == FETCH { files.fetch(t) }
             if win.picked == HALT { files.stop(t) }
             if win.picked == PAD_TEST { pad_test = if pad_test == 255 { 1 } else { pad_test + 1 } }
@@ -408,7 +478,7 @@ fn watch(mut d: Door, fd: std.os.Fd, seconds: u64, lose: u64)
             win.picked = 0
             menus.mark(choice, game)
             chosen = t
-            choice.store()
+            choice.store(book.id())
             wished = 0.0
             if choice.share && !shared { clipboard.start() }
             if !choice.share { files.stop(t) }
@@ -448,7 +518,7 @@ fn watch(mut d: Door, fd: std.os.Fd, seconds: u64, lose: u64)
         if seconds > 0 && start > 0.0 && t > start + seconds.to_f64() { break }
         if d.live && t > d.heard + 5.0 {
             d.live = false
-            win.set_title("Lost the PC. Waiting for it to call again")
+            win.set_title("Lost ${book.name()}. Waiting for it to call again")
         }
         if d.live && t > pinged + 0.2 {
             pinged = t
@@ -481,9 +551,9 @@ fn watch(mut d: Door, fd: std.os.Fd, seconds: u64, lose: u64)
             let seen = choice
             if win.captured { seen.open = false }
             strip.show(Facts { choice: seen, live: d.live, about: about_pc(pc_version, d.live), fps: stats.fps, drawn, sent, encode: stats.encode, network: stats.network,
-                shining: d.live && info.hdr, can_glow: win.can_glow(), lit: glow.on, game, pad: gamepad.name.clone() }, choice.strip, win)
+                shining: d.live && info.hdr, can_glow: win.can_glow(), lit: glow.on, game, pad: gamepad.name.clone(), pcs: book.names(), now: book.now }, choice.strip, win)
         }
-        if t > noticed + 0.1 { noticed = t; let n = files.notice(t); if n is .None { n = referee.notice(t) }; box.show(if n is .None { gamepad.notice(t) } else { n }, win) }
+        if t > noticed + 0.1 { noticed = t; let n = files.notice(t); if n is .None { n = referee.notice(t) }; if n is .None && cover.shown && t > turned + 1.0 { n = .Some(Notice { head: "Waiting for ${book.name()}", more: "It calls this Mac by itself once it runs", part: -1.0 }) }; box.show(if n is .None { gamepad.notice(t) } else { n }, win) }
 
         let _ = Sys.poll(wait, 1, if img != 0 { 1 } else { 2 })
         for _ in 0..4096 {
@@ -492,7 +562,7 @@ fn watch(mut d: Door, fd: std.os.Fd, seconds: u64, lose: u64)
             if from.len == 0 { continue }
             dice = (dice * 1103515245 + 12345) % 2147483648
             if lose > 0 && dice / 65536 % 1000 < lose { continue }
-            let m = d.handle(fd, from.addr, packet.view_of()) ?? continue
+            let m = d.handle(fd, from.addr, packet.view_of()) ?? { book.hear(fd, from.addr, packet.view_of()); continue }
             if d.fresh {
                 d.fresh = false
                 lost += asm.lost
@@ -599,6 +669,7 @@ fn watch(mut d: Door, fd: std.os.Fd, seconds: u64, lose: u64)
                 pace.timed(times[2], times[3], times[6])
             }
         }
+        cover.show(false, win)
         stats.frames += 1
         Cf.release(img)
         img = 0
@@ -632,13 +703,19 @@ fn run(args: Vec<str>) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Net, std.Unsafe, Sys, Cf, Vt, Gpu, App, Input, Queue, Vault, Menu, Board, Box, Audio, Image, Play, Art }
     fails { AppleError, std.NotFound, std.sys.IoError, std.os.Errno, std.Malformed, remote.BadPacket } {
     if args.len() > 0 && args[0] == "pads" { list_pads(); return 0 }
-    let pairing = (args.len() > 0 && args[0] == "pair") || !is_paired()?
+    let paired = is_paired()?
+    let pairing = !paired || (args.len() > 0 && args[0] == "pair")
     let seconds = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 0 } else { 0 }
     // Nothing is received, let alone answered, before the person at the Mac has been recognized
-    let keys: Option<Secrets> = if pairing { .None } else {
-        try { Option.Some(unlock()?) } catch {
+    let all: Vec<Pairing> = if !paired { [] } else {
+        try { unlock()? } catch {
             // -128: they chose Cancel, or it wasn't them
-            AppleError { step, status } => { say("Not unlocked: could not $step ($status)"); return 1 }
+            AppleError { step, status } => {
+                say("Not unlocked: could not $step ($status)")
+                if !pairing || status == -128 || !start_over() { return 1 }
+                []
+            }
+            std.Malformed { .. } | remote.BadPacket {} => if pairing && start_over() { [] } else { fail remote.BadPacket {} }
             _ => ?
         }
     }
@@ -648,12 +725,15 @@ fn run(args: Vec<str>) -> u8
     // Room for a burst: a complete picture arrives as hundreds of packets at once
     let room: i32 = 4194304
     let _ = Sys.set_option(fd.borrow().raw_fd(), 0xffff, 0x1002, mut room, 4)
-    if keys is .None { keys = meet(fd)? }
-    let .Some(k) = keys else { say("Not paired."); return 1 }
-    let d = Door { me: k.me, peer: k.pc, session: remote.Session.unused(), live: false, pending: [], pc: std.sys.SocketAddr.unspecified(0), heard: 0.0, fresh: false }
+    let book = Book.new(all)
     let lose = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
-    watch(mut d, fd, seconds, lose)?
+    watch(mut book, fd, seconds, lose, pairing)?
     0
+}
+
+/// Asked only by `viewer pair`, when the list can't be opened. A new one replaces it once a PC is paired.
+fn start_over() -> bool needs { Sys, Cf, Gpu, App, std.Unsafe } {
+    ask("The list of PCs can't be opened", "You can start a new one. All your PCs then have to be paired again.", "Start a new list", "Cancel")
 }
 
 /// Opened by double-clicking, there is no terminal to print to.

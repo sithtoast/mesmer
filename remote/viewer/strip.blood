@@ -68,7 +68,9 @@ const PARTS: u64 = 8
 /// screen can show it, and `lit` whether the PC's is in it.
 @derive(Eq)
 pub struct Facts { choice: Choice, live: bool, about: str, fps: u64, drawn: u64, sent: u64, encode: u64, network: u64,
-    shining: bool, can_glow: bool, lit: bool, game: bool, pad: str }
+    shining: bool, can_glow: bool, lit: bool, game: bool, pad: str,
+    /// The names of the PCs, and which one this is.
+    pcs: Vec<str>, now: u64 }
 
 /// One part's picture, 16 dots wide and high.
 fn icon(part: u64, f: Facts) -> Vec<(u64, u64, u64, u64, u32)> {
@@ -144,6 +146,8 @@ fn draw_strip(f: Facts, folded: bool, open: Option<u64>) -> Dots {
 struct Row { words: str, tag: i64, on: bool }
 
 const LINE: i64 = -1
+/// Enough for the longest menu, with as many PCs as there can be.
+const MOST_ROWS: u64 = 16
 
 fn info(words: str) -> Row { Row { words: words.clone(), tag: 0, on: false } }
 fn pick(tag: i64, on: bool) -> Row { Row { words: title_of(tag), tag, on } }
@@ -152,7 +156,15 @@ fn rows_of(part: u64, f: Facts) -> Vec<Row> {
     let c = f.choice
     let line = Row { words: "", tag: LINE, on: false }
     match part {
-        NET => [info(if f.live { "Connected" } else { "Waiting for the PC to call" }), info(f.about), line, pick(ABOUT, false), pick(FOLD, false), pick(CLOSE, false)]
+        NET => {
+            let name = if f.now < f.pcs.len() { f.pcs[f.now].clone() } else { "the PC" }
+            let v = [info(if f.live { "Connected to $name" } else { "Waiting for $name" }), info(f.about), line.clone()]
+            for i in 0..f.pcs.len() { v.push(Row { words: f.pcs[i].clone(), tag: PCS + i.to_i64(), on: i == f.now }) }
+            v.push(pick(PAIR, false))
+            v.push(line)
+            for tag in [ABOUT, FOLD, CLOSE] { v.push(pick(tag, false)) }
+            v
+        }
         SPEED => if !f.live { [info("No pictures are coming in")] } else {
             [info(if f.fps == 0 { "Nothing is moving on the PC" } else { "${f.fps} pictures a second here" }), info("On the PC: ${f.drawn} drawn, ${f.sent} sent"), info("Encoding ${ms(f.encode)} ms, network ${ms(f.network)} ms")]
         }
@@ -292,7 +304,7 @@ pub fn Strip.new(w: Window) -> Strip needs { App, Box, Art, Sys, std.Unsafe } {
     let font: Obj = match Art.font(Box.font_class(), text("Geneva"), 12.0) { .Some(f) => f, .None => Box.digits(Box.font_class(), 12.0, 0.0) }
     let words: Vec<Obj> = []
     // As many as the longest menu has rows
-    for _ in 0..10 {
+    for _ in 0..MOST_ROWS {
         let l = App.init(App.alloc(Box.words()))
         Box.font(l, font)
         Box.size(l, 12.0)
@@ -378,7 +390,7 @@ fn put(l: Obj, d: Dots, space: u64) needs { Art, Cf, Input, Sys, std.Unsafe } {
 }
 
 fn test_facts() -> Facts {
-    Facts { choice: read_choice(""), live: true, about: "The PC runs 1", fps: 82, drawn: 84, sent: 84, encode: 3000, network: 4000, shining: true, can_glow: true, lit: true, game: true, pad: "" }
+    Facts { choice: read_choice(""), live: true, about: "The PC runs 1", fps: 82, drawn: 84, sent: 84, encode: 3000, network: 4000, shining: true, can_glow: true, lit: true, game: true, pad: "", pcs: ["Gaming PC", "VM"], now: 0 }
 }
 
 fn test_grip() -> Grip {
@@ -454,7 +466,7 @@ test "every part has a picture and a menu that fits" {
         for p in 0..PARTS {
             for (x, y, w, h, _) in icon(p, f) { assert x + w <= 16 && y + h <= 16 }
             let rows = rows_of(p, f)
-            assert rows.len() > 0 && rows.len() <= 10
+            assert rows.len() > 0 && rows.len() <= MOST_ROWS
             for r in rows { assert r.words.len() <= 40 }
         }
     }

@@ -10,6 +10,7 @@ pub extern service Box {
     @objc("commit") fn commit(c: Obj);
     @objc("setDisableActions:") fn at_once(c: Obj, yes: bool);
     @objc("addSublayer:") fn add(l: Obj, x: Obj);
+    @objc("insertSublayer:atIndex:") fn insert(l: Obj, x: Obj, at: u32);
     @objc("removeFromSuperlayer") fn remove(l: Obj);
     @objc("setFrame:") fn place(l: Obj, move r: Rect);
     @objc("setCornerRadius:") fn round(l: Obj, r: f64);

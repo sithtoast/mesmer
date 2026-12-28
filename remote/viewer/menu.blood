@@ -17,6 +17,7 @@ pub extern service Menu {
     @objc("initWithTitle:action:keyEquivalent:") fn init_item(i: Obj, title: Obj, action: u64, key: Obj) -> Obj;
     @objc("separatorItem") fn line(c: Obj) -> Obj;
     @objc("addItem:") fn add(m: Obj, i: Obj);
+    @objc("removeAllItems") fn empty(m: Obj);
     @objc("setSubmenu:") fn open_menu(i: Obj, m: Obj);
     @objc("setTarget:") fn target(i: Obj, t: u64);
     @objc("setTag:") fn set_tag(i: Obj, tag: i64);
@@ -48,6 +49,11 @@ pub const ABOUT: i64 = 63
 pub const HDR: i64 = 64
 pub const STRIP: i64 = 65
 pub const FOLD: i64 = 66
+pub const PAIR: i64 = 67
+pub const RENAME: i64 = 68
+pub const FORGET: i64 = 69
+/// The PCs count up from here.
+pub const PCS: i64 = 70
 /// Resolutions to choose from. Their items count up from 20. The PC uses the closest it has.
 pub const SIZES: [(u16, u16); 6] = [(3840, 2160), (5120, 1440), (2560, 1600), (2560, 1440), (1920, 1200), (1920, 1080)]
 
@@ -73,7 +79,7 @@ pub fn menu_pick(me: u64, name: u64, item: u64) {
     }
 }
 
-pub struct Menus { main: Obj, sizes: Obj, windows: Obj, clipboard: Obj, sound: Obj, mouse: Obj, controller: Obj }
+pub struct Menus { action: u64, target: u64, main: Obj, pcs: Obj, sizes: Obj, windows: Obj, clipboard: Obj, sound: Obj, mouse: Obj, controller: Obj }
 
 /// What an item is called, here and in the control strip.
 pub fn title_of(tag: i64) -> str {
@@ -94,6 +100,9 @@ pub fn title_of(tag: i64) -> str {
         PAD_TEST => "Test on the PC"
         GAME => "Game Mode"
         FOLD => "Fold This Strip"
+        PAIR => "Pair Another PC…"
+        RENAME => "Rename This PC…"
+        FORGET => "Forget This PC…"
         _ => ""
     }
 }
@@ -115,6 +124,7 @@ pub fn open_menus(win: Window) -> Menus needs { Sys, App, Menu, std.Unsafe } {
     add_item(main, "Show Control Strip", STRIP, action, target)
     Menu.add(main, Menu.line(Menu.item_class()))
     add_item(main, title_of(CLOSE), CLOSE, action, target)
+    let pcs = add_menu(bar, "PC")
     let sizes = add_menu(bar, "Resolution")
     add_item(sizes, title_of(OWN), OWN, action, target)
     add_item(sizes, title_of(MATCH), MATCH, action, target)
@@ -142,7 +152,7 @@ pub fn open_menus(win: Window) -> Menus needs { Sys, App, Menu, std.Unsafe } {
     add_item(controller, title_of(PADS), PADS, action, target)
     add_item(controller, title_of(PAD_TEST), PAD_TEST, action, target)
     Menu.show(win.app, bar)
-    Menus { main, sizes, windows, clipboard, sound, mouse, controller }
+    Menus { action, target, main, pcs, sizes, windows, clipboard, sound, mouse, controller }
 }
 
 fn add_menu(bar: Obj, title: str) -> Obj needs { Sys, App, Menu, std.Unsafe } {
@@ -160,6 +170,15 @@ fn add_item(m: Obj, title: str, tag: i64, action: u64, target: u64) needs { Sys,
     Menu.target(i, target)
     Menu.set_tag(i, tag)
     Menu.add(m, i)
+}
+
+/// List the PCs, with a check mark at the one that's shown.
+pub fn Menus.list(m: Menus, names: Vec<str>, now: u64) needs { Sys, App, Menu, std.Unsafe } {
+    Menu.empty(m.pcs)
+    for i in 0..names.len() { add_item(m.pcs, names[i], PCS + i.to_i64(), m.action, m.target) }
+    if Menu.find(m.pcs, PCS + now.to_i64()) is .Some(i) { Menu.check(i, 1) }
+    Menu.add(m.pcs, Menu.line(Menu.item_class()))
+    for tag in [PAIR, RENAME, FORGET] { add_item(m.pcs, title_of(tag), tag, m.action, m.target) }
 }
 
 /// Put the check marks where they belong.
@@ -284,12 +303,29 @@ test "choices are stored and understood" {
     assert read_choice("resolution 1920x1200\nclipboard on\n") == FIRST.after(24)
 }
 
-fn settings() -> str needs { std.sys.Env } fails { std.NotFound } { "${std.sys.home_dir() ?? fail std.NotFound {}}/.blood-remote/settings" }
-
 /// Where the numbers about smoothness go.
-pub fn timing_file() -> str needs { std.sys.Env } fails { std.NotFound } { "${std.sys.home_dir() ?? fail std.NotFound {}}/.blood-remote/timing.txt" }
+pub fn timing_file() -> str needs { std.sys.Env } fails { std.NotFound } { ours("timing.txt")? }
 
-pub fn load_choice() -> Choice needs { std.sys.Env, std.sys.Fs } { read_choice(std.sys.Fs.read_text(settings() ?? "") ?? "") }
+/// The choices for one PC. The single PC from before there was a list has them in `settings`, and a new one starts
+/// with the usual ones.
+pub fn load_choice(id: str) -> Choice needs { std.sys.Env, std.sys.Fs } {
+    let old = std.sys.Fs.exists(ours("pcs") ?? "") ?? false
+    read_choice(std.sys.Fs.read_text(ours("settings-$id") ?? "") ?? { if old { "" } else { std.sys.Fs.read_text(ours("settings") ?? "") ?? "" } })
+}
 
 /// Remembered for next time. If that fails, it still counts for now.
-pub fn Choice.store(c: Choice) needs { std.sys.Env, std.sys.Fs } { std.sys.write_text(settings() ?? return, c.words()) ?? () }
+pub fn Choice.store(c: Choice, id: str) needs { std.sys.Env, std.sys.Fs } { std.sys.write_text(ours("settings-$id") ?? return, c.words()) ?? () }
+
+/// The choices for the next PC. The control strip is this Mac's own business, so it stays as it is.
+pub fn Choice.moving_to(c: Choice, next: Choice) -> Choice {
+    let to = next
+    to.strip = c.strip
+    to.open = c.open
+    to
+}
+
+test "each PC has its own choices, but there's one control strip" {
+    let here = FIRST.after(24).after(HDR).after(FOLD)
+    let there = here.moving_to(FIRST.after(MATCH))
+    assert there == FIRST.after(MATCH).after(FOLD) && there.hdr && there.pick == MATCH
+}
