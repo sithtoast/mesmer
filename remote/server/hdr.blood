@@ -15,9 +15,9 @@ const WIDE: u32 = 11
 const TEN: u32 = 24
 pub const EIGHT: u32 = 87
 /// What the numbers mean, as Windows counts it: plain color, light, and HDR10 as pictures and as video.
-pub const S_PLAIN: u64 = 0
-pub const S_LIGHT: u64 = 1
-pub const S_TEN: u64 = 12
+const S_PLAIN: u64 = 0
+const S_LIGHT: u64 = 1
+const S_TEN: u64 = 12
 pub const S_TEN_VIDEO: u64 = 13
 
 /// Which color the caller wants from the screen.
@@ -31,17 +31,24 @@ pub enum Color {
     Always(u64)
 }
 
-/// Ways to HDR video. Graphics cards differ in what their video conversion takes. The format that Direct2D draws
-/// HDR10 in, or 0 to give the card the screen's light directly.
-pub struct Way { name: str, paint: u32 }
+/// Ways to HDR video, because graphics cards differ in what their video conversion takes: the format that Direct2D
+/// draws in, and what its numbers mean.
+@derive(Eq)
+pub struct Way { name: str, paint: u32, space: u64 }
 
-pub const WAYS: [Way; 3] = [Way { name: "Direct2D with 16 bits", paint: WIDE }, Way { name: "Direct2D with light's format", paint: LIGHT }, Way { name: "the card alone", paint: 0 }]
+pub const WAYS: [Way; 3] = [
+    Way { name: "HDR10 in 16 bits", paint: WIDE, space: S_TEN },
+    Way { name: "HDR10 in light's format", paint: LIGHT, space: S_TEN },
+    Way { name: "light", paint: LIGHT, space: S_LIGHT }]
 
 /// Whether a screen is in HDR, how bright it shows plain white, and its brightest, both in nits.
 @derive(Copy, Eq)
 pub struct Light { hdr: bool, white: u32, peak: u32 }
 
 const NO_HDR: Light = Light { hdr: false, white: 80, peak: 80 }
+
+/// What the viewer gets to know.
+pub fn Light.glow(l: Light) -> remote.Glow { remote.Glow { on: l.hdr, peak: (l.peak * remote.WHITE / l.white).to_u16() } }
 
 /// Ask Windows about one screen.
 pub fn light_of(output: u64) -> Light needs { Sys, Com, Paint, std.Unsafe } {
@@ -57,7 +64,7 @@ pub fn light_of(output: u64) -> Light needs { Sys, Com, Paint, std.Unsafe } {
 }
 
 /// How bright a screen in HDR shows plain white, in nits. That's Windows' "SDR content brightness".
-fn white_of(name: str) -> u32 needs { Sys, Paint, std.Unsafe } {
+pub fn white_of(name: str) -> u32 needs { Sys, Paint, std.Unsafe } {
     let usual: u32 = 200
     let (n, m): (u32, u32) = (0, 0)
     // 2: only screens in use
@@ -132,9 +139,9 @@ fn bitmap(ctx: u64, tex: u64, format: u32, options: u32) -> u64 needs { Sys, Com
     b
 }
 
-/// `from` is the format of the pictures to come. The result is HDR10 in the format `rich`, or plain color if that's 0, where
-/// `white` nits become full white and anything brighter does too.
-pub fn open_painter(dev: u64, w: u32, h: u32, from: u32, rich: u32, white: u32) -> Painter needs { Sys, Com, Paint, std.Unsafe } fails { WinError } {
+/// `from` is the format of the pictures to come. The result is for the way `rich`, or plain color if there is none, where
+/// `white` nits become full white and anything brighter does too. For HDR they become the white that the viewer expects.
+pub fn open_painter(dev: u64, w: u32, h: u32, from: u32, rich: Option<u64>, white: u32) -> Painter needs { Sys, Com, Paint, std.Unsafe } fails { WinError } {
     let p = Painter { dev: 0, ctx: 0, first: 0, last: 0, target: 0, from, picture: 0 }
     errdefer p.close()
     let dxgi = query(dev, guid(0x54ec77fa, 0x1377, 0x44e6, 0x8c3288fd5f44c84c), "share the card with color effects")?
@@ -144,7 +151,7 @@ pub fn open_painter(dev: u64, w: u32, h: u32, from: u32, rich: u32, white: u32) 
     hr(Com.get1(slot(p.dev, 4), p.dev, 0, mut plain), "start color effects")?
     defer drop(plain)
     p.ctx = query(plain, guid(0x7836d248, 0x68cc, 0x4df6, 0xb9e8de991bf62eb7), "get HDR color effects")?
-    let format = if rich != 0 { rich } else { EIGHT }
+    let (format, space, goal): (u32, u64, u32) = if rich is .Some(way) { (WAYS[way].paint, WAYS[way].space, remote.WHITE) } else { (EIGHT, S_PLAIN, 80) }
     p.picture = texture(dev, w, h, format, 0x28)?
     p.target = bitmap(p.ctx, p.picture, format, 3)?
     let _ = Com.call1(slot(p.ctx, 74), p.ctx, p.target)
@@ -153,11 +160,11 @@ pub fn open_painter(dev: u64, w: u32, h: u32, from: u32, rich: u32, white: u32) 
     // 2, the best quality, keeps light above plain white
     set_value(p.last, 5, 11, 2)?
     set_space(p.ctx, p.last, 0, if from == LIGHT { S_LIGHT } else if from == TEN { S_TEN } else { S_PLAIN })?
-    set_space(p.ctx, p.last, 2, if rich != 0 { S_TEN } else { S_PLAIN })?
-    if rich != 0 || from != LIGHT || white <= 80 { return p }
-    // Plain white has to be 1 before that
+    set_space(p.ctx, p.last, 2, space)?
+    if from != LIGHT || white == goal { return p }
+    // Before that, make everything as much brighter or darker as plain white has to be
     p.first = effect(p.ctx, guid(0x44a1cadb, 0x6cdd, 0x4818, 0x8ff426c1cfe95bdb))?
-    set_value(p.first, 0, 5, 80.0f32.to_bits())?
+    set_value(p.first, 0, 5, goal.to_f32().to_bits())?
     set_value(p.first, 1, 5, white.to_f32().to_bits())?
     let out: u64 = 0
     let _ = Com.get0(slot(p.first, 18), p.first, mut out)
@@ -269,20 +276,44 @@ fn read_back(dev: u64, ctx: u64, tex: u64, w: u32, h: u32, format: u32, at: Vec<
     out
 }
 
-/// Write down one color, and return how far off it is at most.
-fn compare(name: str, is: [u64; 3], should: [f64; 3]) -> u64 needs { std.sys.Stdio } {
-    let line = "    $name:"
+/// One test color's name, what came out, and what should have.
+struct Seen { name: str, is: [u64; 3], should: [u64; 3] }
+
+fn seen(name: str, is: [u64; 3], should: [f64; 3]) -> Seen {
+    Seen { name: name.clone(), is, should: [(should[0] + 0.5).to_u64(), (should[1] + 0.5).to_u64(), (should[2] + 0.5).to_u64()] }
+}
+
+/// How far off the worst one is.
+fn worst_of(v: Vec<Seen>) -> u64 {
     let worst: u64 = 0
-    for k in 0..3u64 {
-        let want = (should[k] + 0.5).to_u64()
-        worst = std.num.max(worst, if is[k] > want { is[k] - want } else { want - is[k] })
-        line.push(" ${is[k]}/$want")
-    }
-    say(line)
+    for c in v { for k in 0..3u64 { worst = std.num.max(worst, if c.is[k] > c.should[k] { c.is[k] - c.should[k] } else { c.should[k] - c.is[k] }) } }
     worst
 }
 
-fn verdict(worst: u64) -> str { if worst <= 6 { "All right, off by at most $worst of 1023" } else { "WRONG, off by up to $worst of 1023" } }
+/// How far off a color may be. A thousandth or so is rounding, and nobody sees 6.
+const CLOSE: u64 = 6
+
+fn write_down(v: Vec<Seen>) needs { std.sys.Stdio } {
+    for c in v { say("      ${c.name}: ${c.is[0]}/${c.should[0]} ${c.is[1]}/${c.should[1]} ${c.is[2]}/${c.should[2]}") }
+    let w = worst_of(v)
+    say(if w <= CLOSE { "      All right, off by at most $w of 1023" } else { "      WRONG, off by up to $w of 1023" })
+}
+
+test "the worst color counts" {
+    assert worst_of([seen("a", [5, 5, 5], [5.4, 4.6, 5.0]), seen("b", [9, 1, 5], [5.0, 3.0, 5.0])]) == 4
+    assert worst_of([]) == 0
+}
+
+/// The first way that gets the colors right on this card, if there is one.
+pub fn pick_way(dev: u64, vdev: u64, vctx: u64, ctx: u64) -> Option<u64> needs { Sys, Com, Paint, std.Unsafe } fails { WinError } {
+    let tex = patches(dev)?
+    defer drop(tex)
+    for i in 0..WAYS.len {
+        let off = try { let (_, video) = try_way(dev, vdev, vctx, ctx, tex, i)?; worst_of(video) } catch { WinError { .. } => 10000 }
+        if off <= CLOSE { return .Some(i) }
+    }
+    .None
+}
 
 /// Send known colors through the conversion, and compare. Each number is followed by what it should be. Returns the
 /// number of the best way to HDR, if there is one.
@@ -291,7 +322,7 @@ pub fn check_colors(s: Screen) -> Option<u64> needs { std.sys.Stdio, Sys, Com, P
     let tex = patches(s.dev)?
     defer drop(tex)
     // 200 nits should be full white in plain color, and 80 nits less
-    let q = open_painter(s.dev, w, h, LIGHT, 0, 200)?
+    let q = open_painter(s.dev, w, h, LIGHT, .None, 200)?
     defer q.close()
     q.paint(tex)?
     let row: u64 = 16 << 32
@@ -299,46 +330,39 @@ pub fn check_colors(s: Screen) -> Option<u64> needs { std.sys.Stdio, Sys, Com, P
     let fine = plain[0] == 0 && plain[1] > 167 && plain[1] < 173 && plain[2] >= 254 && plain[3] >= 254
     say("  HDR to plain color: black ${plain[0]}/0, 80 nits ${plain[1]}/170, 200 nits ${plain[2]}/255, 1000 nits ${plain[3]}/255${if fine { "" } else { ". WRONG" }}")
     let best: Option<u64> = .None
-    let least: u64 = 100000
     for i in 0..WAYS.len {
-        say("  Way ${i + 1} to HDR video, ${WAYS[i].name}:")
+        say("  HDR to HDR video by way of ${WAYS[i].name}:")
         try {
-            let off = check_way(s, tex, i)?
-            if off < least { least = off; best = .Some(i) }
+            let (painted, video) = try_way(s.dev, s.vdev, s.vctx, s.ctx, tex, i)?
+            if painted.len() > 0 { say("    First step, red, green and blue:"); write_down(painted); say("    Then brightness, blueness and redness of the video:") }
+            write_down(video)
+            if best is .None && worst_of(video) <= CLOSE { best = .Some(i) }
         } catch { WinError { step, code } => say("    could not $step (code ${code_text(code)})") }
     }
     best
 }
 
-/// How far off the worst color is.
-fn check_way(s: Screen, tex: u64, way: u64) -> u64 needs { std.sys.Stdio, Sys, Com, Paint, std.Unsafe } fails { WinError } {
+/// Send the test colors one way. Returns what Direct2D made of them, if that can be compared, and what came out as video.
+fn try_way(dev: u64, vdev: u64, vctx: u64, ctx: u64, tex: u64, way: u64) -> (Vec<Seen>, Vec<Seen>) needs { Sys, Com, Paint, std.Unsafe } fails { WinError } {
     let (w, h) = (PATCH * 8, PATCH * 4)
     let (step, row): (u64, u64) = (PATCH.to_u64(), 16 << 32)
-    let format = WAYS[way].paint
-    let painted = tex
-    let p: Option<Painter> = .None
-    defer { if p is .Some(p) { p.close() } }
-    if format != 0 {
-        let q = open_painter(s.dev, w, h, LIGHT, format, 80)?
-        p = .Some(q)
-        q.paint(tex)?
-        painted = q.picture
-        if format == WIDE {
-            let at: Vec<u64> = []
-            for i in 0..PATCHES.len { for k in 0..3u64 { at.push(row | ((i * step + step / 2) * 4 + k)) } }
-            let got = read_back(s.dev, s.ctx, painted, w, h, format, at)?
-            let worst: u64 = 0
-            for i in 0..PATCHES.len {
-                let (name, light) = PATCHES[i]
-                let t = ten(light)
-                worst = std.num.max(worst, compare(name, [got[i * 3].to_u64() / 64, got[i * 3 + 1].to_u64() / 64, got[i * 3 + 2].to_u64() / 64], [t[0] * 1023.0, t[1] * 1023.0, t[2] * 1023.0]))
-            }
-            say("    That was red, green and blue. ${verdict(worst)}. Now brightness, blueness and redness of the video:")
+    let p = open_painter(dev, w, h, LIGHT, .Some(way), remote.WHITE)?
+    defer p.close()
+    p.paint(tex)?
+    let painted: Vec<Seen> = []
+    if WAYS[way].paint == WIDE {
+        let at: Vec<u64> = []
+        for i in 0..PATCHES.len { for k in 0..3u64 { at.push(row | ((i * step + step / 2) * 4 + k)) } }
+        let got = read_back(dev, ctx, p.picture, w, h, WIDE, at)?
+        for i in 0..PATCHES.len {
+            let (name, light) = PATCHES[i]
+            let t = ten(light)
+            painted.push(seen(name, [got[i * 3].to_u64() / 64, got[i * 3 + 1].to_u64() / 64, got[i * 3 + 2].to_u64() / 64], [t[0] * 1023.0, t[1] * 1023.0, t[2] * 1023.0]))
         }
     }
-    let c = open_converter(s.dev, s.vdev, s.vctx, (w, h), (w, h), 60, .Some(if format == 0 { S_LIGHT } else { S_TEN }))?
+    let c = open_converter(dev, vdev, vctx, (w, h), (w, h), 60, .Some(WAYS[way].space))?
     defer c.close()
-    c.convert(s.vdev, s.vctx, painted)?
+    c.convert(vdev, vctx, p.picture)?
     let at: Vec<u64> = []
     for i in 0..PATCHES.len {
         let x = i * step + step / 2
@@ -347,12 +371,11 @@ fn check_way(s: Screen, tex: u64, way: u64) -> u64 needs { std.sys.Stdio, Sys, C
         at.push(((h + PATCH / 2).to_u64() << 32) | x)
         at.push(((h + PATCH / 2).to_u64() << 32) | (x + 1))
     }
-    let got = read_back(s.dev, s.ctx, c.now(), w, h, P010, at)?
-    let worst: u64 = 0
+    let got = read_back(dev, ctx, c.now(), w, h, P010, at)?
+    let video: Vec<Seen> = []
     for i in 0..PATCHES.len {
         let (name, light) = PATCHES[i]
-        worst = std.num.max(worst, compare(name, [(got[i * 3] >> 6).to_u64(), (got[i * 3 + 1] >> 6).to_u64(), (got[i * 3 + 2] >> 6).to_u64()], ten_video(light)))
+        video.push(seen(name, [(got[i * 3] >> 6).to_u64(), (got[i * 3 + 1] >> 6).to_u64(), (got[i * 3 + 2] >> 6).to_u64()], ten_video(light)))
     }
-    say("    ${verdict(worst)}")
-    worst
+    (painted, video)
 }

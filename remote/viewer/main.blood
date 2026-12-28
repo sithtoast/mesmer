@@ -341,7 +341,7 @@ fn watch(mut d: Door, fd: std.os.Fd, seconds: u64, lose: u64)
     let dice: u64 = 1
     // The newest decoded frame that hasn't been drawn yet, or 0
     let img: u64 = 0
-    let info = remote.FrameInfo { id: 0, key: false, w: 0, h: 0, at: 0, capture: 0, convert: 0, encode: 0 }
+    let info = remote.FrameInfo { id: 0, key: false, hdr: false, w: 0, h: 0, at: 0, capture: 0, convert: 0, encode: 0 }
     let (arrived, decoded): (u64, u64) = (0, 0)
     // Since when a frame has been waiting to be drawn, even if newer ones replaced it. 0 is for none.
     let overdue: u64 = 0
@@ -360,6 +360,8 @@ fn watch(mut d: Door, fd: std.os.Fd, seconds: u64, lose: u64)
     // Which version the PC has, and whether a difference has been mentioned
     let pc_version: Option<str> = .None
     let compared = false
+    // How the PC's screen is. Until it says so, a usual brightness.
+    let glow = remote.Glow { on: false, peak: 400 }
     tidy(clipboard.paths())
     let box = NoticeBox.new(win)
     let noticed: f64 = 0.0
@@ -391,6 +393,10 @@ fn watch(mut d: Door, fd: std.os.Fd, seconds: u64, lose: u64)
                 referee.say(head, more, t)
             }
             if win.picked == ABOUT { referee.say("Mesmer ${remote.version()}", about_pc(pc_version, d.live), t) }
+            if win.picked == HDR {
+                let (head, more) = if choice.hdr { ("HDR is off", "The PC sends plain color") } else if !win.can_glow() { ("This screen can't show HDR", "The PC keeps sending plain color") } else if d.live && !glow.on { ("HDR is on", "The PC's screen isn't in HDR right now") } else { ("HDR is on", "It shows when the PC's screen is in HDR") }
+                referee.say(head, more, t)
+            }
             if win.picked == GATHER { gather = if gather == 255 { 0 } else { gather + 1 } }
             let shared = choice.share
             choice = choice.after(win.picked)
@@ -415,6 +421,7 @@ fn watch(mut d: Door, fd: std.os.Fd, seconds: u64, lose: u64)
             d.send(fd, [remote.MSG_MOUSE, if choice.mouse { 1 } else { 0 }])?
             if pad_test > 0 { d.send(fd, [remote.MSG_PAD_TEST, pad_test])? }
             d.send(fd, choice.wish(win.screen_size()).pack())?
+            d.send(fd, [remote.MSG_HDR, if choice.hdr && win.can_glow() { 1 } else { 0 }])?
             if pc_version is .None { d.send(fd, [remote.MSG_ABOUT])? }
         }
         if d.live && choice.share && t > looked + 0.1 {
@@ -502,6 +509,7 @@ fn watch(mut d: Door, fd: std.os.Fd, seconds: u64, lose: u64)
             if m[0] == remote.MSG_PONG { clocks.pong(m, micros(Sys.now())) }
             if m[0] == remote.MSG_MOUSE && m.len() == 2 { mouse_is = .Some(m[1]) }
             if remote.read_version(m) is .Some(v) { if pc_version is .None { say("The PC runs $v") }; pc_version = .Some(v) }
+            if remote.unpack_glow(m) is .Some(g) { glow = g }
             pace.count(m)
             out.confirmed(m)
             pointer.hear(m)
@@ -556,6 +564,7 @@ fn watch(mut d: Door, fd: std.os.Fd, seconds: u64, lose: u64)
         }
         if img == 0 { continue }
         win.fit(info.w.to_u64(), info.h.to_u64())
+        win.color(info.hdr, glow.peak)
         if win.seen() {
             // Without a buffer, keep the frame and go on receiving. A newer frame may replace it.
             let .Some(buffer) = win.buffer() else { continue }
@@ -592,13 +601,13 @@ fn watch(mut d: Door, fd: std.os.Fd, seconds: u64, lose: u64)
 
 /// Decode a frame, starting a new decoder when the video's settings change.
 fn show_frame(mut dec: Option<Decoder>, f: remote.Frame) -> u64 needs { Sys, Cf, Vt, std.Unsafe } fails { AppleError } {
-    let u = remote.unpack_h264(f.data)
-    if u.sps.len() > 0 && u.pps.len() > 0 {
-        let same = if dec is .Some(d) { d.sps == u.sps && d.pps == u.pps } else { false }
+    let u = remote.unpack_video(f.data, f.info.hdr)
+    if u.settings.len() > 0 {
+        let same = if dec is .Some(d) { d.hdr == f.info.hdr && d.settings == u.settings } else { false }
         if !same {
             if dec is .Some(d) { d.close() }
             dec = .None
-            dec = .Some(open_decoder(u.sps, u.pps)?)
+            dec = .Some(open_decoder(u.settings, f.info.hdr)?)
         }
     }
     let .Some(d) = dec else { fail AppleError { step: "decode before a complete picture", status: 0 } }

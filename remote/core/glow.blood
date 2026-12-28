@@ -1,0 +1,32 @@
+/// What the two sides tell each other about HDR.
+namespace remote
+
+/// Viewer to PC: 1 if it can show HDR and wants to, else 0. PC to viewer: how things are, as a `Glow`. Servers before
+/// 0.7.0 say nothing and send plain color.
+pub const MSG_HDR: u8 = 31
+
+/// HDR pictures are sent so that this many nits are plain white, because macOS shows them that way.
+pub const WHITE: u32 = 100
+
+/// Whether the PC's screen is in HDR, and how bright its brightest is in the pictures we get, in nits.
+@derive(Copy, Eq)
+pub struct Glow { on: bool, peak: u16 }
+
+pub fn Glow.pack(g: Glow) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_byte(MSG_HDR)
+    b.push_byte(if g.on { 1 } else { 0 })
+    b.push_u16_le(g.peak)
+    b.into_vec()
+}
+
+pub fn unpack_glow(m: [u8]) -> Option<Glow> {
+    if m.len != 4 || m[0] != MSG_HDR { return .None }
+    .Some(Glow { on: m[1] == 1, peak: std.num.clamp(std.bytes.load_u16_le(m, 2), 100, 10000) })
+}
+
+test "a screen's HDR arrives as it was sent" {
+    let g = Glow { on: true, peak: 520 }
+    assert unpack_glow(g.pack()) is .Some(h) && h == g
+    assert unpack_glow([MSG_HDR, 1]) is .None && unpack_glow([MSG_HDR, 0, 0, 0]) is .Some(l) && l == Glow { on: false, peak: 100 }
+}

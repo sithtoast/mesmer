@@ -96,7 +96,7 @@ fn check_light(o: Options) -> Option<u64> needs { std.sys.Stdio, Sys, Media, Com
 }
 
 fn check_rich(o: Options, way: u64) needs { std.sys.Stdio, Sys, Media, Com, Paint, std.Unsafe } fails { WinError } {
-    say("The screen as HDR video, way ${way + 1}:")
+    say("The screen as HDR video, by way of ${WAYS[way].name}:")
     let screen = open_screen(o.max_w, o.max_h, .Always(way))?
     defer screen.close()
     let _ = measure(mut screen, o.bitrate, false)?

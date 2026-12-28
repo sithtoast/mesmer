@@ -147,6 +147,15 @@ Some games, such as Fortnite, ignore the pointer in their 3D scenes if the PC ha
 - **It needs Windows 11 on an ordinary (x64) PC.** Windows on ARM refuses the driver.
 - **Anti-cheat software** may object to a driver like this one. If you have a real mouse attached, you don't need it.
 
+## HDR
+
+If the PC's screen is in HDR, Mesmer sends HDR, and the Mac shows it. There's nothing to set up. It needs 0.7.0 or later on both sides, a graphics card in the PC that can encode HEVC with 10 bits, and a Mac screen that can show HDR.
+
+- **White matches.** What Windows shows as plain white is the Mac's plain white, however bright "SDR content brightness" is set in Windows. Games and films go above that, as far as the Mac's screen can.
+- **Turn it off** with **Resolution > HDR if the PC Uses It**. The PC then sends plain color, also from a screen in HDR: everything up to plain white looks as it should, and what's brighter becomes plain white.
+- **If HDR doesn't work on the PC,** it sends plain color by itself, and its log says why. The software encoder never sends HDR.
+- **To see what the graphics card can do,** run `.\server.exe check` on the PC. It sends known colors through every way to HDR video and compares what comes out. While connected, the server uses the first way that gets them right.
+
 ## Smooth motion
 
 While something moves, the Mac app writes down every 10 seconds how evenly pictures appear, in `~/.blood-remote/timing.txt`. It only has numbers, and keeps up to the last half hour of motion. The most telling ones:

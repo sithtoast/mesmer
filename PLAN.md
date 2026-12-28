@@ -392,7 +392,7 @@ Checked with [experiment D](experiments/d_rdp/README.md), which goes as far as t
 **Done when** the RDP app on this Mac can connect, show the screen and control the PC, with Hello-only on.
 
 ### 6. Extras
-Multiple monitors, then HEVC or AV1 and sharper color. Standard H.264 video softens colored text, which matters more for desktop work than for games.
+Multiple monitors, then AV1 and sharper color. Standard H.264 video softens colored text, which matters more for desktop work than for games.
 
 **Pictures on the clipboard. Built and tested in the VM on 26 December 2026. Not yet tried on the real PC.**
 
@@ -464,6 +464,17 @@ Multiple monitors, then HEVC or AV1 and sharper color. Standard H.264 video soft
 - The PIN is sent only when the PC is locked, the sign-in page is showing, and the PIN box is confirmed as selected. We still need a reliable way to confirm that last part. Without one, this doesn't ship.
 - One attempt per approval. If Windows rejects the PIN, it is not sent again until you re-enter it.
 - Turning it off, or unpairing the PC, deletes the saved PIN. The PC never stores it.
+
+#### HDR (28 December 2026)
+
+With HDR on in Windows, the picture looked washed out: the old way to capture squeezes HDR into 8 bits, and everything after it was made for plain color. Now the server captures light itself (`DuplicateOutput1`, 16-bit floats), and either sends HDR10 as 10-bit HEVC or turns it into correct plain color.
+
+- **The viewer asks for it.** It says whether it wants HDR and its screen can show it. Older viewers never do, so they get H.264 in plain color. A bit in each frame says which one it is.
+- **White is 100 nits on the way,** because macOS shows that as its own white. The PC scales its picture to that, whatever its own white is, and says how bright its brightest is.
+- **Three ways to HDR video.** Direct2D can't draw into 10-bit formats, and cards differ in what their video conversion takes. The server sends 8 known colors through each way when it starts HDR, and takes the first that's right within 6 of 1023. If none is, or the encoder fails, it goes back to plain color after three tries.
+- **Checked on the Mac:** a 10-bit HEVC picture with known colors comes out of the decoder and window within 1 of 1023. Measured as light on the Mac's own screen, 100 nits is 1.00 times its white, and 200 nits is 1.98 to 2.01 times.
+- **Checked in the VM:** switching to HDR and back while connected, going back to plain color when the card can't do it, and HDR to plain color exactly.
+- **Not checked yet:** a real screen in HDR, and the Radeon's conversion and HEVC encoder. The VM's graphics card has neither. `server.exe check` on the PC answers both.
 
 ## Security
 

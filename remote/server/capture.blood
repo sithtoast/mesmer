@@ -13,9 +13,13 @@ pub struct Screen {
     fps: u32, card: Card
     conv: Converter
     /// Whether what we send is HDR, what the screen is, and what changes its colors if needed.
-    pub hdr: bool, pub light: Light, painter: Option<Painter>, paint_as: u32
+    pub hdr: bool, pub light: Light, painter: Option<Painter>
+    /// Which of the `WAYS` leads to HDR video, if that's what we send.
+    pub way: Option<u64>
     /// The format Windows gave the last picture in.
     pub source: u32
+    /// Windows' name for the screen, and when we last asked how bright its white is.
+    name: str, asked: u64
     /// The mouse pointer's newest picture, until someone takes it.
     shape: Option<remote.Shape>
     /// How many pictures Windows drew, also counting those that a newer one replaced.
@@ -226,7 +230,7 @@ pub fn open_screen(max_w: u32, max_h: u32, color: Color) -> Screen needs { Sys, 
     let light = light_of(output)
     let s = Screen { dev: 0, ctx: 0, vdev: 0, vctx: 0, dup: 0, info: Sys.calloc(48, 1), from_w: 0, from_h: 0, w: 0, h: 0,
         fps: 60, card: card(adapter)?, conv: NO_CONVERTER,
-        hdr: color != .Plain && (light.hdr || color != .Rich), paint_as: if color is .Always(i) { WAYS[i].paint } else { WAYS[0].paint }, light, painter: .None, source: 0, shape: .None, drew: 0, first: false }
+        hdr: color != .Plain && (light.hdr || color != .Rich), way: if color is .Always(i) { .Some(i) } else { .None }, light, painter: .None, source: 0, name: screen_name(output), asked: now(), shape: .None, drew: 0, first: false }
     errdefer s.close()
     // 0x20 allows screen color, 0x800 allows video
     hr(Media.device(adapter, 0, 0, 0x820, 0, 0, 7, mut s.dev, 0, mut s.ctx), "open the graphics card")?
@@ -247,7 +251,12 @@ pub fn open_screen(max_w: u32, max_h: u32, color: Color) -> Screen needs { Sys, 
     s.w = w
     s.h = h
 
-    let space: Option<u64> = if !s.hdr { .None } else if s.paint_as != 0 { .Some(S_TEN) } else if light.hdr { .Some(S_LIGHT) } else { .Some(S_PLAIN) }
+    // Measured once each time, which takes a moment, because the card in use can change
+    if s.hdr && s.way is .None {
+        s.way = pick_way(s.dev, s.vdev, s.vctx, s.ctx)?
+        if s.way is .None { fail WinError { step: "get HDR colors right on this graphics card", code: 0 } }
+    }
+    let space: Option<u64> = if s.way is .Some(way) { .Some(WAYS[way].space) } else { .None }
     s.conv = open_converter(s.dev, s.vdev, s.vctx, (s.from_w, s.from_h), (w, h), s.fps, space)?
     s
 }
@@ -277,13 +286,32 @@ pub fn Screen.close(s: Screen) needs { Sys, Com, std.Unsafe } {
 @derive(Copy)
 pub struct Grab { drawn: u64, got: u64, converted: u64 }
 
+fn screen_name(output: u64) -> str needs { Sys, Com, std.Unsafe } {
+    // DXGI_OUTPUT_DESC starts with it
+    let desc = Sys.calloc(96, 1)
+    defer Sys.free(desc)
+    if Com.call1(slot(output, 7), output, desc) < 0 { "" } else { text_at(desc, 32) }
+}
+
+/// Whether someone changed the brightness of plain white in Windows. Looks every few seconds, and only in HDR.
+pub fn Screen.relit(mut s: Screen) -> bool needs { Sys, Com, Paint, std.Unsafe } {
+    if !s.light.hdr || now() < s.asked + 5000000 { return false }
+    s.asked = now()
+    let white = white_of(s.name)
+    if white == s.light.white { return false }
+    s.light.white = white
+    if s.painter is .Some(p) { p.close() }
+    s.painter = .None
+    true
+}
+
 /// The screen's picture in the colors that get sent. Plain color for plain color needs nothing.
 fn Screen.colored(mut s: Screen, tex: u64) -> u64 needs { Sys, Com, Paint, std.Unsafe } fails { WinError } {
-    if if s.hdr { s.paint_as == 0 } else { !s.light.hdr } { return tex }
+    if !s.hdr && !s.light.hdr { return tex }
     // Windows decides on the format, whatever it was asked for
     let format = s.source
     if s.painter is .Some(p) && p.from != format { p.close(); s.painter = .None }
-    if s.painter is .None { s.painter = .Some(open_painter(s.dev, s.from_w, s.from_h, format, if s.hdr { s.paint_as } else { 0 }, s.light.white)?) }
+    if s.painter is .None { s.painter = .Some(open_painter(s.dev, s.from_w, s.from_h, format, s.way, s.light.white)?) }
     let .Some(p) = s.painter else { return tex }
     p.paint(tex)?
     p.picture

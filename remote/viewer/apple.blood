@@ -41,6 +41,10 @@ pub extern service Cf {
 
 pub extern service Vt {
     fn format_from(alloc: u64, n: u64, ptrs: u64, sizes: u64, hdr: i32, mut out: u64) -> i32 = "CMVideoFormatDescriptionCreateFromH264ParameterSets";
+    fn hevc_from(alloc: u64, n: u64, ptrs: u64, sizes: u64, hdr: i32, extra: u64, mut out: u64) -> i32 = "CMVideoFormatDescriptionCreateFromHEVCParameterSets";
+    fn note(buffer: u64, k: u64, v: u64, mode: u32) = "CVBufferSetAttachment";
+    @c_symbol("kCVImageBufferYCbCrMatrixKey") fn k_matrix() -> std.ffi.Ptr<u64>;
+    @c_symbol("kCVImageBufferYCbCrMatrix_ITU_R_2020") fn wide_matrix() -> std.ffi.Ptr<u64>;
     fn block(alloc: u64, mem: u64, len: u64, block_alloc: u64, src: u64, off: u64, data_len: u64, flags: u32, mut out: u64) -> i32 = "CMBlockBufferCreateWithMemoryBlock";
     fn fill(@ptr src: [u8], bb: u64, off: u64, len: u64) -> i32 = "CMBlockBufferReplaceDataBytes";
     fn sample(alloc: u64, data: u64, fmt: u64, n: i64, nt: i64, timing: CmTiming, ns: i64, sizes: u64, mut out: u64) -> i32 = "CMSampleBufferCreateReady";

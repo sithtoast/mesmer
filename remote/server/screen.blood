@@ -18,6 +18,8 @@ struct Seat { pipe: Pipe, live: bool, need_key: bool, desk: str, desk_h: u64, ch
     /// What the viewer wants done with the windows, the zoom in use, whether the windows part knows how things
     /// were, and the last request to gather them, if there has been one from this viewer.
     view: remote.View, zoomed: u16, kept: bool, asked: bool, refused: u64, retry_at: u64, keeper: Keeper, gathered: Option<u8>
+    /// Whether the viewer wants HDR, and how often that failed since it came.
+    rich: bool, dull: u64
 }
 
 /// How often to send a picture again after motion stops.
@@ -96,6 +98,9 @@ fn Seat.listen(mut s: Seat) needs { Sys, Rights, Clip, std.sys.Fs, std.Unsafe } 
             s.sound.stop()
             // An older viewer has no switch for it
             s.still.want(true)
+            // Nor for this, and it couldn't show HDR
+            s.rich = false
+            s.dull = 0
             s.need_key = true
             s.share_now = 1000
             s.pause_until = 0
@@ -115,6 +120,7 @@ fn Seat.listen(mut s: Seat) needs { Sys, Rights, Clip, std.sys.Fs, std.Unsafe } 
         if n.kind == N_PAD && s.live { s.pad.tell(n.body) }
         if n.kind == N_PAD_TEST && s.live { start_pad_test() }
         if n.kind == N_MOUSE && n.body.len() == 1 { s.still.want(n.body[0] == 1) }
+        if n.kind == N_HDR && n.body.len() == 1 { s.rich = n.body[0] == 1; s.dull = 0 }
         if n.kind == N_WISH && remote.unpack_wish(n.body) is .Some(w) {
             // Another resolution means starting over
             if w.w != s.wish.w || w.h != s.wish.h { s.jumped = true; s.refused = 0; s.retry_at = 0 }
@@ -256,21 +262,42 @@ fn Seat.give_back(mut s: Seat) needs { Sys, Rights, std.sys.Fs, std.Unsafe } {
     s.kept = false
 }
 
+/// How many failures in a row it takes to stay with plain color. Windows also fails for a moment when it switches screens.
+const DULL: u64 = 3
+
+/// HDR didn't work this time.
+fn Seat.give_up_hdr(mut s: Seat, step: str, code: u32) needs { Sys, std.sys.Fs } {
+    // The screen was taken away, which says nothing about HDR
+    if code == 0x887a0026 { return }
+    s.dull += 1
+    if s.dull == DULL { log("Sending plain color, because HDR doesn't work here: could not $step (code ${code_text(code)})") }
+}
+
 /// Stream until the viewer leaves, another desktop takes over, or something breaks.
 fn Seat.stream(mut s: Seat, mut o: Options, mut told: str) needs { Sys, Rights, Clip, Dev, Trace, std.sys.Fs, Media, Com, Paint, std.Unsafe } fails { WinError } {
     // A resolution that was asked for is worth sending in full
-    let screen = open_screen(o.max_w, if s.borrowed { 2304 } else { o.max_h }, .Plain)?
+    let rich = s.rich
+    let color: Color = if rich && s.dull < DULL { .Rich } else { .Plain }
+    let screen = try { open_screen(o.max_w, if s.borrowed { 2304 } else { o.max_h }, color)? } catch {
+        WinError { step, code } => { if color == .Rich { s.give_up_hdr(step, code) }; fail WinError { step, code } }
+    }
     defer screen.close()
+    s.pipe.send(N_HDR, screen.light.glow().pack())
     let notes: Vec<str> = []
     let share = s.share_now
-    let enc = open_encoder(screen, part_of(o.bitrate, share), o.soft, mut notes)?
+    let enc = try { open_encoder(screen, part_of(o.bitrate, share), o.soft && !screen.hdr, mut notes)? } catch {
+        WinError { step, code } => {
+            if screen.hdr { for n in notes { log("  $n") }; s.give_up_hdr(step, code) }
+            fail WinError { step, code }
+        }
+    }
     defer enc.close()
     if enc.too_big && screen.w > 1920 {
         o.max_w = if screen.w > 3840 { 3840 } else if screen.w > 2560 { 2560 } else { 1920 }
         log("The graphics card won't encode ${screen.w}x${screen.h}, so trying ${o.max_w} wide")
         return
     }
-    let about = "Screen ${screen.from_w}x${screen.from_h}, sending ${screen.w}x${screen.h} at up to ${o.bitrate / 1000000} Mbps, planned for ${screen.fps} frames per second, with ${enc.name}, from ${screen.card.name}"
+    let about = "Screen ${screen.from_w}x${screen.from_h}, sending ${screen.w}x${screen.h} at up to ${o.bitrate / 1000000} Mbps, planned for ${screen.fps} frames per second, with ${enc.name}, from ${screen.card.name}${if screen.hdr { ", in HDR by way of ${WAYS[screen.way ?? 0].name}, plain white ${screen.light.white} nits" } else if screen.light.hdr { ", in plain color from an HDR screen" } else { "" }}"
     if about != told {
         log(about)
         for n in notes { log("  $n") }
@@ -293,6 +320,8 @@ fn Seat.stream(mut s: Seat, mut o: Options, mut told: str) needs { Sys, Rights, 
         let _ = s.keeper.hear()
         if !s.live || s.pipe.broken || s.jumped || s.moved() { return }
         if s.retry_at != 0 && now() >= s.retry_at { return }
+        // Only matters on a screen in HDR
+        if s.rich != rich && screen.light.hdr { return }
         s.zoom()
         if s.share_now != share {
             share = s.share_now
@@ -305,6 +334,7 @@ fn Seat.stream(mut s: Seat, mut o: Options, mut told: str) needs { Sys, Rights, 
         s.point(mut screen)
         if now() >= counted + 1000000 {
             s.pipe.send(N_PACE, remote.pack_pace(screen.drew, sent))
+            if screen.relit() { s.pipe.send(N_HDR, screen.light.glow().pack()) }
             counted = now()
             screen.drew = 0
             sent = 0
@@ -328,7 +358,8 @@ fn Seat.stream(mut s: Seat, mut o: Options, mut told: str) needs { Sys, Rights, 
         } catch {
             WinError { step, code } => {
                 // A card encoder that never made a frame won't do better next time, except with a smaller one
-                if enc.hard && enc.made == 0 { if screen.w > 3840 { o.max_w = 3840 } else { o.soft = true } }
+                if screen.hdr && enc.made == 0 { s.give_up_hdr(step, code) }
+                else if enc.hard && enc.made == 0 { if screen.w > 3840 { o.max_w = 3840 } else { o.soft = true } }
                 fail WinError { step, code }
             }
         }
@@ -337,7 +368,7 @@ fn Seat.stream(mut s: Seat, mut o: Options, mut told: str) needs { Sys, Rights, 
         for f in frames {
             let g = f.grab
             let info = remote.FrameInfo {
-                id: 0, key: remote.has_settings(f.data, screen.hdr), w: screen.w.to_u16(), h: screen.h.to_u16(), at: g.drawn,
+                id: 0, key: remote.has_settings(f.data, screen.hdr), hdr: screen.hdr, w: screen.w.to_u16(), h: screen.h.to_u16(), at: g.drawn,
                 capture: gap(g.drawn, g.got), convert: gap(g.got, g.converted), encode: gap(g.converted, done),
             }
             s.pipe.send(N_FRAME, pack_frame(info, f.data))
@@ -365,7 +396,7 @@ pub fn run_screen(name: str, mut o: Options) needs { Sys, Rights, std.sys.Fs, Me
     start_windows()?
     let s = Seat { pipe: Pipe.new(h), live: false, need_key: true, desk: "", desk_h: 0, checked: 0, shows: true, screen_w: 0, pointed: false, jumped: false, win: false,
         wish: NO_WISH, borrowed: false, left_at: 0, closed: true, clip: Clipboard.new(), paster: Paster.new(), sound: Sound.new(sounds), hear: remote.Hear { on: false, quiet: false }, pad: Padder.new(), still: Still.new(), share_now: 1000, pause_until: 0, stiff: false, using: (0, 0),
-        view: remote.View { zoom: 0, fit: false, gather: 0 }, zoomed: 0, kept: false, asked: false, refused: 0, retry_at: 0, keeper: Keeper.new(), gathered: .None }
+        view: remote.View { zoom: 0, fit: false, gather: 0 }, zoomed: 0, kept: false, asked: false, refused: 0, retry_at: 0, keeper: Keeper.new(), gathered: .None, rich: false, dull: 0 }
     defer release_all()
     defer s.give_back()
     defer s.sound.stop()

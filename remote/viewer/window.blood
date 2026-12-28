@@ -16,6 +16,8 @@ pub extern service Gpu {
     fn pool_push() -> u64 = "objc_autoreleasePoolPush";
     fn pool_pop(p: u64) = "objc_autoreleasePoolPop";
     fn device_rgb() -> u64 = "CGColorSpaceCreateDeviceRGB";
+    fn space(name: u64) -> u64 = "CGColorSpaceCreateWithName";
+    @c_symbol("kCGColorSpaceITUR_2100_PQ") fn hdr10() -> std.ffi.Ptr<u64>;
     @objc("newCommandQueue") fn queue(d: Obj) -> Option<Obj>;
     @objc("commandBuffer") fn commands(q: Obj) -> Option<Obj>;
     @objc("presentDrawable:") fn present(c: Obj, d: Obj);
@@ -76,6 +78,14 @@ pub extern service App {
     @objc("setDrawableSize:") fn set_size(l: Obj, move s: Size);
     @objc("nextDrawable") fn next(l: Obj) -> Option<Obj>;
     @objc("texture") fn texture(d: Obj) -> Obj;
+    @objc("pixelFormat") fn format(t: Obj) -> u64;
+    @objc("setWantsExtendedDynamicRangeContent:") fn brighter(l: Obj, yes: bool);
+    @objc("setColorspace:") fn colors(l: Obj, space: u64);
+    @objc("setEDRMetadata:") fn limits(l: Obj, m: u64);
+    @objc_class("CAEDRMetadata") fn limits_class() -> Obj;
+    @objc("HDR10MetadataWithMinLuminance:maxLuminance:opticalOutputScale:") fn hdr10(c: Obj, least: f32, most: f32, scale: f32) -> Obj;
+    /// How many times brighter than plain white this screen can get, if everything else allows it.
+    @objc("maximumPotentialExtendedDynamicRangeColorComponentValue") fn headroom(s: Obj) -> f64;
     @objc("presentedTime") fn presented(d: Obj) -> f64;
     @objc("width") fn width(t: Obj) -> u64;
     @objc("height") fn height(t: Obj) -> u64;
@@ -179,7 +189,13 @@ pub struct Window { app: Obj, window: Obj, layer: Obj, queue: Obj, mode: Obj, ci
     pub picked: i64
     /// Whether the mouse belongs to a game: the Mac's pointer stays put, and only distances count.
     captured: bool
+    /// How bright HDR pictures get in nits, or 0 while the picture is plain.
+    peak: u16
 }
+
+/// Pixel formats: plain 8-bit BGRA, and 10 bits per color for HDR.
+const PLAIN: u64 = 80
+const RICH: u64 = 94
 
 pub fn open_window(title: str) -> Window needs { Sys, Gpu, App, Cf, Queue, std.Unsafe } fails { AppleError } {
     let app = App.shared(App.app_class())
@@ -197,8 +213,7 @@ pub fn open_window(title: str) -> Window needs { Sys, Gpu, App, Cf, Queue, std.U
     let layer = App.layer(App.layer_class())
     let _ = Cf.retain(layer.raw)
     App.set_device(layer, device)
-    // 80 is plain 8-bit BGRA
-    App.set_format(layer, 80)
+    App.set_format(layer, PLAIN)
     App.set_fb_only(layer, false)
     // In full screen, keep the picture's shape and leave the rest black
     App.gravity(layer, text("resizeAspect"))
@@ -224,7 +239,7 @@ pub fn open_window(title: str) -> Window needs { Sys, Gpu, App, Cf, Queue, std.U
     Cf.dict_set(ci_opts, Gpu.k_space().read(), none)
     let shared = Sys.calloc(2, 8)
     std.ffi.MutPtr.from_raw<u64>(shared).write_at(0, layer.raw)
-    Window { app, window, layer, queue, mode, ci, ci_opts, rgb: Gpu.device_rgb(), w: 0, h: 0, fetcher: Queue.new(0, 0), shared, asked: false, cursor: 0, inside: false, picked: 0, captured: false }
+    Window { app, window, layer, queue, mode, ci, ci_opts, rgb: Gpu.device_rgb(), w: 0, h: 0, fetcher: Queue.new(0, 0), shared, asked: false, cursor: 0, inside: false, picked: 0, captured: false, peak: 0 }
 }
 
 /// Handle keys, clicks, moves and so on without waiting. What's meant for the PC goes into `hands` and
@@ -406,6 +421,24 @@ pub fn Window.set_title(s: Window, t: str) needs { Sys, App, Input, std.Unsafe }
 
 pub fn Window.seen(s: Window) -> bool needs { App } { (App.occlusion(s.window) & 2) != 0 }
 
+/// Switch between plain color and HDR, where `peak` is the brightest in nits.
+pub fn Window.color(mut s: Window, hdr: bool, peak: u16) needs { App, Gpu, Cf, std.Unsafe } {
+    let want: u16 = if hdr { std.num.max(peak, 100) } else { 0 }
+    if want == s.peak { return }
+    if (want == 0) != (s.peak == 0) {
+        App.set_format(s.layer, if hdr { RICH } else { PLAIN })
+        App.brighter(s.layer, hdr)
+        let space = if hdr { Gpu.space(Gpu.hdr10().read()) } else { 0 }
+        App.colors(s.layer, space)
+        if space != 0 { Cf.release(space) }
+    }
+    s.peak = want
+    App.limits(s.layer, if hdr { App.hdr10(App.limits_class(), 0.0, want.to_f32(), remote.WHITE.to_f32()).raw } else { 0 })
+}
+
+/// Whether the screen that the window is on can show HDR.
+pub fn Window.can_glow(s: Window) -> bool needs { App } { if App.screen(s.window) is .Some(d) { App.headroom(d) > 1.05 } else { false } }
+
 /// Match the window to the video's shape.
 pub fn Window.fit(mut s: Window, w: u64, h: u64) needs { App } {
     if w == s.w && h == s.h { return }
@@ -450,8 +483,8 @@ pub fn Window.buffer(mut s: Window) -> Option<Obj> needs { App, Cf, Queue, std.U
         if answer != 1 {
             let b = Obj { raw: answer }
             let t = App.texture(b)
-            // One from before the video changed size is of no use
-            if App.width(t) == s.w && App.height(t) == s.h { return .Some(b) }
+            // One from before the video changed size or colors is of no use
+            if App.width(t) == s.w && App.height(t) == s.h && App.format(t) == (if s.peak == 0 { PLAIN } else { RICH }) { return .Some(b) }
             Cf.release(answer)
         }
     }

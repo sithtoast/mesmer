@@ -1,10 +1,10 @@
-/// Apple's hardware H.264 decoder, giving frames that stay in GPU memory.
+/// Apple's hardware decoder for H.264, and for HEVC with 10 bits, giving frames that stay in GPU memory.
 namespace viewer
 
 const NO_TIME: CmTime = CmTime { value: 0, timescale: 0, flags: 0, epoch: 0 }
 
 /// `result` holds the decoded frame, then the status.
-pub struct Decoder { session: u64, format: u64, result: u64, sps: Vec<u8>, pps: Vec<u8> }
+pub struct Decoder { session: u64, format: u64, result: u64, settings: Vec<Vec<u8>>, hdr: bool }
 
 @c_fn("remote_on_decoded")
 pub fn on_decoded(result: u64, _src: u64, status: i32, _flags: u32, img: u64, move _pts: CmTime, move _dur: CmTime) {
@@ -15,29 +15,29 @@ pub fn on_decoded(result: u64, _src: u64, status: i32, _flags: u32, img: u64, mo
     }
 }
 
-pub fn open_decoder(sps: Vec<u8>, pps: Vec<u8>) -> Decoder needs { Sys, Cf, Vt, std.Unsafe } fails { AppleError } {
-    let a = to_c(sps)
-    defer Sys.free(a)
-    let b = to_c(pps)
-    defer Sys.free(b)
-    let lists = Sys.calloc(4, 8)
+pub fn open_decoder(settings: Vec<Vec<u8>>, hdr: bool) -> Decoder needs { Sys, Cf, Vt, std.Unsafe } fails { AppleError } {
+    let n = settings.len()
+    // First where each of them is, then how long
+    let lists = Sys.calloc(n * 2, 8)
     defer Sys.free(lists)
     let l = std.ffi.MutPtr.from_raw<u64>(lists)
-    l.write_at(0, a)
-    l.write_at(1, b)
-    l.write_at(2, sps.len())
-    l.write_at(3, pps.len())
+    defer { for i in 0..n { Sys.free(l.read_at(i)) } }
+    for i in 0..n {
+        l.write_at(i, to_c(settings[i]))
+        l.write_at(n + i, settings[i].len())
+    }
     let format: u64 = 0
-    ok(Vt.format_from(0, 2, lists, lists + 16, 4, mut format), "read the video's settings")?
+    let made = if hdr { Vt.hevc_from(0, n, lists, lists + n * 8, 4, 0, mut format) } else { Vt.format_from(0, n, lists, lists + n * 8, 4, mut format) }
+    ok(made, "read the video's settings")?
 
     let spec = new_dict()
     defer Cf.release(spec)
     Cf.dict_set(spec, Vt.k_need_hw().read(), Cf.yes().read())
     let attrs = new_dict()
     defer Cf.release(attrs)
-    // NV12, video range: the decoder's own layout
-    let nv12: i32 = 0x34323076
-    let number = Cf.number(0, 3, mut nv12)
+    // Video range, with 10 bits or 8: the decoder's own layout
+    let layout: i32 = if hdr { 0x78343230 } else { 0x34323076 }
+    let number = Cf.number(0, 3, mut layout)
     defer Cf.release(number)
     let surface = new_dict()
     defer Cf.release(surface)
@@ -48,7 +48,7 @@ pub fn open_decoder(sps: Vec<u8>, pps: Vec<u8>) -> Decoder needs { Sys, Cf, Vt, 
     let session: u64 = 0
     ok(Vt.new(0, format, spec, attrs, DecodeCallback { func: Vt.on_decoded().raw(), refcon: result }, mut session), "open the hardware decoder")?
     ok(Vt.set(session, Vt.k_realtime().read(), Cf.yes().read()), "set real-time decoding")?
-    Decoder { session, format, result, sps: sps.clone(), pps: pps.clone() }
+    Decoder { session, format, result, settings: settings.clone(), hdr }
 }
 
 /// Decode one frame. The caller releases the result.
@@ -68,7 +68,10 @@ pub fn Decoder.decode(d: Decoder, body: [u8]) -> u64 needs { Cf, Vt, std.Unsafe 
     ok(Vt.decode(d.session, sample, 0, 0, 0), "decode a frame")?
     ok(p.read_at(1).to_i64().to_i32(), "finish decoding a frame")?
     if p.read_at(0) == 0 { fail AppleError { step: "get the decoded frame", status: 0 } }
-    p.read_at(0)
+    let img = p.read_at(0)
+    // Not every encoder says how its colors were made
+    if d.hdr { Vt.note(img, Vt.k_matrix().read(), Vt.wide_matrix().read(), 1) }
+    img
 }
 
 pub fn Decoder.close(d: Decoder) needs { Sys, Cf, Vt } {

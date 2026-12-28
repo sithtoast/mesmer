@@ -45,6 +45,7 @@ const PADS: i64 = 60
 pub const PAD_TEST: i64 = 61
 pub const MOUSE: i64 = 62
 pub const ABOUT: i64 = 63
+pub const HDR: i64 = 64
 /// Resolutions to choose from. Their items count up from 20. The PC uses the closest it has.
 const SIZES: [(u16, u16); 6] = [(3840, 2160), (5120, 1440), (2560, 1600), (2560, 1440), (1920, 1200), (1920, 1080)]
 
@@ -54,10 +55,11 @@ const ZOOMS: [u16; 6] = [0, 100, 125, 150, 175, 200]
 /// `pick` is the number of the resolution's menu item. `fit` is whether the PC's windows are made to fit, `hear`
 /// whether the PC's sound plays here, and `hush` whether its own speakers are silent meanwhile. `pads` is whether
 /// games on the PC get this Mac's controller, and `mouse` whether the PC may show them a mouse of its own.
+/// `hdr` is whether to show HDR when the PC's screen is in it.
 @derive(Copy, Eq)
-pub struct Choice { pick: i64, share: bool, zoom: u16, fit: bool, hear: bool, hush: bool, pads: bool, pub mouse: bool }
+pub struct Choice { pick: i64, share: bool, zoom: u16, fit: bool, hear: bool, hush: bool, pads: bool, pub mouse: bool, pub hdr: bool }
 
-const FIRST: Choice = Choice { pick: OWN, share: true, zoom: 0, fit: true, hear: true, hush: false, pads: true, mouse: true }
+const FIRST: Choice = Choice { pick: OWN, share: true, zoom: 0, fit: true, hear: true, hush: false, pads: true, mouse: true, hdr: true }
 
 /// Called by macOS. Passes the item's number on to the window, which looks at its events anyway.
 @c_fn("remote_menu_pick")
@@ -90,6 +92,8 @@ pub fn open_menus(win: Window) -> Menus needs { Sys, App, Menu, std.Unsafe } {
     add_item(sizes, "Match This Mac", MATCH, action, target)
     Menu.add(sizes, Menu.line(Menu.item_class()))
     for i in 0..SIZES.len { let (w, h) = SIZES[i]; add_item(sizes, "$w × $h", 20 + i.to_i64(), action, target) }
+    Menu.add(sizes, Menu.line(Menu.item_class()))
+    add_item(sizes, "HDR if the PC Uses It", HDR, action, target)
     let windows = add_menu(bar, "Windows")
     add_item(windows, "Fit Windows to the Screen", FIT, action, target)
     add_item(windows, "Gather All Windows Now", GATHER, action, target)
@@ -133,6 +137,7 @@ fn add_item(m: Obj, title: str, tag: i64, action: u64, target: u64) needs { Sys,
 /// Put the check marks where they belong.
 pub fn Menus.mark(m: Menus, c: Choice, game: bool) needs { Menu } {
     for tag in 10..26i64 { if Menu.find(m.sizes, tag) is .Some(i) { Menu.check(i, if tag == c.pick { 1 } else { 0 }) } }
+    if Menu.find(m.sizes, HDR) is .Some(i) { Menu.check(i, if c.hdr { 1 } else { 0 }) }
     for i in 0..ZOOMS.len { if Menu.find(m.windows, 40 + i.to_i64()) is .Some(z) { Menu.check(z, if ZOOMS[i] == c.zoom { 1 } else { 0 }) } }
     if Menu.find(m.windows, FIT) is .Some(i) { Menu.check(i, if c.fit { 1 } else { 0 }) }
     if Menu.find(m.mouse, GAME) is .Some(i) { Menu.check(i, if game { 1 } else { 0 }) }
@@ -151,6 +156,7 @@ pub fn Choice.after(c: Choice, item: i64) -> Choice {
     if item == HUSH { to.hush = !c.hush }
     if item == PADS { to.pads = !c.pads }
     if item == MOUSE { to.mouse = !c.mouse }
+    if item == HDR { to.hdr = !c.hdr }
     if item >= 40 && item < 40 + ZOOMS.len.to_i64() { to.zoom = ZOOMS[(item - 40).to_u64()] }
     if item == OWN || item == MATCH || (item >= 20 && item < 20 + SIZES.len.to_i64()) { to.pick = item }
     to
@@ -204,10 +210,11 @@ test "it's said when the PC lacks a size" {
 }
 
 /// As stored: the resolution, whether to share copied text, the zoom, whether to make windows fit, whether to
-/// play sound, whether to silence the PC, whether to use a controller, and whether the PC may show a mouse of its own.
+/// play sound, whether to silence the PC, whether to use a controller, whether the PC may show a mouse of its own, and
+/// whether to show HDR.
 fn Choice.words(c: Choice) -> str {
     let w = c.wish((0, 0))
-    "resolution ${if c.pick == MATCH { "match" } else if w.w == 0 { "own" } else { "${w.w}x${w.h}" }}\nclipboard ${if c.share { "on" } else { "off" }}\nzoom ${c.zoom}\nwindows ${if c.fit { "fit" } else { "stay" }}\nsound ${if c.hear { "on" } else { "off" }}\nspeakers ${if c.hush { "silent" } else { "on" }}\ncontroller ${if c.pads { "on" } else { "off" }}\nmouse ${if c.mouse { "on" } else { "off" }}\n"
+    "resolution ${if c.pick == MATCH { "match" } else if w.w == 0 { "own" } else { "${w.w}x${w.h}" }}\nclipboard ${if c.share { "on" } else { "off" }}\nzoom ${c.zoom}\nwindows ${if c.fit { "fit" } else { "stay" }}\nsound ${if c.hear { "on" } else { "off" }}\nspeakers ${if c.hush { "silent" } else { "on" }}\ncontroller ${if c.pads { "on" } else { "off" }}\nmouse ${if c.mouse { "on" } else { "off" }}\nhdr ${if c.hdr { "on" } else { "off" }}\n"
 }
 
 fn read_choice(s: str) -> Choice {
@@ -225,12 +232,13 @@ fn read_choice(s: str) -> Choice {
     if lines.len() > 5 && lines[5] == "speakers silent" { c.hush = true }
     if lines.len() > 6 && lines[6] == "controller off" { c.pads = false }
     if lines.len() > 7 && lines[7] == "mouse off" { c.mouse = false }
+    if lines.len() > 8 && lines[8] == "hdr off" { c.hdr = false }
     c
 }
 
 test "choices are stored and understood" {
     let c = FIRST
-    for item in [OWN, MATCH, SHARE, FIT, HUSH, PADS, MOUSE, 43i64, 20, 25] { c = c.after(item); assert read_choice(c.words()) == c }
+    for item in [OWN, MATCH, SHARE, FIT, HUSH, PADS, MOUSE, HDR, 43i64, 20, 25] { c = c.after(item); assert read_choice(c.words()) == c }
     assert c.after(26) == c && c.after(12) == c && c.after(46) == c && c.after(GATHER) == c && c.after(PAD_TEST) == c && c.after(ABOUT) == c
     assert c.view(3) == remote.View { zoom: 150, fit: false, gather: 3 }
     assert c.wish((1, 2)) == remote.Wish { w: 1920, h: 1080, share: false }

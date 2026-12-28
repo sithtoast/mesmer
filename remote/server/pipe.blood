@@ -55,6 +55,8 @@ pub const N_PAD_TEST: u8 = 44
 pub const N_MOUSE: u8 = 45
 /// Screen to network, once a second: how many pictures Windows drew and how many we sent, ready for the viewer.
 pub const N_PACE: u8 = 46
+/// HDR. Network to screen: 1 if the viewer wants it, else 0. The other way: how the screen is, ready for the viewer.
+pub const N_HDR: u8 = 47
 const MOST: u64 = 16777216
 
 pub struct Note { kind: u8, body: Vec<u8> }
@@ -173,7 +175,7 @@ test "events survive the pipe" {
 /// A frame's description without its number, which the network part gives it, then the video.
 pub fn pack_frame(f: remote.FrameInfo, data: [u8]) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(data.len + 25)
-    b.push_byte(if f.key { 1 } else { 0 })
+    b.push_byte(f.flags())
     b.push_u16_le(f.w)
     b.push_u16_le(f.h)
     b.push_u64_le(f.at)
@@ -187,7 +189,7 @@ pub fn pack_frame(f: remote.FrameInfo, data: [u8]) -> Vec<u8> {
 pub fn unpack_frame(b: [u8], id: u32) -> Option<remote.FrameInfo> {
     if b.len <= 25 { return .None }
     .Some(remote.FrameInfo {
-        id, key: b[0] == 1, w: std.bytes.load_u16_le(b, 1), h: std.bytes.load_u16_le(b, 3), at: std.bytes.load_u64_le(b, 5),
+        id, key: b[0] & 1 != 0, hdr: b[0] & 2 != 0, w: std.bytes.load_u16_le(b, 1), h: std.bytes.load_u16_le(b, 3), at: std.bytes.load_u64_le(b, 5),
         capture: std.bytes.load_u32_le(b, 13), convert: std.bytes.load_u32_le(b, 17), encode: std.bytes.load_u32_le(b, 21),
     })
 }

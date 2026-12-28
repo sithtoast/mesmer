@@ -292,6 +292,19 @@ Package {
             "windowNumber",
             "setLevel:",
             "CMVideoFormatDescriptionCreateFromH264ParameterSets",
+            "CMVideoFormatDescriptionCreateFromHEVCParameterSets",
+            "CVBufferSetAttachment",
+            "kCVImageBufferYCbCrMatrixKey",
+            "kCVImageBufferYCbCrMatrix_ITU_R_2020",
+            "CGColorSpaceCreateWithName",
+            "kCGColorSpaceITUR_2100_PQ",
+            "CAEDRMetadata",
+            "pixelFormat",
+            "setWantsExtendedDynamicRangeContent:",
+            "setColorspace:",
+            "setEDRMetadata:",
+            "HDR10MetadataWithMinLuminance:maxLuminance:opticalOutputScale:",
+            "maximumPotentialExtendedDynamicRangeColorComponentValue",
         ]
         macos: Link { frameworks: ["CoreFoundation", "CoreVideo", "CoreMedia", "VideoToolbox", "QuartzCore", "Metal", "AppKit", "CoreImage", "CoreGraphics", "Security", "SystemConfiguration", "AudioToolbox", "ImageIO", "GameController"] }
     }
