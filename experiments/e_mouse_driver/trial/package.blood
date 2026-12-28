@@ -1,0 +1,10 @@
+/// Stands in for Windows' driver framework, to test the mouse driver without installing it.
+Package {
+    name: "trial"
+    version: "0.1.0"
+    entry: "trial.main"
+    ffi: Ffi {
+        symbols: ["@indirect", "calloc", "LoadLibraryW", "GetProcAddress", "GetLastError", "trial_*"]
+        windows: Link { libs: ["kernel32"] }
+    }
+}

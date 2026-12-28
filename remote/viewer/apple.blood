@@ -1,0 +1,71 @@
+/// The Apple C functions the viewer calls. Core Foundation objects cross as plain addresses.
+namespace viewer
+
+@derive(Copy) @repr(C)
+pub struct CmTime { value: i64, timescale: i32, flags: u32, epoch: i64 }
+@derive(Copy) @repr(C)
+pub struct CmTiming { duration: CmTime, pts: CmTime, dts: CmTime }
+@derive(Copy) @repr(C)
+pub struct DecodeCallback { func: u64, refcon: u64 }
+
+pub extern service Sys {
+    fn calloc(n: u64, size: u64) -> u64 = "calloc";
+    fn free(p: u64) = "free";
+    /// Seconds on the clock Apple also uses for display times.
+    fn now() -> f64 = "CACurrentMediaTime";
+    fn poll(fds: u64, n: u32, ms: i32) -> i32 = "poll";
+    fn set_option(fd: i32, level: i32, name: i32, mut v: i32, len: u32) -> i32 = "setsockopt";
+}
+
+/// Work done on another thread.
+pub extern service Queue {
+    fn new(name: u64, kind: u64) -> u64 = "dispatch_queue_create";
+    fn run(queue: u64, arg: u64, work: std.ffi.CFn<fn(u64) -> ()>) = "dispatch_async_f";
+    @c_symbol("remote_fetch_buffer") fn fetch() -> std.ffi.CFn<fn(u64) -> ()>;
+}
+
+pub extern service Cf {
+    fn retain(o: u64) -> u64 = "CFRetain";
+    fn release(o: u64) = "CFRelease";
+    fn number(alloc: u64, kind: i64, mut v: i32) -> u64 = "CFNumberCreate";
+    fn dict(alloc: u64, cap: i64, kcb: std.ffi.Ptr<u64>, vcb: std.ffi.Ptr<u64>) -> u64 = "CFDictionaryCreateMutable";
+    fn dict_set(d: u64, k: u64, v: u64) = "CFDictionarySetValue";
+    @c_symbol("kCFTypeDictionaryKeyCallBacks") fn key_cb() -> std.ffi.Ptr<u64>;
+    @c_symbol("kCFTypeDictionaryValueCallBacks") fn value_cb() -> std.ffi.Ptr<u64>;
+    @c_symbol("kCFBooleanTrue") fn yes() -> std.ffi.Ptr<u64>;
+    @c_symbol("kCFBooleanFalse") fn no() -> std.ffi.Ptr<u64>;
+    @c_symbol("kCVPixelBufferPixelFormatTypeKey") fn k_format() -> std.ffi.Ptr<u64>;
+    @c_symbol("kCVPixelBufferMetalCompatibilityKey") fn k_metal() -> std.ffi.Ptr<u64>;
+    @c_symbol("kCVPixelBufferIOSurfacePropertiesKey") fn k_surface() -> std.ffi.Ptr<u64>;
+}
+
+pub extern service Vt {
+    fn format_from(alloc: u64, n: u64, ptrs: u64, sizes: u64, hdr: i32, mut out: u64) -> i32 = "CMVideoFormatDescriptionCreateFromH264ParameterSets";
+    fn block(alloc: u64, mem: u64, len: u64, block_alloc: u64, src: u64, off: u64, data_len: u64, flags: u32, mut out: u64) -> i32 = "CMBlockBufferCreateWithMemoryBlock";
+    fn fill(@ptr src: [u8], bb: u64, off: u64, len: u64) -> i32 = "CMBlockBufferReplaceDataBytes";
+    fn sample(alloc: u64, data: u64, fmt: u64, n: i64, nt: i64, timing: CmTiming, ns: i64, sizes: u64, mut out: u64) -> i32 = "CMSampleBufferCreateReady";
+    fn new(alloc: u64, fmt: u64, spec: u64, attrs: u64, cb: DecodeCallback, mut out: u64) -> i32 = "VTDecompressionSessionCreate";
+    fn decode(s: u64, sb: u64, flags: u32, src: u64, info: u64) -> i32 = "VTDecompressionSessionDecodeFrame";
+    fn end(s: u64) = "VTDecompressionSessionInvalidate";
+    fn set(s: u64, k: u64, v: u64) -> i32 = "VTSessionSetProperty";
+    @c_symbol("kVTDecompressionPropertyKey_RealTime") fn k_realtime() -> std.ffi.Ptr<u64>;
+    @c_symbol("kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder") fn k_need_hw() -> std.ffi.Ptr<u64>;
+    @c_symbol("remote_on_decoded") fn on_decoded() -> std.ffi.CFn<fn(u64, u64, i32, u32, u64, move CmTime, move CmTime) -> ()>;
+}
+
+/// An Apple call that failed, and where.
+pub struct AppleError { step: str, status: i32 }
+
+pub fn ok(status: i32, step: str) fails { AppleError } {
+    if status != 0 { fail AppleError { step: step.clone(), status } }
+}
+
+pub fn new_dict() -> u64 needs { Cf } { Cf.dict(0, 0, Cf.key_cb(), Cf.value_cb()) }
+
+/// A copy that C code can read, with a zero at the end. Free it after use.
+pub fn to_c(bytes: [u8]) -> u64 needs { Sys, std.Unsafe } {
+    let mem = Sys.calloc(bytes.len + 1, 1)
+    let p = std.ffi.MutPtr.from_raw<u8>(mem)
+    for i in 0..bytes.len { p.write_at(i, bytes[i]) }
+    mem
+}

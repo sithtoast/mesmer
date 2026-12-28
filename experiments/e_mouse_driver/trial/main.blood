@@ -1,0 +1,104 @@
+/// Loads the driver and plays the part of Windows' framework: takes its registration, hands it a device, asks
+/// what Windows would ask, and prints each step.
+namespace trial
+
+extern service W {
+    fn calloc(n: u64, size: u64) -> u64 = "calloc";
+    fn load(@ptr name: [u16]) -> u64 = "LoadLibraryW";
+    fn find(library: u64, name: u64) -> u64 = "GetProcAddress";
+    fn problem() -> u32 = "GetLastError";
+    @c_symbol("trial_bind") fn bind_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("trial_driver") fn driver_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> i32>;
+    @c_symbol("trial_filter") fn filter_fn() -> std.ffi.CFn<fn(u64, u64) -> ()>;
+    @c_symbol("trial_device") fn device_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>;
+    @c_symbol("trial_queue") fn queue_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> i32>;
+    @c_symbol("trial_output") fn output_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> i32>;
+    @c_symbol("trial_finish") fn finish_fn() -> std.ffi.CFn<fn(u64, u64, i32, u64) -> ()>;
+    @c_symbol("trial_forward") fn forward_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+}
+
+extern service F {
+    @indirect fn entry(f: u64, a: u64, b: u64, c: u64, d: u64) -> i32;
+    @indirect fn add(f: u64, driver: u64, init: u64) -> i32;
+    @indirect fn ask(f: u64, queue: u64, request: u64, out: u64, inn: u64, code: u32) -> ();
+}
+
+fn get(p: u64, at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read_at(at) }
+fn get4(p: u64, at: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p).read_at(at) }
+fn get1(p: u64, at: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(p).read_at(at) }
+fn put(p: u64, at: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write_at(at, v) }
+fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+// Our own block doubles as the driver's "globals": 0 its device callback, 1 its request callback, from 8 on the
+// room for answers.
+@c_fn("trial_bind") pub fn bind(context: u64, info: u64, globals: u64) -> i32 {
+    provide { std.sys.Host, std.Unsafe } {
+        let name: Vec<u16> = []
+        for i in 0..20u64 { let c = std.ffi.Ptr.from_raw<u16>(get(info, 1)).read_at(i); if c == 0 { break }; name.push(c) }
+        say("connects: size ${get4(info, 0)}, ${std.utf16.utf16_to_utf8_lossy(name.view_of())}, version ${get4(info, 4)}.${get4(info, 5)}.${get4(info, 6)}, ${get4(info, 7)} functions")
+        put(get(info, 4), 0, get(context, 0))
+        put(globals, 0, get(context, 1))
+        0
+    }
+}
+@c_fn("trial_driver") pub fn driver(g: u64, object: u64, path: u64, _a: u64, config: u64, _out: u64) -> i32 {
+    provide { std.sys.Host, std.Unsafe } { say("driver $object, path $path, settings of ${get4(config, 0)} bytes"); put(g, 0, get(config, 1)); 0 }
+}
+@c_fn("trial_filter") pub fn filter(_g: u64, init: u64) { provide { std.sys.Host } { say("sits on top of Windows' part, for $init") } }
+@c_fn("trial_device") pub fn device(_g: u64, init: u64, _a: u64, out: u64) -> i32 {
+    provide { std.sys.Host, std.Unsafe } { say("device made from ${get(init, 0)}"); put(out, 0, 0xD0); 0 }
+}
+@c_fn("trial_queue") pub fn queue(g: u64, d: u64, c: u64, _a: u64, out: u64) -> i32 {
+    provide { std.sys.Host, std.Unsafe } {
+        say("queue for $d: ${get4(c, 0)} bytes, kind ${get4(c, 1)}, power ${get4(c, 2)}, main ${get1(c, 13)}, at once ${get4(c, 20)}")
+        if get(c, 5) != 0 { put(g, 1, get(c, 5)) }
+        put(out, 0, 0xE0 + get4(c, 1).to_u64())
+        0
+    }
+}
+@c_fn("trial_output") pub fn output(g: u64, _r: u64, least: u64, buf: u64, size: u64) -> i32 {
+    provide { std.Unsafe } { if least > 256 { return -1 }; put(buf, 0, g + 64); put(size, 0, 256); 0 }
+}
+@c_fn("trial_finish") pub fn finish(g: u64, r: u64, status: i32, size: u64) {
+    provide { std.sys.Host, std.Unsafe } {
+        let bytes: Vec<str> = []
+        for i in 0..size { bytes.push("${get1(g + 64, i)}") }
+        say("  request $r answered with ${status}, $size bytes: ${std.text.join(bytes, " ")}")
+    }
+}
+@c_fn("trial_forward") pub fn forward(_g: u64, r: u64, q: u64) -> i32 { provide { std.sys.Host } { say("  request $r waits in queue $q"); 0 } }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe, W } { provide { F } {
+        let args = std.os.args()
+        if args.len() == 0 { say("which driver?"); return 2 }
+        let library = W.load(std.sys.utf8_to_utf16_nul(args[0]))
+        if library == 0 { say("could not load it (code ${W.problem()})"); return 1 }
+        let name = W.calloc(32, 1)
+        let letters = "FxDriverEntryUm"
+        for i in 0..letters.len() { std.ffi.MutPtr.from_raw<u8>(name).write_at(i, letters.byte(i)) }
+        let entry = W.find(library, name)
+        if entry == 0 { say("no way in"); return 1 }
+        let (table, g, context, loader) = (W.calloc(257, 8), W.calloc(64, 8), W.calloc(2, 8), W.calloc(7, 8))
+        put(table, 25, W.device_fn().raw())
+        put(table, 57, W.driver_fn().raw())
+        put(table, 67, W.filter_fn().raw())
+        put(table, 85, W.queue_fn().raw())
+        put(table, 164, W.finish_fn().raw())
+        put(table, 169, W.output_fn().raw())
+        put(table, 174, W.forward_fn().raw())
+        put(context, 0, table)
+        put(context, 1, g)
+        std.ffi.MutPtr.from_raw<u32>(loader).write(0x38)
+        put(loader, 1, W.bind_fn().raw())
+        say("start: ${F.entry(entry, loader, context, 11, 22)}")
+        if get(g, 0) == 0 { say("it wants no devices"); return 1 }
+        say("new device: ${F.add(get(g, 0), 33, 44)}")
+        if get(g, 1) == 0 { say("it takes no requests"); return 1 }
+        for (code, what) in [(0xB0003u32, "description"), (0xB0007, "reports"), (0xB0027, "identity"), (0xB000B, "read"), (0xB0013, "a name")] {
+            say("asks for $what")
+            F.ask(get(g, 1), 0xE2, 99, 256, 0, code)
+        }
+        0
+    } }
+}

@@ -1,0 +1,122 @@
+/// The Windows functions this test calls. Handles and COM objects cross as plain addresses.
+namespace a_lockscreen
+
+@derive(Copy) @repr(C)
+pub struct ServiceStatus { kind: u32, state: u32, accepts: u32, exit: u32, step: u32, checkpoint: u32, hint: u32 }
+
+/// `INPUT` holding a `KEYBDINPUT`, 40 bytes on 64-bit Windows.
+@derive(Copy) @repr(C)
+pub struct KeyInput { kind: u32, pad: u32, vk: u16, scan: u16, flags: u32, time: u32, pad2: u32, extra: u64, tail: u64 }
+
+pub extern service Kernel {
+    fn calloc(n: u64, size: u64) -> u64 = "calloc";
+    fn free(p: u64) = "free";
+    fn last_error() -> u32 = "GetLastError";
+    fn exe_path(module: u64, @ptr mut buf: [u16], len: u32) -> u32 = "GetModuleFileNameW";
+    fn this_process() -> u64 = "GetCurrentProcess";
+    fn close(h: u64) -> i32 = "CloseHandle";
+    fn sleep(ms: u32) = "Sleep";
+    fn console_session() -> u32 = "WTSGetActiveConsoleSessionId";
+    fn session_info(server: u64, session: u32, what: i32, mut buf: u64, mut bytes: u32) -> i32 = "WTSQuerySessionInformationW";
+    fn free_info(p: u64) = "WTSFreeMemory";
+    fn std_handle(which: u32) -> u64 = "GetStdHandle";
+    fn get_mode(h: u64, mut mode: u32) -> i32 = "GetConsoleMode";
+    fn set_mode(h: u64, mode: u32) -> i32 = "SetConsoleMode";
+    fn read_console(h: u64, buf: u64, len: u32, mut got: u32, control: u64) -> i32 = "ReadConsoleW";
+}
+
+pub extern service Service {
+    fn manager(machine: u64, db: u64, access: u32) -> u64 = "OpenSCManagerW";
+    fn create(m: u64, @ptr name: [u16], @ptr title: [u16], access: u32, kind: u32, start: u32, on_error: u32,
+        @ptr cmd: [u16], group: u64, tag: u64, deps: u64, account: u64, password: u64) -> u64 = "CreateServiceW";
+    fn start(s: u64, argc: u32, argv: u64) -> i32 = "StartServiceW";
+    fn query(s: u64, mut st: ServiceStatus) -> i32 = "QueryServiceStatus";
+    fn delete(s: u64) -> i32 = "DeleteService";
+    fn close(s: u64) -> i32 = "CloseServiceHandle";
+    fn dispatch(table: u64) -> i32 = "StartServiceCtrlDispatcherW";
+    fn on_control(@ptr name: [u16], cb: std.ffi.CFn<fn(u32) -> ()>) -> u64 = "RegisterServiceCtrlHandlerW";
+    fn report(h: u64, st: ServiceStatus) -> i32 = "SetServiceStatus";
+}
+
+pub extern service Token {
+    fn open(process: u64, access: u32, mut out: u64) -> i32 = "OpenProcessToken";
+    fn copy(t: u64, access: u32, attrs: u64, level: i32, kind: i32, mut out: u64) -> i32 = "DuplicateTokenEx";
+    fn set(t: u64, what: i32, mut value: u32, len: u32) -> i32 = "SetTokenInformation";
+    fn run(t: u64, app: u64, cmd: u64, pa: u64, ta: u64, inherit: i32, flags: u32, env: u64, dir: u64, si: u64, pi: u64) -> i32 = "CreateProcessAsUserW";
+    fn reg_u32(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: u64, mut value: u32, mut len: u32) -> i32 = "RegGetValueW";
+}
+
+pub extern service Desk {
+    fn input_desktop(flags: u32, inherit: i32, access: u32) -> u64 = "OpenInputDesktop";
+    fn attach(d: u64) -> i32 = "SetThreadDesktop";
+    fn close(d: u64) -> i32 = "CloseDesktop";
+    fn info(d: u64, what: i32, @ptr mut buf: [u16], bytes: u32, needed: u64) -> i32 = "GetUserObjectInformationW";
+    fn lock() -> i32 = "LockWorkStation";
+    fn send(n: u32, @ptr events: [KeyInput], size: i32) -> u32 = "SendInput";
+    fn key_for(ch: u16) -> i16 = "VkKeyScanW";
+    fn scan_for(vk: u32, how: u32) -> u32 = "MapVirtualKeyW";
+}
+
+pub extern service Graphics {
+    fn factory(@ptr id: [u8], mut out: u64) -> i32 = "CreateDXGIFactory1";
+    fn device(adapter: u64, kind: u32, software: u64, flags: u32, levels: u64, n: u32, sdk: u32,
+        mut dev: u64, level: u64, mut ctx: u64) -> i32 = "D3D11CreateDevice";
+}
+
+/// Calls through a COM object's function table. `f` is the function's address, `o` the object.
+pub extern service Com {
+    @indirect fn query(f: u64, o: u64, @ptr id: [u8], mut out: u64) -> i32;
+    @indirect fn release(f: u64, o: u64) -> u32;
+    @indirect fn get_indexed(f: u64, o: u64, i: u32, mut out: u64) -> i32;
+    @indirect fn describe(f: u64, o: u64, desc: u64) -> i32;
+    @indirect fn describe_texture(f: u64, o: u64, desc: u64);
+    @indirect fn duplicate(f: u64, o: u64, dev: u64, mut out: u64) -> i32;
+    @indirect fn next_frame(f: u64, o: u64, ms: u32, info: u64, mut out: u64) -> i32;
+    @indirect fn done_frame(f: u64, o: u64) -> i32;
+    @indirect fn new_texture(f: u64, o: u64, desc: u64, data: u64, mut out: u64) -> i32;
+    @indirect fn copy(f: u64, o: u64, dst: u64, src: u64);
+    @indirect fn map(f: u64, o: u64, res: u64, sub: u32, how: u32, flags: u32, out: u64) -> i32;
+    @indirect fn unmap(f: u64, o: u64, res: u64, sub: u32);
+}
+
+/// Addresses of this package's own service callbacks.
+pub extern service Callbacks {
+    @c_symbol("a_lockscreen_service_main") fn service_main() -> std.ffi.CFn<fn(u32, u64) -> ()>;
+    @c_symbol("a_lockscreen_service_control") fn service_control() -> std.ffi.CFn<fn(u32) -> ()>;
+}
+
+/// A Windows call that failed: which step, and Windows' error code.
+@derive(Show)
+pub struct WinError { step: str, code: u32 }
+
+pub fn wide(s: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(s) }
+
+/// Succeeds when a Windows call returned non-zero.
+pub fn yes(result: i32, step: str) needs { Kernel } fails { WinError } {
+    if result == 0 { fail WinError { step: step.clone(), code: Kernel.last_error() } }
+}
+
+/// Succeeds when a graphics call returned zero or more.
+pub fn hr(result: i32, step: str) fails { WinError } {
+    if result < 0 { fail WinError { step: step.clone(), code: result.to_u32() } }
+}
+
+/// Full path of this program.
+pub fn exe_path() -> str needs { Kernel } fails { WinError } {
+    let buf: Vec<u16> = []
+    for _ in 0..4096 { buf.push(0) }
+    let n = Kernel.exe_path(0, mut buf, 4096).to_u64()
+    if n == 0 || n >= 4096 { fail WinError { step: "find this program's path", code: Kernel.last_error() } }
+    std.utf16.utf16_to_utf8_lossy(buf.view_of()[0..n])
+}
+
+/// The folder part of a Windows path, without the last backslash.
+pub fn folder_of(path: str) -> str {
+    let end = path.len()
+    for i in 0..path.len() { if path.byte(i) == 92u8 { end = i } }
+    path[0..end].clone()
+}
+
+test "folder_of drops the file name" {
+    assert folder_of(r"C:\Some Folder\a.exe") == r"C:\Some Folder"
+}

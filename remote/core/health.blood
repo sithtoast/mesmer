@@ -1,0 +1,201 @@
+/// How the network is doing. The viewer reports twenty times a second, and the PC adapts: less video when a
+/// queue builds up, and spare pieces when packets get lost. Loss alone doesn't mean less video, because
+/// Wi-Fi loses packets even when it's far from full.
+namespace remote
+
+/// Viewer to PC. Sending it also says that the viewer understands spare pieces.
+pub const MSG_REPORT: u8 = 16
+const REPORT: u64 = 17
+const REPORT_EVERY: u64 = 50000
+/// A queue this long, in microseconds, is too much, and this short is none.
+const LONG: u64 = 25000
+const SHORT: u64 = 10000
+
+/// The viewer's side. `base` holds the quickest trips of this and the previous 5 seconds. The clocks of the
+/// two computers differ, so a trip only means something compared with others.
+pub struct Meter { base: (i64, i64), turned: u64, quick: Option<i64>, sent_at: u64 }
+
+const NEVER: i64 = 0x3FFFFFFFFFFFFFFF
+
+pub fn Meter.new() -> Meter { Meter { base: (NEVER, NEVER), turned: 0, quick: .None, sent_at: 0 } }
+
+/// The first piece of a frame arrived at `now` on our clock, and was sent at `sent` on the PC's.
+pub fn Meter.arrived(mut r: Meter, sent: u64, now: u64) {
+    let trip = now.to_i64() - sent.to_i64()
+    if now > r.turned + 5000000 { r.base = (trip, r.base.0); r.turned = now }
+    if trip < r.base.0 { r.base = (trip, r.base.1) }
+    if !(r.quick is .Some(q) && q <= trip) { r.quick = .Some(trip) }
+}
+
+/// A report, when it's time for one. `next` and `arrived` count the PC's packets.
+pub fn Meter.report(mut r: Meter, next: u64, arrived: u64, trip: u64, now: u64) -> Option<Vec<u8>> {
+    if now < r.sent_at + REPORT_EVERY { return .None }
+    r.sent_at = now
+    let least = std.num.min(r.base.0, r.base.1)
+    let queue: u64 = if r.quick is .Some(q) && q > least { (q - least).to_u64() } else { 0 }
+    r.quick = .None
+    let b = std.bytes.Bytes.with_capacity(REPORT)
+    b.push_byte(MSG_REPORT)
+    b.push_u32_le((next & 0xFFFFFFFF).to_u32())
+    b.push_u32_le((arrived & 0xFFFFFFFF).to_u32())
+    b.push_u32_le(std.num.min(queue, 60000000).to_u32())
+    b.push_u32_le(std.num.min(trip, 60000000).to_u32())
+    .Some(b.into_vec())
+}
+
+/// The PC's side. `share` is how much of the full bitrate to use, and `guard` how many packets to expect to
+/// lose, both in thousandths.
+pub struct Governor {
+    pub share: u64, pub lowest: u64
+    /// For how many microseconds to send no pictures, so that a queue can empty. Whoever obeys sets it to 0.
+    pub pause: u64, guard: u64, heard: bool
+    /// The last report's counts, and those since when we add up losses.
+    next: u32, arrived: u32, from_next: u32, from_missing: u32
+    /// When the queue got long, with the counts then. And when we last sent less, with the queue then.
+    long_at: u64, long_sent: u64, long_arrived: u32, long_bits: u64, cut_at: u64, cut_queue: u64
+}
+
+pub fn Governor.new() -> Governor {
+    Governor { share: 1000, lowest: 1000, pause: 0, guard: 0, heard: false, next: 0, arrived: 0, from_next: 0, from_missing: 0,
+        long_at: 0, long_sent: 0, long_arrived: 0, long_bits: 0, cut_at: 0, cut_queue: 0 }
+}
+
+/// Take in a report. `sent` is how many packets we have sent, `bits` how much video, and `full` the full
+/// bitrate.
+pub fn Governor.hear(mut g: Governor, m: [u8], sent: u64, bits: u64, full: u64, now: u64) {
+    if m.len != REPORT || m[0] != MSG_REPORT { return }
+    let (next, arrived) = (std.bytes.load_u32_le(m, 1), std.bytes.load_u32_le(m, 5))
+    let queue = std.bytes.load_u32_le(m, 9).to_u64()
+    let trip = std.bytes.load_u32_le(m, 13).to_u64()
+    // Late or impossible
+    if arrived > next || next.to_u64() > sent || (g.heard && next < g.next) { return }
+    let missing = next - arrived
+    if !g.heard { g.heard = true; g.from_next = next; g.from_missing = missing }
+    g.next = next
+    g.arrived = arrived
+    // Enough packets for the share to mean something
+    g.guard = g.guard * 99 / 100
+    let some = (next - g.from_next).to_u64()
+    let lost: u64 = 0
+    if some >= 60 {
+        // Late packets can make up for earlier ones
+        if missing > g.from_missing { lost = (missing - g.from_missing).to_u64() * 1000 / some }
+        g.guard = std.num.max(g.guard, lost)
+        g.from_next = next
+        g.from_missing = missing
+    }
+    if queue < LONG { g.long_at = 0 } else if g.long_at == 0 {
+        g.long_at = now
+        g.long_sent = sent
+        g.long_arrived = arrived
+        g.long_bits = bits
+    } else if now >= g.long_at + 45000 && (now > g.cut_at + 1000000 || (now > g.cut_at + 300000 + trip && queue * 10 > g.cut_queue * 8)) {
+        // Aim a little below what came through
+        let (out, through) = (sent - g.long_sent, (arrived - g.long_arrived).to_u64())
+        let part = if out == 0 { 820 } else { through * 900 / out }
+        // The longer the queue, the more room it needs to empty
+        part = part * (1000 - std.num.min(queue / 400, 500)) / 1000
+        // The picture may need far less than the full bitrate, so start from what it really used
+        let used = (bits - g.long_bits) * 1000000 / (now - g.long_at) * 1000 / std.num.max(full, 1)
+        if used > 0 { g.share = std.num.min(g.share, used) }
+        g.cut(std.num.clamp(part, 300, 820), queue, now)
+    }
+    // Some networks throw away what's too much instead of queueing it
+    if lost > 100 && now > g.cut_at + 500000 { g.cut(800, queue, now) }
+    if queue < SHORT && now > g.cut_at + 1000000 { g.share = std.num.min(g.share + std.num.max(g.share / 60, 2), 1000) }
+}
+
+fn Governor.cut(mut g: Governor, part: u64, queue: u64, now: u64) {
+    g.share = std.num.max(g.share * part / 1000, 60)
+    g.lowest = std.num.min(g.lowest, g.share)
+    g.cut_at = now
+    g.cut_queue = queue
+    // Pictures that wait behind old ones are of no use. But a longer gap would be worse than the wait.
+    if queue > LONG { g.pause = std.num.min(queue, 150000) }
+    g.long_at = 0
+}
+
+/// For how many pieces to send a spare one, or 0 for none.
+pub fn Governor.spare(g: Governor) -> u64 { if g.guard < 3 { 0 } else if g.guard < 10 { 10 } else if g.guard < 30 { 5 } else { 3 } }
+
+/// A pretend network for 20 seconds: a sender with 120 frames per second, 30 Mbps at most, and a picture
+/// that needs `need` bits per second. And a link that carries `link(time)` of them. Returns the governor, and for each second the longest queue in
+/// microseconds and the share at its end.
+fn pretend(need: u64, link: fn(u64) -> u64, lose: u64) -> (Governor, Vec<(u64, u64)>) {
+    let g = Governor.new()
+    let r = Meter.new()
+    let out: Vec<(u64, u64)> = []
+    let (now, free, sent, arrived, dice): (u64, u64, u64, u64, u64) = (1000000, 0, 0, 0, 7)
+    let full: u64 = 30000000
+    // Packets and frames under way: when they arrive, and when the frame was sent
+    let way: Vec<(u64, u64)> = []
+    let (worst, hold): (u64, u64) = (0, 0)
+    for step in 0..2400u64 {
+        now += 8333
+        let paused = now < hold
+        for i in 0..if paused { 0 } else { (std.num.min(full * g.share / 1000, need) / 120 / 9000 + 1) } {
+            free = std.num.max(free, now) + 9000 * 1000000 / link(now - 1000000)
+            sent += 1
+            dice = (dice * 1103515245 + 12345) % 2147483648
+            if dice / 65536 % 1000 >= lose { way.push((free + 5000, if i == 0 { now } else { 0 })) }
+        }
+        worst = std.num.max(worst, free - std.num.min(now, free))
+        let rest: Vec<(u64, u64)> = []
+        for (at, from) in way {
+            if at > now { rest.push((at, from)); continue }
+            arrived += 1
+            if from > 0 { r.arrived(from + 777000000, at) }
+        }
+        way = rest
+        let gone = sent - way.len()
+        if r.report(gone, std.num.min(arrived, gone), 10000, now) is .Some(m) { g.hear(m, sent, sent * 9000, full, now); if g.pause > 0 { hold = now + g.pause; g.pause = 0 } }
+        if step % 120 == 119 { out.push((worst, g.share)); worst = 0 }
+    }
+    (g, out)
+}
+
+test "a fast network gets everything, even if it loses packets" {
+    let (g, seconds) = pretend(30000000, |_t| 100000000, 0)
+    assert g.lowest == 1000 && g.spare() == 0 && seconds.len() == 20
+    let (h, _) = pretend(30000000, |_t| 100000000, 20)
+    assert h.lowest == 1000 && h.spare() > 0
+}
+
+test "a slow network gets less, soon and without a long queue" {
+    let (g, s) = pretend(30000000, |_t| 10000000, 0)
+    assert g.lowest < 400 && g.lowest > 100
+    for i in 2..20u64 { assert s[i].0 < 120000 }
+}
+
+test "a light picture on a very slow network is cut just as soon" {
+    let (g, s) = pretend(8000000, |_t| 4000000, 0)
+    assert g.lowest < 150
+    for i in 2..20u64 { assert s[i].0 < 150000 }
+}
+
+test "after a bad moment it recovers" {
+    // From 5 to 8 seconds, only 6 of 100 Mbps are left
+    let (g, s) = pretend(30000000, |t| if t > 5000000 && t < 8000000 { 6000000 } else { 100000000 }, 0)
+    assert s[4].1 == 1000 && s[7].1 < 300 && g.lowest < 300
+    assert s[19].1 > 700
+}
+
+test "strange reports are ignored" {
+    let g = Governor.new()
+    g.hear([MSG_REPORT, 1], 5, 0, 1, 1000000)
+    // More arrived than was sent
+    g.hear([MSG_REPORT, 9, 0, 0, 0, 9, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0], 5, 0, 1, 1000000)
+    g.hear([MSG_REPORT, 1, 0, 0, 0, 9, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0], 5, 0, 1, 1000000)
+    assert !g.heard && g.share == 1000
+}
+
+/// PC to viewer, once a second: how many pictures Windows drew, and how many were sent.
+pub const MSG_PACE: u8 = 29
+
+pub fn pack_pace(drew: u64, sent: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(5)
+    b.push_byte(MSG_PACE)
+    b.push_u16_le(std.num.min(drew, 65535).to_u16())
+    b.push_u16_le(std.num.min(sent, 65535).to_u16())
+    b.into_vec()
+}

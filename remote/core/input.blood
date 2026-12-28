@@ -1,0 +1,286 @@
+/// Keys, clicks and scrolling on their way to the PC. Each has a number and is sent again until the PC
+/// confirms it, so none is lost, doubled or out of order. Pointer moves are different: only the newest counts.
+namespace remote
+
+/// Viewer to PC: the first event's number, then the events.
+pub const MSG_INPUT: u8 = 6
+/// PC to viewer: the number of the event it expects next.
+pub const MSG_INPUT_OK: u8 = 7
+/// Viewer to PC: the pointer's newest place.
+pub const MSG_MOVE: u8 = 8
+/// Viewer to PC: closing now.
+pub const MSG_BYE: u8 = 12
+
+pub const KEY: u8 = 1
+pub const BUTTON: u8 = 2
+pub const WHEEL: u8 = 3
+/// For games: a distance to move by, as signed numbers in `x` and `y`. And a button and a wheel's turn that
+/// happen wherever the pointer is.
+pub const SHIFT: u8 = 4
+pub const PRESS: u8 = 5
+pub const TURN: u8 = 6
+const EVENT: u64 = 8
+const MAX_EVENTS: u64 = 100
+
+/// `code` is a key's scan code (0xE0.. for the extended ones), a button from 0 (left, right, middle, back,
+/// forward), or a wheel's turn as a signed number. For a wheel, `down` means sideways. Places go from 0 to
+/// 65535 across the screen, whatever its size.
+@derive(Copy, Eq)
+pub struct Event { kind: u8, down: bool, code: u16, x: u16, y: u16 }
+
+/// The viewer's side. `first` is the number of the oldest unconfirmed event, and `tried` how many of them
+/// have been sent at least once.
+pub struct InputOut { events: Vec<Event>, first: u32, tried: u64, new: bool, sent_at: u64, move_n: u32, move_at: u64, move_left: u32, x: u16, y: u16 }
+
+pub fn InputOut.new() -> InputOut { InputOut { events: [], first: 0, tried: 0, new: false, sent_at: 0, move_n: 0, move_at: 0, move_left: 0, x: 0, y: 0 } }
+
+/// A small signed number as 16 bits, and back.
+pub fn to_bits(v: i64) -> u16 { (if v < 0 { v + 65536 } else { v }).to_u16() }
+pub fn from_bits(v: u16) -> i64 { if v >= 0x8000 { v.to_i64() - 65536 } else { v.to_i64() } }
+
+/// What the PC should do, and whether to move the pointer to the event's place first.
+pub fn Event.plain(e: Event) -> (Event, bool) {
+    if e.kind == PRESS { return (Event { kind: BUTTON, down: e.down, code: e.code, x: 0, y: 0 }, false) }
+    if e.kind == TURN { return (Event { kind: WHEEL, down: e.down, code: e.code, x: 0, y: 0 }, false) }
+    // The viewer lets go of everything without a place when its window loses focus
+    (e, e.kind != SHIFT && !(e.kind == BUTTON && !e.down && e.x == 0 && e.y == 0))
+}
+
+pub fn InputOut.push(mut o: InputOut, e: Event) {
+    let n = o.events.len()
+    if e.kind == SHIFT && n > o.tried && o.events[n - 1].kind == SHIFT {
+        let (x, y) = (from_bits(o.events[n - 1].x) + from_bits(e.x), from_bits(o.events[n - 1].y) + from_bits(e.y))
+        if x > -30000 && x < 30000 && y > -30000 && y < 30000 {
+            o.events[n - 1] = Event { kind: SHIFT, down: false, code: 0, x: to_bits(x), y: to_bits(y) }
+            return
+        }
+    }
+    o.events.push(e)
+    o.new = true
+}
+
+pub fn InputOut.move_to(mut o: InputOut, x: u16, y: u16) {
+    if x == o.x && y == o.y && o.move_n > 0 { return }
+    o.x = x
+    o.y = y
+    o.move_n += 1
+    o.move_at = 0
+    // Repeated twice in case it's lost and no other follows
+    o.move_left = 3
+}
+
+/// What to send now, if anything. Call often. `now` is in microseconds.
+pub fn InputOut.messages(mut o: InputOut, now: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if o.events.len() > 0 && (o.new || now > o.sent_at + 15000) {
+        let b = std.bytes.Bytes.with_capacity(64)
+        b.push_byte(MSG_INPUT)
+        b.push_u32_le(o.first)
+        for i in 0..std.num.min(o.events.len(), MAX_EVENTS) {
+            let e = o.events[i]
+            b.push_byte(e.kind)
+            b.push_byte(if e.down { 1 } else { 0 })
+            b.push_u16_le(e.code)
+            b.push_u16_le(e.x)
+            b.push_u16_le(e.y)
+        }
+        out.push(b.into_vec())
+        o.tried = std.num.min(o.events.len(), MAX_EVENTS)
+        o.new = false
+        o.sent_at = now
+    }
+    if o.move_left > 0 && now >= o.move_at {
+        let b = std.bytes.Bytes.with_capacity(16)
+        b.push_byte(MSG_MOVE)
+        b.push_u32_le(o.move_n)
+        // It belongs after all events so far
+        b.push_u32_le(o.first + o.events.len().to_u32())
+        b.push_u16_le(o.x)
+        b.push_u16_le(o.y)
+        out.push(b.into_vec())
+        o.move_left -= 1
+        o.move_at = now + 30000
+    }
+    out
+}
+
+/// The PC confirmed everything before a number.
+pub fn InputOut.confirmed(mut o: InputOut, m: [u8]) {
+    if m.len != 5 || m[0] != MSG_INPUT_OK { return }
+    let next = std.bytes.load_u32_le(m, 1)
+    if next <= o.first || next > o.first + o.events.len().to_u32() { return }
+    let gone = (next - o.first).to_u64()
+    o.events = o.events[gone..o.events.len()].to_vec()
+    o.tried = std.num.max(o.tried, gone) - gone
+    o.first = next
+    // What didn't fit in the last message can go now
+    if o.events.len() > o.tried { o.new = true }
+}
+
+/// The PC's side: puts events in order, and knows what is held down.
+pub struct InputIn { next: u32, move_n: u32, late: Option<(u32, u16, u16)>, keys: Vec<u16>, buttons: Vec<u16> }
+
+pub fn InputIn.new() -> InputIn { InputIn { next: 0, move_n: 0, late: .None, keys: [], buttons: [] } }
+
+/// What to do on the PC now, in order. A move is a `KEY`-less event of kind 0.
+pub fn InputIn.take(mut n: InputIn, m: [u8]) -> Vec<Event> {
+    let out: Vec<Event> = []
+    if m.len == 13 && m[0] == MSG_MOVE {
+        let number = std.bytes.load_u32_le(m, 1)
+        if number <= n.move_n { return out }
+        n.move_n = number
+        n.late = .Some((std.bytes.load_u32_le(m, 5), std.bytes.load_u16_le(m, 9), std.bytes.load_u16_le(m, 11)))
+    }
+    if m.len > 5 && m[0] == MSG_INPUT && (m.len - 5) % EVENT == 0 {
+        let first = std.bytes.load_u32_le(m, 1)
+        // The viewer always starts with one we haven't confirmed, so there are never gaps
+        if first > n.next { return out }
+        for i in 0..(m.len - 5) / EVENT {
+            if first + i.to_u32() < n.next { continue }
+            let at = 5 + i * EVENT
+            let e = Event { kind: m[at], down: m[at + 1] == 1, code: std.bytes.load_u16_le(m, at + 2), x: std.bytes.load_u16_le(m, at + 4), y: std.bytes.load_u16_le(m, at + 6) }
+            n.next += 1
+            if n.hold(e) { out.push(e) }
+        }
+    }
+    if n.late is .Some((after, x, y)) && after <= n.next {
+        n.late = .None
+        out.push(Event { kind: 0, down: false, code: 0, x, y })
+    }
+    out
+}
+
+/// Keep track of what is down. False for events without effect, like letting go of what isn't held.
+fn InputIn.hold(mut n: InputIn, e: Event) -> bool {
+    if e.kind == WHEEL || e.kind == TURN || e.kind == SHIFT { return true }
+    if e.kind != KEY && !((e.kind == BUTTON || e.kind == PRESS) && e.code < 5) { return false }
+    let list = if e.kind == KEY { n.keys.clone() } else { n.buttons.clone() }
+    let others: Vec<u16> = []
+    let had = false
+    for c in list { if c == e.code { had = true } else { others.push(c) } }
+    if e.down { others.push(e.code) }
+    if e.kind == KEY { n.keys = others } else { n.buttons = others }
+    e.down || had
+}
+
+pub fn InputIn.confirmation(n: InputIn) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(5)
+    b.push_byte(MSG_INPUT_OK)
+    b.push_u32_le(n.next)
+    b.into_vec()
+}
+
+/// Let go of everything, newest first. For when the viewer is gone.
+pub fn InputIn.let_go(mut n: InputIn) -> Vec<Event> {
+    let out: Vec<Event> = []
+    // Kind 0 places are ignored here: buttons are released where the pointer is
+    for i in 0..n.buttons.len() { out.push(Event { kind: BUTTON, down: false, code: n.buttons[n.buttons.len() - 1 - i], x: 0, y: 0 }) }
+    for i in 0..n.keys.len() { out.push(Event { kind: KEY, down: false, code: n.keys[n.keys.len() - 1 - i], x: 0, y: 0 }) }
+    n.keys = []
+    n.buttons = []
+    out
+}
+
+fn key(code: u16, down: bool) -> Event { Event { kind: KEY, down, code, x: 0, y: 0 } }
+
+test "events survive loss, repeats and old copies, in order and once" {
+    let o = InputOut.new()
+    let n = InputIn.new()
+    o.push(key(0x1E, true))
+    let one = o.messages(1000)
+    assert one.len() == 1 && o.messages(2000).len() == 0
+    // The first copy is lost. A second event goes out with the first.
+    o.push(key(0x1E, false))
+    let two = o.messages(3000)
+    assert n.take(two[0]) == [key(0x1E, true), key(0x1E, false)]
+    // Repeats and late old copies do nothing
+    assert n.take(two[0]).len() == 0 && n.take(one[0]).len() == 0
+    // The confirmation is lost, so it's sent again after a while
+    assert o.messages(20000).len() == 1
+    o.confirmed(n.confirmation())
+    assert o.messages(90000).len() == 0 && o.first == 2
+    o.confirmed([MSG_INPUT_OK, 9, 0, 0, 0])
+    assert o.first == 2
+}
+
+test "a long queue goes out in parts" {
+    let o = InputOut.new()
+    let n = InputIn.new()
+    for i in 0..250u64 { o.push(Event { kind: WHEEL, down: false, code: i.to_u16(), x: 0, y: 0 }) }
+    let got: Vec<u16> = []
+    for t in 1..4u64 {
+        for m in o.messages(t * 1000) { for e in n.take(m) { got.push(e.code) } }
+        o.confirmed(n.confirmation())
+    }
+    assert got.len() == 250 && got[249] == 249 && o.events.len() == 0
+}
+
+test "a move waits for the click before it, and old moves are ignored" {
+    let o = InputOut.new()
+    let n = InputIn.new()
+    o.push(Event { kind: BUTTON, down: true, code: 0, x: 5, y: 6 })
+    let click = o.messages(1000)
+    o.move_to(7, 8)
+    let moves = o.messages(2000)
+    assert n.take(moves[0]).len() == 0
+    let r = n.take(click[0])
+    assert r.len() == 2 && r[0].kind == BUTTON && r[1].kind == 0 && r[1].x == 7
+    assert n.take(moves[0]).len() == 0
+    // Two repeats, then silence until it moves again
+    assert o.messages(33000).len() == 2 && o.messages(70000).len() == 2 && o.messages(110000).len() == 1
+}
+
+test "everything held is let go once" {
+    let n = InputIn.new()
+    let o = InputOut.new()
+    for e in [key(0x1D, true), key(0x2E, true), key(0x2E, true), key(0x2E, false), Event { kind: BUTTON, down: true, code: 1, x: 1, y: 1 }, key(0x2A, true)] { o.push(e) }
+    let _ = n.take(o.messages(1000)[0])
+    let r = n.let_go()
+    assert r.len() == 3 && r[0].kind == BUTTON && r[1] == key(0x2A, false) && r[2] == key(0x1D, false)
+    assert n.let_go().len() == 0
+    // Letting go again later, once the viewer is back, does nothing
+    o.confirmed(n.confirmation())
+    o.push(key(0x1D, false))
+    assert n.take(o.messages(2000)[0]).len() == 0
+}
+
+test "distances add up exactly, whatever gets lost" {
+    let o = InputOut.new()
+    let n = InputIn.new()
+    let (dice, x, y): (u64, i64, i64) = (3, 0, 0)
+    for i in 1..2000u64 {
+        if i < 1500 {
+            o.push(Event { kind: SHIFT, down: false, code: 0, x: to_bits(-3), y: to_bits(2) })
+            o.push(Event { kind: SHIFT, down: false, code: 0, x: to_bits(1), y: to_bits(-7) })
+        }
+        for m in o.messages(i * 4000) {
+            dice = (dice * 1103515245 + 12345) % 2147483648
+            if dice / 65536 % 3 == 0 { continue }
+            for e in n.take(m) { let (p, place) = e.plain(); assert p.kind == SHIFT && !place; x += from_bits(e.x); y += from_bits(e.y) }
+            if dice / 65536 % 5 != 0 { o.confirmed(n.confirmation()) }
+        }
+    }
+    assert x == -2 * 1499 && y == -5 * 1499 && o.events.len() == 0
+}
+
+test "game clicks have no place, and are let go like others" {
+    let n = InputIn.new()
+    let o = InputOut.new()
+    o.push(Event { kind: PRESS, down: true, code: 0, x: 0, y: 0 })
+    let e = n.take(o.messages(1000)[0])
+    assert e.len() == 1 && e[0].plain() == (Event { kind: BUTTON, down: true, code: 0, x: 0, y: 0 }, false)
+    let gone = n.let_go()
+    assert gone.len() == 1 && !gone[0].plain().1
+    assert Event { kind: BUTTON, down: true, code: 0, x: 0, y: 0 }.plain().1
+    assert key(0x1E, true).plain() == (key(0x1E, true), true)
+}
+
+test "strange input is ignored" {
+    let n = InputIn.new()
+    assert n.take([]).len() == 0
+    assert n.take([MSG_INPUT, 0, 0, 0, 0, 1]).len() == 0
+    assert n.take([MSG_INPUT, 9, 0, 0, 0, 1, 1, 30, 0, 0, 0, 0, 0]).len() == 0
+    assert n.take([MSG_INPUT, 0, 0, 0, 0, 77, 1, 30, 0, 0, 0, 0, 0]).len() == 0
+    assert n.take([MSG_INPUT, 1, 0, 0, 0, BUTTON, 1, 99, 0, 0, 0, 0, 0]).len() == 0
+    assert n.keys.len() == 0 && n.buttons.len() == 0
+}

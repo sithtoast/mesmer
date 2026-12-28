@@ -1,0 +1,150 @@
+/// The files that were copied on this computer, ready to be read piece by piece.
+namespace remote
+
+/// `offer` is what the other side sees, and `paths` where each of its files is. `chunks` are what was read
+/// last: file, where, and the bytes. The next pieces usually come from there. `skipped` counts what was left out.
+/// A picture has no file, so its bytes are in `picture`.
+pub struct Shelf { offer: Offer, paths: Vec<str>, chunks: Vec<(u32, u64, Vec<u8>)>, skipped: u64, picture: Vec<u8> }
+
+/// A copied picture, as a PNG. Nothing if it isn't one, or is too large.
+pub fn picture_shelf(id: u32, move png: Vec<u8>) -> Option<Shelf> {
+    if !is_png(png) || png.len() > MAX_PICTURE { return .None }
+    let info = FileInfo { name: "Picture.png", size: png.len(), folder: false }
+    .Some(Shelf { offer: Offer { id, files: [info], picture: true }, paths: [], chunks: [], skipped: 0, picture: png })
+}
+
+/// A little over a megabyte, in whole blocks. Four are kept, which is more than can be on its way at once.
+const BITE: u64 = 1024 * BLOCK
+
+fn last_part(path: str, sep: u8) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == sep && i + 1 < path.len() { from = i + 1 } }
+    let end = path.len()
+    if path.byte(end - 1) == sep { end -= 1 }
+    path[from..end].clone()
+}
+
+/// Everything in the copied files and folders. Links aren't followed, and what can't be read is left out.
+/// Nothing if that's too much, or nothing is left. `sep` separates folders in `tops`.
+pub fn new_shelf(id: u32, tops: Vec<str>, sep: u8) -> Option<Shelf> needs { std.sys.Fs } {
+    let s = Shelf { offer: Offer { id, files: [], picture: false }, paths: [], chunks: [], skipped: 0, picture: [] }
+    // Path, name for the other side. Taken from the end, so put them in backwards.
+    let todo: Vec<(str, str)> = []
+    for i in 0..tops.len() { let t = tops[tops.len() - 1 - i]; if !t.is_empty() { todo.push((t.clone(), last_part(t, sep))) } }
+    let room = MAX_CLIP - 8
+    while todo.len() > 0 {
+        let (path, name) = todo.pop() ?? break
+        if !safe_name(name) { s.skipped += 1; continue }
+        let st = std.sys.Fs.stat(path) ?? { s.skipped += 1; continue }
+        let folder = st.kind == std.sys.FileKind.Dir
+        if !folder && st.kind != std.sys.FileKind.File { s.skipped += 1; continue }
+        if s.offer.files.len() >= MOST_FILES || room < name.len() + 11 { return .None }
+        room -= name.len() + 11
+        if folder {
+            let inside = std.sys.Fs.list(path) ?? { s.skipped += 1; continue }
+            for i in 0..inside.len() {
+                let e = inside[inside.len() - 1 - i]
+                // Finder's and Explorer's own notes about a folder
+                if e.name == ".DS_Store" || e.name == "Thumbs.db" || e.name == "desktop.ini" { continue }
+                todo.push(("$path/${e.name}", "$name/${e.name}"))
+            }
+        }
+        s.offer.files.push(FileInfo { name, size: if folder { 0 } else { st.len }, folder })
+        s.paths.push(path)
+    }
+    if s.offer.files.len() == 0 { return .None }
+    .Some(s)
+}
+
+/// The bytes that were asked for, or nothing if they can't be read.
+pub fn Shelf.read(mut s: Shelf, a: Ask) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let i = a.file.to_u64()
+    if s.offer.picture {
+        let (from, all) = (a.first.to_u64() * BLOCK, s.picture.len())
+        if a.id != s.offer.id || i != 0 || from >= all { return .None }
+        return .Some(s.picture.view_of()[from..std.num.min(from + a.count.to_u64() * BLOCK, all)].to_vec())
+    }
+    if a.id != s.offer.id || i >= s.paths.len() || s.offer.files[i].folder { return .None }
+    let size = s.offer.files[i].size
+    let at = a.first.to_u64() * BLOCK
+    if at >= size { return .None }
+    let end = std.num.min(at + a.count.to_u64() * BLOCK, size)
+    let out = std.bytes.Bytes.with_capacity(end - at)
+    while at < end {
+        let chunk = at / BITE * BITE
+        s.load(a.file, chunk, std.num.min(BITE, size - chunk)) ?? return .None
+        for (file, from, data) in s.chunks {
+            if file != a.file || from != chunk { continue }
+            let to = std.num.min(end, chunk + data.len())
+            out.push_bytes(data.view_of()[at - chunk..to - chunk])
+            at = to
+            break
+        }
+    }
+    .Some(out.into_vec())
+}
+
+/// Have a chunk in memory.
+fn Shelf.load(mut s: Shelf, file: u32, chunk: u64, n: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (f, from, _) in s.chunks { if f == file && from == chunk { return } }
+    let path = s.paths[file.to_u64()]
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    let b = std.bytes.Bytes.with_capacity(n)
+    while b.len() < n {
+        // It got shorter since it was copied
+        if std.sys.Fs.read_at(fd, chunk + b.len(), n - b.len(), mut b)? == 0 { fail std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, path: path.clone() } }
+    }
+    if s.chunks.len() >= 4 { s.chunks = s.chunks[1..4].to_vec() }
+    s.chunks.push((file, chunk, b.into_vec()))
+}
+
+test "a picture is offered and read" { provide { std.sys.Host } {
+    let png: Vec<u8> = [(i * 7919 % 251).to_u8() for i in 0..100000u64]
+    assert picture_shelf(4, png.clone()) is .None
+    for (i, b) in [(0u64, 137u8), (1, 80), (2, 78), (3, 71), (4, 13), (5, 10), (6, 26), (7, 10)] { png[i] = b }
+    let s = picture_shelf(4, png.clone()) ?? { assert false; return }
+    assert unpack_offer(s.offer.pack()) is .Some(o) && o.picture && o.title() == "Picture" && !o.files[0].folder && o.total() == 100000
+    let all = s.read(Ask { id: 4, file: 0, first: 0, count: 60 }) ?? { assert false; return }
+    let rest = s.read(Ask { id: 4, file: 0, first: 60, count: 200 }) ?? { assert false; return }
+    all.append_copy(rest)
+    assert all == png
+    assert s.read(Ask { id: 4, file: 1, first: 0, count: 1 }) is .None && s.read(Ask { id: 5, file: 0, first: 0, count: 1 }) is .None && s.read(Ask { id: 4, file: 0, first: 91, count: 1 }) is .None
+} }
+
+test "last_part finds the name" {
+    assert last_part("/a/b c", 47) == "b c" && last_part("/a/b/", 47) == "b" && last_part(r"C:\x\y.txt", 92) == "y.txt" && last_part("a", 47) == "a"
+}
+
+test "copied files and folders are listed and read" { provide { std.sys.Host } {
+    let t = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close(move t) ?? ()
+    let top = t.join("My Folder")?
+    std.sys.Fs.make_dir_all("$top/inner")?
+    let big: Vec<u8> = [(i * 7919 % 251).to_u8() for i in 0..2500000u64]
+    std.sys.Fs.write("$top/inner/big.bin", big.clone())?
+    std.sys.Fs.write("$top/empty", [])?
+    std.sys.Fs.write("$top/.DS_Store", [1])?
+    std.sys.Fs.write(t.join("one.txt")?, [65, 66])?
+    std.sys.Fs.symlink("/etc", "$top/link")?
+    let s = new_shelf(5, [top.clone(), t.join("one.txt")?, t.join("missing")?], 47) ?? { assert false; return }
+    let names = [f.name.clone() for f in s.offer.files]
+    names.sort()
+    assert names == ["My Folder", "My Folder/empty", "My Folder/inner", "My Folder/inner/big.bin", "one.txt"]
+    assert s.offer.files[0].name == "My Folder" && s.skipped == 2 && s.offer.total() == 2500002
+    assert unpack_offer(s.offer.pack()) is .Some(o) && o.files.len() == 5
+    for i in 0..5u32 {
+        let f = s.offer.files[i.to_u64()]
+        let all: Vec<u8> = []
+        let first: u32 = 0
+        while first.to_u64() * BLOCK < f.size {
+            let part = s.read(Ask { id: 5, file: i, first, count: 32 }) ?? { assert false; return }
+            for b in part { all.push(b) }
+            first += 32
+        }
+        if f.name.ends_with("big.bin") { assert all == big } else if f.name == "one.txt" { assert all == [65, 66] } else { assert all.len() == 0 }
+        // Beyond the end, another list, a file that isn't there
+        assert s.read(Ask { id: 5, file: i, first, count: 1 }) is .None && s.read(Ask { id: 6, file: i, first: 0, count: 1 }) is .None
+    }
+    assert s.read(Ask { id: 5, file: 9, first: 0, count: 1 }) is .None
+} }

@@ -1,0 +1,144 @@
+/// The PC's network part answers requests for copied files from here. The files themselves are read by another
+/// program, and the answer takes a while to come through. So this reads ahead, and holds a request until its
+/// bytes are there.
+namespace remote
+
+/// Blocks read in one go, and how many such lumps to read ahead and to keep.
+pub const LUMP: u64 = 128
+const LUMPS_AHEAD: u64 = 24
+const LUMPS_KEPT: u64 = 64
+
+/// Some of a file, once it's there. `asked` is when it was asked for.
+struct Lump { file: u32, first: u32, asked: u64, data: Option<Vec<u8>> }
+struct Held { ask: Ask, since: u64 }
+
+/// `offers` are the last few lists, and `id` the one the lumps are from.
+pub struct Ahead { offers: Vec<Offer>, id: u32, lumps: Vec<Lump>, held: Vec<Held> }
+
+pub fn Ahead.new() -> Ahead { Ahead { offers: [], id: 0, lumps: [], held: [] } }
+
+pub fn Ahead.offer(mut h: Ahead, move o: Offer) {
+    if h.offers.len() >= 3 { h.offers = h.offers[1..3].to_vec() }
+    h.offers.push(o)
+}
+
+/// The other side wants this. Returns an answer if it can't be had.
+pub fn Ahead.ask(mut h: Ahead, a: Ask, now: u64) -> Option<Vec<u8>> {
+    let size: u64 = 0
+    for o in h.offers { if o.id == a.id && a.file.to_u64() < o.files.len() { size = o.files[a.file.to_u64()].size } }
+    let (first, end) = (a.first.to_u64(), std.num.min(a.first.to_u64() + a.count.to_u64(), blocks(size)))
+    if first >= end { return .Some(no_file(a.id, a.file)) }
+    if a.id != h.id { h.id = a.id; h.lumps = []; h.held = [] }
+    if h.held.len() > 4000 { return .None }
+    let at = first
+    while at < end {
+        let to = std.num.min(end, (at / LUMP + 1) * LUMP)
+        h.held.push(Held { ask: Ask { id: a.id, file: a.file, first: at.to_u32(), count: (to - at).to_u8() }, since: now })
+        at = to
+    }
+    .None
+}
+
+/// Make sure this lump is there or on its way.
+fn Ahead.need(mut h: Ahead, file: u32, first: u32, now: u64, mut out: Vec<Ask>) {
+    let again = false
+    for l in mut h.lumps {
+        if l.file != file || l.first != first { continue }
+        if l.data is .Some(_) || now < l.asked + 3000000 { return }
+        l.asked = now
+        again = true
+    }
+    if !again { h.lumps.push(Lump { file, first, asked: now, data: .None }) }
+    out.push(Ask { id: h.id, file, first, count: LUMP.to_u8() })
+}
+
+/// What to read now. Call after new requests.
+pub fn Ahead.reads(mut h: Ahead, now: u64) -> Vec<Ask> {
+    let out: Vec<Ask> = []
+    if h.held.len() == 0 { return out }
+    let wanted: Vec<(u32, u32)> = []
+    for x in h.held {
+        let w = (x.ask.file, (x.ask.first.to_u64() / LUMP * LUMP).to_u32())
+        if wanted.len() == 0 || wanted[wanted.len() - 1] != w { wanted.push(w) }
+    }
+    let (file, first) = wanted[wanted.len() - 1]
+    // Then what comes after it, also in the next files
+    let sizes: Vec<u64> = []
+    for o in h.offers { if o.id == h.id { sizes = [f.size for f in o.files] } }
+    let (i, at) = (file.to_u64(), first.to_u64() + LUMP)
+    let steps: u64 = 0
+    let more: u64 = 0
+    while more < LUMPS_AHEAD && i < sizes.len() && steps < 200 {
+        steps += 1
+        if at >= blocks(sizes[i]) { i += 1; at = 0; continue }
+        wanted.push((i.to_u32(), at.to_u32()))
+        at += LUMP
+        more += 1
+    }
+    for (f, b) in wanted { h.need(f, b, now, mut out) }
+    while h.lumps.len() > LUMPS_KEPT { let _ = h.lumps.remove(0) ?? break }
+    out
+}
+
+/// Bytes that were read. `a` is what `reads` returned.
+pub fn Ahead.got(mut h: Ahead, a: Ask, data: [u8]) {
+    if a.id != h.id { return }
+    for l in mut h.lumps { if l.file == a.file && l.first == a.first { l.data = .Some(data.to_vec()) } }
+}
+
+/// The answers that are ready.
+pub fn Ahead.answers(mut h: Ahead, now: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let still: Vec<Held> = []
+    for x in h.held {
+        let a = x.ask
+        let there = false
+        for l in h.lumps {
+            if l.file != a.file || a.first < l.first || a.first.to_u64() >= l.first.to_u64() + LUMP { continue }
+            let .Some(d) = l.data else { break }
+            there = true
+            let from = (a.first - l.first).to_u64() * BLOCK
+            let to = std.num.min(from + a.count.to_u64() * BLOCK, d.len())
+            // The file has become shorter, so the rest won't come
+            if from >= to { out.push(no_file(a.id, a.file)); break }
+            for m in pieces_after(a, d.view_of()[from..to], (now - x.since) / 1000) { out.push(m.clone()) }
+            break
+        }
+        // Give up at some point, for example if the reading program ended
+        if !there && now < x.since + 8000000 { still.push(Held { ask: a, since: x.since }) }
+    }
+    h.held = still
+    out
+}
+
+test "requests are answered from what was read ahead" {
+    let h = Ahead.new()
+    let size = 3 * LUMP * BLOCK + 500
+    let data: Vec<u8> = [(i * 31 % 251).to_u8() for i in 0..size]
+    h.offer(Offer { id: 5, files: [FileInfo { name: "d", size: 0, folder: true }, FileInfo { name: "d/a", size, folder: false }, FileInfo { name: "d/b", size: 7, folder: false }], picture: false })
+    // Unknown lists, folders and places after the end are refused
+    for a in [Ask { id: 4, file: 1, first: 0, count: 1 }, Ask { id: 5, file: 0, first: 0, count: 1 }, Ask { id: 5, file: 1, first: 385, count: 1 }, Ask { id: 5, file: 9, first: 0, count: 1 }] {
+        assert h.ask(a, 1000) is .Some(m) && m[0] == MSG_NO_FILE
+    }
+    // Over the border between two lumps
+    assert h.ask(Ask { id: 5, file: 1, first: 120, count: 32 }, 1000) is .None
+    let reads = h.reads(1000)
+    assert [(r.file, r.first) for r in reads] == [(1u32, 0u32), (1, 128), (1, 256), (1, 384), (2, 0)]
+    assert h.reads(2000).len() == 0 && h.answers(2000).len() == 0
+    for r in reads {
+        if r.file != 1 { continue }
+        let from = r.first.to_u64() * BLOCK
+        h.got(r, data.view_of()[from..std.num.min(from + LUMP * BLOCK, size)])
+    }
+    let all = h.answers(9000)
+    assert all.len() == 32 && h.held.len() == 0
+    for i in 0..all.len() {
+        let m = all[i].clone()
+        let at = (120 + i) * BLOCK
+        assert std.bytes.load_u32_le(m, 9).to_u64() == 120 + i && m[13] == 8 && m.view_of()[14..m.len()] == data.view_of()[at..at + BLOCK]
+    }
+    // The last block is short, and is there already
+    assert h.ask(Ask { id: 5, file: 1, first: 384, count: 32 }, 10000) is .None
+    let end = h.answers(10000)
+    assert end.len() == 1 && end[0].len() == 514 && end[0][13] == 0
+}

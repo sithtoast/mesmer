@@ -1,0 +1,369 @@
+/// H.264 with low delay: one frame in, one frame out. The graphics card's own encoder is used if it has
+/// one, and Windows' software encoder if not.
+namespace server
+
+const NEED_MORE: u32 = 0xC00D6D72
+const NEW_FORMAT: u32 = 0xC00D6D61
+const NO_EVENTS: u32 = 0xC00D3E80
+
+pub struct Encoder {
+    pub name: str
+    /// Whether it's a graphics card's encoder. Those work on their own and report by events.
+    pub hard: bool
+    /// Settings it refused, by name.
+    pub refused: Vec<str>
+    /// Whether the graphics card has an encoder, but it wouldn't take this picture size.
+    pub too_big: bool
+    /// Finished frames so far, and how many it keeps to itself before giving one back.
+    pub made: u64, pub held: u64
+    /// Bytes of padding removed so far.
+    pub padding: u64
+    source: u64, t: u64, api: u64, events: u64, manager: u64, timer: u64
+    out_size: u32, own_samples: bool, fps: u64
+    /// Frames given, frames it still has, frames it asks for, and frames it has ready.
+    count: u64, inside: u64, wants: u64, ready: u64
+    grabs: [Grab; 16]
+    /// Since when we've been waiting for it, or 0.
+    since: u64
+}
+
+/// A finished frame, with the times of the screen picture it shows.
+pub struct Encoded { data: Vec<u8>, grab: Grab }
+
+fn frame_type(subtype: [u8; 16], w: u32, h: u32, fps: u32) -> u64 needs { Media, Com, std.Unsafe } fails { WinError } {
+    let t: u64 = 0
+    hr(Media.new_type(mut t), "describe the video")?
+    errdefer drop(t)
+    let set = slot(t, 21)
+    let set64 = slot(t, 22)
+    let set_id = slot(t, 24)
+    hr(Com.set_id(set_id, t, guid(0x48eba18e, 0xf8c9, 0x4687, 0xbf110a74c9f96a8f), fourcc(0x73646976)), "set video type")?
+    hr(Com.set_id(set_id, t, guid(0xf7e34c9a, 0x42e8, 0x4714, 0xb74bcb29d72c35e5), subtype), "set video format")?
+    hr(Com.set_number(set64, t, guid(0x1652c33d, 0xd6b2, 0x4012, 0xb83472030849a37d), (w.to_u64() << 32) | h.to_u64()), "set video size")?
+    hr(Com.set_number(set64, t, guid(0xc459a2e8, 0x3d2c, 0x4e44, 0xb132fee5156c7bb0), (fps.to_u64() << 32) | 1), "set video speed")?
+    hr(Com.set_number(set64, t, guid(0xc6376a1e, 0x8d0a, 0x4027, 0xbe456d9a0ad39bb6), (1u64 << 32) | 1), "set pixel shape")?
+    // Whole frames, BT.709 color, video range
+    hr(Com.set_number(set, t, guid(0xe2724bb8, 0xe676, 0x4806, 0xb4b2a8d6efb44ccd), 2), "set whole frames")?
+    hr(Com.set_number(set, t, guid(0x3e23d450, 0x2c75, 0x4d25, 0xa00eb91670d12327), 1), "set color")?
+    hr(Com.set_number(set, t, guid(0xc21b8ee5, 0xb956, 0x4071, 0x8daf325edf5cab11), 2), "set color range")?
+    t
+}
+
+fn fourcc(code: u32) -> [u8; 16] { guid(code, 0, 0x10, 0x800000aa00389b71) }
+
+fn transform_id() -> [u8; 16] { guid(0xbf94c121, 0x5b05, 0x4e6f, 0x8000ba598961414d) }
+
+/// The H.264 encoders built into one graphics card. The caller drops them.
+pub fn card_encoders(card: Card) -> Vec<u64> needs { Media, Com, std.Unsafe } fails { WinError } {
+    let filter: u64 = 0
+    hr(Media.new_attributes(mut filter, 1), "look for encoders")?
+    defer drop(filter)
+    hr(Com.set_bytes(slot(filter, 26), filter, guid(0x1d39518c, 0xe220, 0x4da8, 0xa07fba172552d6b1), card.id, 8), "pick the graphics card")?
+    let kind: [u8; 32] = [0; 32]
+    let (video, h264) = (fourcc(0x73646976), fourcc(0x34363248))
+    for i in 0..16u64 {
+        kind[i] = video[i]
+        kind[16 + i] = h264[i]
+    }
+    let list: u64 = 0
+    let n: u32 = 0
+    // Hardware only (4), best first (0x40)
+    hr(Media.list(guid(0xf79eac7d, 0xe545, 0x4387, 0xbdeed647d7bde42a), 0x44, 0, kind, filter, mut list, mut n), "list the card's encoders")?
+    let out: Vec<u64> = [std.ffi.Ptr.from_raw<u64>(list).read_at(i) for i in 0..n.to_u64()]
+    if list != 0 { Media.free_list(list) }
+    out
+}
+
+fn drop_all(v: Vec<u64>) needs { Com, std.Unsafe } { for o in v { drop(o) } }
+
+pub fn encoder_name(source: u64) -> str needs { Sys, Com, std.Unsafe } {
+    let p = Sys.calloc(256, 2)
+    defer Sys.free(p)
+    if Com.get_bytes(slot(source, 12), source, guid(0x314ffbae, 0x5b41, 0x4c95, 0x9c194e7d586face3), p, 255, 0) < 0 { return "unnamed" }
+    text_at(p, 255)
+}
+
+/// Change one encoder setting. Encoders may refuse some, so this only says whether it worked.
+fn Encoder.set(e: Encoder, key: [u8; 16], v: u32, flag: bool) -> bool needs { Sys, Com, std.Unsafe } {
+    if e.api == 0 { return false }
+    // VARIANT: the kind first (11 yes/no, 19 number), the value at byte 8
+    let p = Sys.calloc(24, 1)
+    defer Sys.free(p)
+    std.ffi.MutPtr.from_raw<u16>(p).write_at(0, if flag { 11 } else { 19 })
+    std.ffi.MutPtr.from_raw<u32>(p).write_at(2, if flag && v != 0 { 0xFFFF } else { v })
+    Com.set_number(slot(e.api, 9), e.api, key, p) >= 0
+}
+
+/// Change the bitrate while it runs. False if the encoder won't.
+pub fn Encoder.speed(e: Encoder, bitrate: u32) -> bool needs { Sys, Com, std.Unsafe } {
+    e.set(guid(0xf7222374, 0x2144, 0x4815, 0xb550a37f8e12ee52), bitrate, false)
+}
+
+/// The best encoder that works for this screen. `notes` gets the reasons why others didn't.
+pub fn open_encoder(screen: Screen, bitrate: u32, soft: bool, mut notes: Vec<str>) -> Encoder needs { Sys, Media, Com, std.Unsafe } fails { WinError } {
+    let found: Vec<u64> = if soft { [] } else { card_encoders(screen.card) ?? [] }
+    defer drop_all(found)
+    if !soft && found.len() == 0 { notes.push("${screen.card.name} has no H.264 encoder that Windows can use") }
+    for f in found {
+        let e = try { Option.Some(start_encoder(screen, bitrate, f)?) } catch {
+            WinError { step, code } => {
+                notes.push("${encoder_name(f)} can't be used: $step (code ${code_text(code)})")
+                .None
+            }
+        }
+        if e is .Some(e) { return e }
+    }
+    let e = start_encoder(screen, bitrate, 0)?
+    e.too_big = found.len() > 0
+    e
+}
+
+/// Start the card encoder that `source` makes, or the software one if it's 0.
+fn start_encoder(screen: Screen, bitrate: u32, source: u64) -> Encoder needs { Sys, Media, Com, std.Unsafe } fails { WinError } {
+    let e = Encoder {
+        name: "Windows' software encoder", hard: source != 0, refused: [], too_big: false, made: 0, held: 0, padding: 0,
+        source: 0, t: 0, api: 0, events: 0, manager: 0, timer: 0,
+        out_size: 0, own_samples: false, fps: screen.fps.to_u64(),
+        count: 0, inside: 0, wants: 0, ready: 0, grabs: [Grab { drawn: 0, got: 0, converted: 0 }; 16], since: 0,
+    }
+    errdefer e.close()
+    if e.hard { e.connect(screen, source)? }
+    else { hr(Media.create(guid(0x6ca50344, 0x051a, 0x4ded, 0x9779a43305165e35), 0, 1, transform_id(), mut e.t), "open the video encoder")? }
+    let t = e.t
+    e.api = query(t, guid(0x901db4c7, 0x31ce, 0x41a2, 0x85dc8fa0bf41b8da), "get encoder settings") ?? 0
+
+    if !e.set(guid(0x9c27891a, 0xed7a, 0x40e1, 0x88e8b22727a024ee), 1, true) { e.refused.push("low delay") }
+    if !e.set(guid(0x1c0608e9, 0x370c, 0x4710, 0x8a58cb6181c42423), 0, false) { e.refused.push("steady bitrate") }
+    if !e.set(guid(0xf7222374, 0x2144, 0x4815, 0xb550a37f8e12ee52), bitrate, false) { e.refused.push("bitrate") }
+    if !e.set(guid(0x8d390aac, 0xdc5c, 0x4200, 0xb57f814d04babab2), 0, false) { e.refused.push("no reordering") }
+    if !e.set(guid(0x98332df8, 0x03cd, 0x476b, 0x89fa3f9e442dec9f), 0, false) { e.refused.push("favor speed") }
+    // Complete pictures are big, so only send them when asked
+    if !e.set(guid(0x95f31b26, 0x95a4, 0x41aa, 0x9303246a7fc6eef1), 36000, false) { e.refused.push("rare complete pictures") }
+
+    let out = frame_type(fourcc(0x34363248), screen.w, screen.h, screen.fps)?
+    defer drop(out)
+    hr(Com.set_number(slot(out, 21), out, guid(0x20332624, 0xfb0d, 0x4d9e, 0xbd0dcbf6786c102e), bitrate.to_u64()), "set bitrate")?
+    // 100 is the High profile
+    hr(Com.set_number(slot(out, 21), out, guid(0xad76a80b, 0x2d5c, 0x4e0b, 0xb37564e520137036), 100), "set profile")?
+    hr(Com.call3(slot(t, 16), t, 0, out, 0), "accept the video's output format")?
+    let input = frame_type(fourcc(0x3231564E), screen.w, screen.h, screen.fps)?
+    defer drop(input)
+    hr(Com.call3(slot(t, 15), t, 0, input, 0), "accept the video's input format")?
+    e.read_output_needs()?
+    // Begin streaming, then start of stream
+    hr(Com.call2(slot(t, 23), t, 0x10000000, 0), "start the encoder")?
+    hr(Com.call2(slot(t, 23), t, 0x10000003, 0), "start the stream")?
+    e
+}
+
+/// Open a card's encoder on the same graphics device as the screen, so frames never leave the card.
+fn Encoder.connect(mut e: Encoder, screen: Screen, source: u64) needs { Sys, Media, Com, std.Unsafe } fails { WinError } {
+    e.name = encoder_name(source)
+    hr(Com.query(slot(source, 33), source, transform_id(), mut e.t), "open the card's encoder")?
+    // Shut down when closing, so keep it alive until then
+    let _ = Com.call0(slot(source, 1), source)
+    e.source = source
+    let a: u64 = 0
+    hr(Com.get0(slot(e.t, 8), e.t, mut a), "read the encoder's features")?
+    defer drop(a)
+    // Card encoders stay locked until the program says it can handle their events
+    hr(Com.set_number(slot(a, 21), a, guid(0xe5666d6b, 0x3422, 0x4eb6, 0xa421da7db1f8e207), 1), "unlock the encoder")?
+    let _ = Com.set_number(slot(a, 21), a, guid(0x9c27891a, 0xed7a, 0x40e1, 0x88e8b22727a024ee), 1)
+    e.events = query(e.t, guid(0x2cd0bd52, 0xbcd5, 0x4b89, 0xb62ceadc0c031e7d), "get the encoder's events")?
+    // The encoder uses the device from threads of its own
+    let threads = query(screen.ctx, guid(0x9b7e4e00, 0x342c, 0x4106, 0xa19f4f2704f689f0), "share the graphics device")?
+    let _ = Com.call1(slot(threads, 5), threads, 1)
+    drop(threads)
+    let token: u32 = 0
+    hr(Media.new_manager(mut token, mut e.manager), "share the graphics card")?
+    hr(Com.call2(slot(e.manager, 7), e.manager, screen.dev, token.to_u64()), "share the graphics card")?
+    hr(Com.call2(slot(e.t, 23), e.t, 2, e.manager), "give the encoder the graphics card")?
+    // 2 asks for fine steps, the last number for full access
+    e.timer = Sys.new_timer(0, 0, 2, 0x1F0003)
+}
+
+fn Encoder.read_output_needs(mut e: Encoder) needs { Sys, Com, std.Unsafe } fails { WinError } {
+    let info = Sys.calloc(3, 4)
+    defer Sys.free(info)
+    hr(Com.call2(slot(e.t, 7), e.t, 0, info), "ask for the output size")?
+    // 0x100 and 0x200: it brings its own memory for finished frames
+    e.own_samples = std.ffi.Ptr.from_raw<u32>(info).read_at(0) & 0x300 != 0
+    e.out_size = std.num.max(std.ffi.Ptr.from_raw<u32>(info).read_at(1), 1 << 20)
+}
+
+pub fn Encoder.close(e: Encoder) needs { Sys, Com, std.Unsafe } {
+    if e.t != 0 {
+        // Forget what's inside, then end
+        let _ = Com.call2(slot(e.t, 23), e.t, 0, 0)
+        let _ = Com.call2(slot(e.t, 23), e.t, 0x10000001, 0)
+        if e.hard { let _ = Com.call2(slot(e.t, 23), e.t, 2, 0) }
+    }
+    drop(e.events)
+    drop(e.api)
+    drop(e.t)
+    if e.source != 0 { let _ = Com.call0(slot(e.source, 34), e.source) }
+    drop(e.source)
+    drop(e.manager)
+    if e.timer != 0 { let _ = Sys.close(e.timer) }
+}
+
+fn memory_sample(size: u32, mut buffer: u64) -> u64 needs { Media, Com, std.Unsafe } fails { WinError } {
+    let s: u64 = 0
+    hr(Media.new_sample(mut s), "create a sample")?
+    errdefer drop(s)
+    hr(Media.new_buffer(size, mut buffer), "create a buffer")?
+    errdefer drop(buffer)
+    hr(Com.call1(slot(s, 42), s, buffer), "fill a sample")?
+    s
+}
+
+/// The screen's newest picture as a sample: only a reference. The software encoder copies it out itself.
+fn texture_sample(screen: Screen) -> u64 needs { Media, Com, std.Unsafe } fails { WinError } {
+    let buf: u64 = 0
+    hr(Media.wrap_texture(guid(0x6f15aaf2, 0xd208, 0x4e89, 0x9ab4489535d34f9c), screen.now(), 0, 0, mut buf), "wrap the picture")?
+    defer drop(buf)
+    let most: u64 = 0
+    hr(Com.get0(slot(buf, 7), buf, mut most), "measure the picture")?
+    let _ = Com.call1(slot(buf, 6), buf, most)
+    let s: u64 = 0
+    hr(Media.new_sample(mut s), "create a sample")?
+    errdefer drop(s)
+    hr(Com.call1(slot(s, 42), s, buf), "fill a sample")?
+    s
+}
+
+/// Encoding goes in three steps, so that the caller can do other things while the graphics card works:
+/// wait until it's `free`, `give` it the picture, and wait until it's `done`. Finished frames land in `out`,
+/// normally exactly one per picture. Call `rest` between tries.
+pub fn Encoder.free(mut e: Encoder, mut out: Vec<Encoded>) -> bool needs { Sys, Media, Com, std.Unsafe } fails { WinError } {
+    if !e.hard { return true }
+    if e.since == 0 { e.since = now() }
+    e.collect(mut out)?
+    // It may keep up to 2 pictures, so that one is always free for the next conversion
+    if e.wants > 0 && e.inside < 3 { e.since = 0; return true }
+    if now() > e.since + 500000 { fail WinError { step: "wait for the card's encoder", code: 0 } }
+    false
+}
+
+pub fn Encoder.give(mut e: Encoder, screen: Screen, grab: Grab, key: bool) needs { Sys, Media, Com, std.Unsafe } fails { WinError } {
+    e.held = std.num.min(e.held, e.inside)
+    if key { let _ = e.set(guid(0x398c1b98, 0x8353, 0x475a, 0x9ef28f265d260345), 1, false) }
+    let s = texture_sample(screen)?
+    defer drop(s)
+    // Times are in tenths of a microsecond, and also tell which frame comes out
+    let _ = Com.call1(slot(s, 36), s, e.count * 10000000 / e.fps)
+    let _ = Com.call1(slot(s, 38), s, 10000000 / e.fps)
+    hr(Com.call3(slot(e.t, 24), e.t, 0, s, 0), "give the encoder a frame")?
+    e.grabs[e.count % 16] = grab
+    e.count += 1
+    e.inside += 1
+    if e.hard { e.wants -= 1 }
+    e.since = now()
+}
+
+pub fn Encoder.done(mut e: Encoder, mut out: Vec<Encoded>) -> bool needs { Sys, Media, Com, std.Unsafe } fails { WinError } {
+    if e.hard { e.collect(mut out)? } else { while e.take()? is .Some(f) { out.push(f) } }
+    if !e.hard || e.inside <= e.held { e.since = 0; return true }
+    // The first frame may take long, as the card is still starting up
+    let most: u64 = if e.made == 0 { 500000 } else { 60000 }
+    if now() < e.since + most { return false }
+    // Some encoders keep a frame until the next one arrives. Don't wait for it every time.
+    e.held = e.inside
+    e.since = 0
+    true
+}
+
+pub fn Encoder.rest(e: Encoder) needs { Sys } { nap(e.timer) }
+
+/// Take in a card encoder's events, and the frames it has finished.
+fn Encoder.collect(mut e: Encoder, mut out: Vec<Encoded>) needs { Sys, Media, Com, std.Unsafe } fails { WinError } {
+    loop {
+        let event: u64 = 0
+        // 1 is for not waiting
+        let r = Com.get1(slot(e.events, 3), e.events, 1, mut event)
+        if r.to_u32() == NO_EVENTS { break }
+        hr(r, "hear from the card's encoder")?
+        defer drop(event)
+        let (kind, status): (u64, u64) = (0, 0)
+        let _ = Com.get0(slot(event, 33), event, mut kind)
+        let _ = Com.get0(slot(event, 35), event, mut status)
+        if kind == 1 { fail WinError { step: "encode on the graphics card", code: status.to_u32() } }
+        if kind == 601 { e.wants += 1 }
+        if kind == 602 { e.ready += 1 }
+    }
+    while e.ready > 0 {
+        e.ready -= 1
+        if e.take()? is .Some(f) { out.push(f) }
+    }
+}
+
+/// Take one finished frame, if there is one.
+fn Encoder.take(mut e: Encoder) -> Option<Encoded> needs { Sys, Media, Com, std.Unsafe } fails { WinError } {
+    let status = Sys.calloc(1, 4)
+    defer Sys.free(status)
+    // MFT_OUTPUT_DATA_BUFFER: stream number, the sample at byte 8, events at byte 24
+    let box = Sys.calloc(4, 8)
+    defer Sys.free(box)
+    if !e.own_samples {
+        let buf: u64 = 0
+        let s = memory_sample(e.out_size, mut buf)?
+        drop(buf)
+        std.ffi.MutPtr.from_raw<u64>(box).write_at(1, s)
+    }
+    let r = Com.call4(slot(e.t, 25), e.t, 0, 1, box, status)
+    let s = std.ffi.Ptr.from_raw<u64>(box).read_at(1)
+    defer drop(s)
+    drop(std.ffi.Ptr.from_raw<u64>(box).read_at(3))
+    if r.to_u32() == NEED_MORE { return .None }
+    if r.to_u32() == NEW_FORMAT {
+        let kind: u64 = 0
+        hr(Com.get2(slot(e.t, 14), e.t, 0, 0, mut kind), "ask for the new output format")?
+        defer drop(kind)
+        hr(Com.call3(slot(e.t, 16), e.t, 0, kind, 0), "accept the new output format")?
+        e.read_output_needs()?
+        return .None
+    }
+    hr(r, "encode a frame")?
+    if s == 0 { fail WinError { step: "read the encoded frame", code: 0 } }
+    let time: u64 = 0
+    let _ = Com.get0(slot(s, 35), s, mut time)
+    let buf: u64 = 0
+    hr(Com.get0(slot(s, 41), s, mut buf), "join the encoded frame")?
+    defer drop(buf)
+    let data = std.bytes.Bytes.with_capacity(65536)
+    append_bytes(buf, mut data)?
+    let full = data.len()
+    let v = remote.without_padding(data.into_vec())
+    e.padding += full - v.len()
+    // The viewer needs the video's settings with every complete picture. Some encoders keep them apart.
+    if remote.is_complete(v) && !remote.has_settings(v) { v = e.with_settings(v)? }
+    e.inside = std.num.max(e.inside, 1) - 1
+    e.made += 1
+    .Some(Encoded { data: v, grab: e.grabs[(time * e.fps + 5000000) / 10000000 % 16] })
+}
+
+fn Encoder.with_settings(e: Encoder, frame: Vec<u8>) -> Vec<u8> needs { Sys, Com, std.Unsafe } fails { WinError } {
+    let kind: u64 = 0
+    hr(Com.get1(slot(e.t, 18), e.t, 0, mut kind), "read the video's settings")?
+    defer drop(kind)
+    let key = guid(0x3c036de7, 0x3ad0, 0x4c9e, 0x9216ee6d6ac21cb3)
+    let n: u64 = 0
+    hr(Com.query(slot(kind, 14), kind, key, mut n), "read the video's settings")?
+    let p = Sys.calloc(n + 1, 1)
+    defer Sys.free(p)
+    hr(Com.get_bytes(slot(kind, 15), kind, key, p, n, 0), "read the video's settings")?
+    let b = std.bytes.Bytes.with_capacity(n + frame.len())
+    for i in 0..n { b.push_byte(std.ffi.Ptr.from_raw<u8>(p).read_at(i)) }
+    b.push_bytes(frame)
+    b.into_vec()
+}
+
+fn append_bytes(buf: u64, mut out: std.bytes.Bytes) needs { Sys, Com, std.Unsafe } fails { WinError } {
+    let cells = Sys.calloc(2, 8)
+    defer Sys.free(cells)
+    hr(Com.call3(slot(buf, 3), buf, cells, cells + 8, cells + 12), "read the encoded frame")?
+    let p = std.ffi.Ptr.from_raw<u8>(std.ffi.Ptr.from_raw<u64>(cells).read())
+    let n = std.ffi.Ptr.from_raw<u32>(cells).read_at(3).to_u64()
+    for i in 0..n { out.push_byte(p.read_at(i)) }
+    let _ = Com.call0(slot(buf, 4), buf)
+}

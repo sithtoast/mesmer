@@ -1,0 +1,202 @@
+/// Pictures on the clipboard. They travel as PNG, and Windows' own imaging library turns them into what the PC's
+/// programs know, and back.
+namespace server
+
+pub extern service Img {
+    fn stream(memory: u64, free: i32, mut out: u64) -> i32 = "CreateStreamOnHGlobal";
+    fn memory(stream: u64, mut out: u64) -> i32 = "GetHGlobalFromStream";
+    @indirect fn convert(f: u64, o: u64, from: u64, @ptr format: [u8], dither: u32, palette: u64, limit: f64, kind: u32) -> i32;
+}
+
+/// CF_DIB, the kind of picture that all of Windows' programs know.
+pub const DIB: u32 = 8
+/// More than the largest screens have.
+const MOST_PIXELS: u64 = 100000000
+const MOST_DIB: u64 = 420000000
+
+/// 0x0c: 24 bits of color. 0x0f: with transparency.
+fn color_id(last: u64) -> [u8; 16] { guid(0x6fddc324u32, 0x4e03u16, 0x4bfeu16, 0xb1853d77768dc900u64 + last) }
+
+fn imaging() -> u64 needs { Media } fails { WinError } {
+    let f: u64 = 0
+    hr(Media.create(guid(0xcacaf262u32, 0x9370u16, 0x4615u16, 0xa13b9f5539da4c0au64), 0, 1, guid(0xec5ec8a9u32, 0xc395u16, 0x4314u16, 0x9c7754d7a935ff70u64), mut f), "start Windows' imaging")?
+    f
+}
+
+/// The picture in the `n` bytes at `p`, which must stay until it's dropped.
+fn picture_at(f: u64, p: u64, n: u64) -> u64 needs { Com, std.Unsafe } fails { WinError } {
+    let (stream, reader, frame): (u64, u64, u64) = (0, 0, 0)
+    hr(Com.get0(slot(f, 14), f, mut stream), "read a picture")?
+    defer drop(stream)
+    hr(Com.call2(slot(stream, 16), stream, p, n), "read a picture")?
+    hr(Com.get3(slot(f, 4), f, stream, 0, 0, mut reader), "understand a picture")?
+    defer drop(reader)
+    hr(Com.get1(slot(reader, 13), reader, 0, mut frame), "understand a picture")?
+    frame
+}
+
+fn picture_as(f: u64, from: u64, color: u64) -> u64 needs { Com, Img, std.Unsafe } fails { WinError } {
+    let c: u64 = 0
+    hr(Com.get0(slot(f, 10), f, mut c), "convert a picture")?
+    errdefer drop(c)
+    hr(Img.convert(slot(c, 8), c, from, color_id(color), 0, 0, 0.0, 0), "convert a picture")?
+    c
+}
+
+fn size_of(p: u64) -> (u64, u64) needs { Sys, Com, std.Unsafe } fails { WinError } {
+    let m = Sys.calloc(1, 8)
+    defer Sys.free(m)
+    hr(Com.call2(slot(p, 3), p, m, m + 4), "measure a picture")?
+    let at = std.ffi.Ptr.from_raw<u32>(m)
+    let (w, h) = (at.read_at(0).to_u64(), at.read_at(1).to_u64())
+    if w == 0 || h == 0 || w > 65535 || h > 65535 || w * h > MOST_PIXELS { fail WinError { step: "use a picture of this size", code: 0 } }
+    (w, h)
+}
+
+/// Where the pixels start in a bitmap file made from this memory, or 0 if it makes no sense.
+fn pixels_from(header: u32, bits: u16, packing: u32, colors: u32, n: u64) -> u64 {
+    if header < 40 || header > 1000 || colors > 256 { return 0 }
+    let at = 14 + header.to_u64()
+    if header == 40 && packing == 3 { at += 12 }
+    if header == 40 && packing == 6 { at += 16 }
+    at += if colors > 0 { colors.to_u64() * 4 } else if bits <= 8 { (1u64 << bits.to_u32()) * 4 } else { 0 }
+    if at >= n + 14 { 0 } else { at }
+}
+
+test "the pixels of a bitmap are found" {
+    assert pixels_from(40, 32, 0, 0, 1000) == 54 && pixels_from(40, 32, 3, 0, 1000) == 66 && pixels_from(40, 8, 0, 0, 5000) == 1078 && pixels_from(40, 4, 0, 3, 1000) == 66
+    assert pixels_from(124, 32, 3, 0, 1000) == 138 && pixels_from(12, 24, 0, 0, 1000) == 0 && pixels_from(40, 32, 0, 0, 40) == 0
+}
+
+/// A bitmap from the clipboard, `n` bytes at `dib`, as a file: with 14 bytes in front. Free it after use. 0 if it's no good.
+pub fn bitmap_file(dib: u64, n: u64) -> u64 needs { Sys, Ole, std.Unsafe } {
+    if n < 40 || n > MOST_DIB { return 0 }
+    let p = std.ffi.Ptr.from_raw<u32>(dib)
+    let start = pixels_from(p.read_at(0), std.ffi.Ptr.from_raw<u16>(dib).read_at(7), p.read_at(4), p.read_at(8), n)
+    if start == 0 { return 0 }
+    let m = Sys.calloc(n + 14, 1)
+    if m == 0 { return 0 }
+    let head = std.bytes.Bytes.with_capacity(14)
+    head.push_u16_le(0x4d42)
+    head.push_u32_le((n + 14).to_u32())
+    head.push_u32_le(0)
+    head.push_u32_le(start.to_u32())
+    let _ = Ole.copy(m, head.view_of(), 14)
+    let _ = Ole.move_bytes(m + 14, dib, n)
+    m
+}
+
+/// A PNG of the bitmap file at `p`.
+pub fn png_from(p: u64, n: u64) -> Vec<u8> needs { Sys, Clip, Com, Media, Img, std.Unsafe } fails { WinError } {
+    let f = imaging()?
+    defer drop(f)
+    let frame = picture_at(f, p, n)?
+    defer drop(frame)
+    let (w, h) = size_of(frame)?
+    let plain = picture_as(f, frame, 0x0c)?
+    defer drop(plain)
+    let (stream, writer, memory): (u64, u64, u64) = (0, 0, 0)
+    hr(Img.stream(0, 1, mut stream), "write a picture")?
+    defer drop(stream)
+    // Room for an identifier and two addresses
+    let m = Sys.calloc(4, 8)
+    defer Sys.free(m)
+    put_id(m, guid(0x1b7cfaf4u32, 0x713fu16, 0x473cu16, 0xbbcd6137425faeafu64))
+    hr(Com.get2(slot(f, 8), f, m, 0, mut writer), "write a picture")?
+    defer drop(writer)
+    hr(Com.call2(slot(writer, 3), writer, stream, 2), "write a picture")?
+    hr(Com.call2(slot(writer, 10), writer, m + 16, 0), "write a picture")?
+    let page = get(m, 2)
+    defer drop(page)
+    hr(Com.call1(slot(page, 3), page, 0), "write a picture")?
+    hr(Com.call2(slot(page, 4), page, w, h), "write a picture")?
+    put_id(m, color_id(0x0c))
+    hr(Com.call1(slot(page, 6), page, m), "write a picture")?
+    hr(Com.call2(slot(page, 11), page, plain, 0), "write a picture")?
+    hr(Com.call0(slot(page, 12), page), "write a picture")?
+    hr(Com.call0(slot(writer, 11), writer), "write a picture")?
+    // Where the stream ends
+    hr(Com.call3(slot(stream, 5), stream, 0, 1, m), "write a picture")?
+    let size = get(m, 0)
+    hr(Img.memory(stream, mut memory), "write a picture")?
+    let at = Clip.lock(memory)
+    if at == 0 || size == 0 || size > remote.MAX_PICTURE { fail WinError { step: "use a picture of this size", code: 0 } }
+    defer { let _ = Clip.unlock(memory) }
+    [std.ffi.Ptr.from_raw<u8>(at).read_at(i) for i in 0..size]
+}
+
+fn put_id(p: u64, id: [u8; 16]) needs { std.Unsafe } { for i in 0..16u64 { std.ffi.MutPtr.from_raw<u8>(p).write_at(i, id[i]) } }
+
+/// The same picture in the PC's usual colors. Screenshots from a Mac are in those of its screen.
+fn usual_colors(f: u64, frame: u64, clear: u64) -> u64 needs { Sys, Com, std.Unsafe } fails { WinError } {
+    let (from, to, change): (u64, u64, u64) = (0, 0, 0)
+    hr(Com.get0(slot(f, 15), f, mut from), "read colors")?
+    defer drop(from)
+    hr(Com.get0(slot(f, 15), f, mut to), "read colors")?
+    defer drop(to)
+    let m = Sys.calloc(2, 8)
+    defer Sys.free(m)
+    put(m, 0, from)
+    hr(Com.call3(slot(frame, 9), frame, 1, m, m + 8), "read colors")?
+    if get(m, 1) & 0xFFFFFFFF == 0 { fail WinError { step: "read colors", code: 0 } }
+    // 1 is sRGB
+    hr(Com.call1(slot(to, 5), to, 1), "read colors")?
+    hr(Com.get0(slot(f, 16), f, mut change), "convert colors")?
+    errdefer drop(change)
+    let id = Sys.calloc(2, 8)
+    defer Sys.free(id)
+    put_id(id, color_id(0x0f))
+    hr(Com.call4(slot(change, 8), change, clear, from, to, id), "convert colors")?
+    change
+}
+
+/// Clipboard memory with a bitmap of the PNG at `p`. What's transparent becomes white, because most programs would show it black.
+pub fn dib_from(p: u64, n: u64) -> u64 needs { Sys, Clip, Com, Media, Img, std.Unsafe } fails { WinError } {
+    let f = imaging()?
+    defer drop(f)
+    let frame = picture_at(f, p, n)?
+    defer drop(frame)
+    let (w, h) = size_of(frame)?
+    let clear = picture_as(f, frame, 0x0f)?
+    defer drop(clear)
+    // Without a color profile, or one that's understood, it's used as it is
+    let usual = usual_colors(f, frame, clear) ?? 0
+    defer drop(usual)
+    let turned: u64 = 0
+    hr(Com.get0(slot(f, 13), f, mut turned), "convert a picture")?
+    defer drop(turned)
+    // Bitmaps start with the bottom row
+    hr(Com.call2(slot(turned, 8), turned, if usual != 0 { usual } else { clear }, 0x10), "convert a picture")?
+    let m = Sys.calloc(2, 8)
+    defer Sys.free(m)
+    let size = w * h * 4
+    let memory = Clip.alloc(2, 40 + size)
+    let at = if memory == 0 { 0 } else { Clip.lock(memory) }
+    if at == 0 { fail WinError { step: "find memory for a picture", code: 0 } }
+    errdefer { let _ = Clip.free(memory) }
+    defer { let _ = Clip.unlock(memory) }
+    let head = std.ffi.MutPtr.from_raw<u32>(at)
+    for i in 0..10u64 { head.write_at(i, 0) }
+    head.write_at(0, 40)
+    head.write_at(1, w.to_u32())
+    head.write_at(2, h.to_u32())
+    // One layer of 32 bits
+    head.write_at(3, 1 + (32u32 << 16))
+    head.write_at(5, size.to_u32())
+    // Dots per inch, so that pictures from sharp screens don't get twice as large. As dots per meter.
+    if Com.call2(slot(frame, 5), frame, m, m + 8) >= 0 {
+        let dpi = std.ffi.Ptr.from_raw<f64>(m)
+        for i in 0..2u64 { let d = dpi.read_at(i); if d > 1.0 && d < 10000.0 { head.write_at(6 + i, (d / 0.0254 + 0.5).to_u32()) } }
+    }
+    hr(Com.call4(slot(turned, 7), turned, 0, w * 4, size, at + 40), "convert a picture")?
+    let px = std.ffi.MutPtr.from_raw<u32>(at + 40)
+    for i in 0..w * h {
+        let c = px.read_at(i)
+        let a = c >> 24
+        if a == 255 { continue }
+        let out: u32 = 0xFF000000
+        for s in [0u32, 8, 16] { out += ((((c >> s) & 255) * a + 255 * (255 - a) + 127) / 255) << s }
+        px.write_at(i, out)
+    }
+    memory
+}

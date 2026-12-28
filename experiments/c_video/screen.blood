@@ -1,0 +1,200 @@
+/// A Mac window that shows GPU frames. The decoder already outputs BGRA, so drawing is one GPU copy
+/// and needs no shader.
+namespace c_video
+
+/// Any Objective-C object or class.
+@derive(Copy) @repr(transparent)
+pub struct Obj { priv raw: u64 }
+pub fn Obj.raw(o: Obj) -> u64 { o.raw }
+
+@derive(Copy) @repr(C)
+pub struct Rect { x: f64, y: f64, w: f64, h: f64 }
+@derive(Copy) @repr(C)
+pub struct Size { w: f64, h: f64 }
+@derive(Copy) @repr(C)
+pub struct Extent { a: u64, b: u64, c: u64 }
+
+pub extern service Gpu {
+    fn device() -> Option<Obj> = "MTLCreateSystemDefaultDevice";
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush";
+    fn pool_pop(p: u64) = "objc_autoreleasePoolPop";
+    fn cache_new(alloc: u64, attrs: u64, dev: Obj, tex_attrs: u64, mut out: u64) -> i32 = "CVMetalTextureCacheCreate";
+    fn cache_texture(alloc: u64, cache: u64, img: u64, attrs: u64, fmt: u64, w: u64, h: u64, plane: u64, mut out: u64) -> i32 = "CVMetalTextureCacheCreateTextureFromImage";
+    fn cache_get(t: u64) -> Option<Obj> = "CVMetalTextureGetTexture";
+    fn cache_flush(c: u64, opts: u64) = "CVMetalTextureCacheFlush";
+    @objc("newCommandQueue") fn queue(d: Obj) -> Option<Obj>;
+    @objc("newBufferWithLength:options:") fn buffer(d: Obj, len: u64, opts: u64) -> Option<Obj>;
+    @objc("contents") fn contents(b: Obj) -> u64;
+    @objc("commandBuffer") fn commands(q: Obj) -> Option<Obj>;
+    @objc("blitCommandEncoder") fn blit(c: Obj) -> Option<Obj>;
+    @objc("copyFromTexture:toTexture:") fn copy(e: Obj, src: Obj, dst: Obj);
+    @objc("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:")
+    fn read_back(e: Obj, src: Obj, slice: u64, level: u64, move origin: Extent, move size: Extent, dst: Obj, off: u64, row: u64, image: u64);
+    @objc("endEncoding") fn end(e: Obj);
+    @objc("presentDrawable:") fn present(c: Obj, d: Obj);
+    @objc("commit") fn commit(c: Obj);
+    @objc("waitUntilCompleted") fn wait(c: Obj);
+    @objc("status") fn status(c: Obj) -> u64;
+    @objc("GPUStartTime") fn gpu_start(c: Obj) -> f64;
+    @objc("GPUEndTime") fn gpu_end(c: Obj) -> f64;
+}
+
+pub extern service App {
+    @objc_class("NSApplication") fn app_class() -> Obj;
+    @objc_class("NSWindow") fn window_class() -> Obj;
+    @objc_class("CAMetalLayer") fn layer_class() -> Obj;
+    @objc_class("NSString") fn string_class() -> Obj;
+    @objc("sharedApplication") fn shared(c: Obj) -> Obj;
+    @objc("setActivationPolicy:") fn policy(a: Obj, p: i64) -> bool;
+    @objc("finishLaunching") fn launch(a: Obj);
+    @objc("nextEventMatchingMask:untilDate:inMode:dequeue:") fn next_event(a: Obj, mask: u64, until: u64, mode: Obj, take: bool) -> Option<Obj>;
+    @objc("sendEvent:") fn send(a: Obj, e: Obj);
+    @objc("alloc") fn alloc(c: Obj) -> Obj;
+    @objc("layer") fn layer(c: Obj) -> Obj;
+    @objc("stringWithUTF8String:") fn string(c: Obj, s: std.ffi.CStr) -> Obj;
+    @objc("initWithContentRect:styleMask:backing:defer:") fn init_window(w: Obj, move r: Rect, style: u64, backing: u64, later: bool) -> Obj;
+    @objc("setTitle:") fn title(w: Obj, t: Obj);
+    @objc("contentView") fn view(w: Obj) -> Obj;
+    @objc("setLayer:") fn set_layer(v: Obj, l: Obj);
+    @objc("setWantsLayer:") fn wants_layer(v: Obj, yes: bool);
+    @objc("center") fn center(w: Obj);
+    @objc("orderFrontRegardless") fn show(w: Obj);
+    @objc("close") fn close(w: Obj);
+    @objc("setLevel:") fn level(w: Obj, l: i64);
+    @objc("setCollectionBehavior:") fn spaces(w: Obj, b: u64);
+    @objc("occlusionState") fn occlusion(w: Obj) -> u64;
+    @objc("activateIgnoringOtherApps:") fn activate(a: Obj, yes: bool);
+    @objc("windowNumber") fn number(w: Obj) -> i64;
+    @objc_class("CATransaction") fn transaction_class() -> Obj;
+    @objc("flush") fn flush(c: Obj);
+    @objc("setDevice:") fn set_device(l: Obj, d: Obj);
+    @objc("setPixelFormat:") fn set_format(l: Obj, f: u64);
+    @objc("setFramebufferOnly:") fn set_fb_only(l: Obj, yes: bool);
+    @objc("setDrawableSize:") fn set_size(l: Obj, move s: Size);
+    @objc("setMaximumDrawableCount:") fn set_count(l: Obj, n: u64);
+    @objc("setDisplaySyncEnabled:") fn set_sync(l: Obj, yes: bool);
+    @objc("nextDrawable") fn next(l: Obj) -> Option<Obj>;
+    @objc("texture") fn texture(d: Obj) -> Obj;
+    @objc("presentedTime") fn presented(d: Obj) -> f64;
+}
+
+/// Core Image draws the decoder's native NV12 frames, converting color on the GPU. No shader of ours.
+pub extern service Ci {
+    @objc_class("CIContext") fn context_class() -> Obj;
+    @objc_class("CIImage") fn image_class() -> Obj;
+    @objc_class("NSNull") fn null_class() -> Obj;
+    @objc("null") fn null(c: Obj) -> Obj;
+    @objc("contextWithMTLCommandQueue:options:") fn context(c: Obj, queue: Obj, opts: u64) -> Option<Obj>;
+    @objc("imageWithCVPixelBuffer:options:") fn image(c: Obj, pb: u64, opts: u64) -> Option<Obj>;
+    @objc("render:toMTLTexture:commandBuffer:bounds:colorSpace:")
+    fn render(c: Obj, img: Obj, tex: Obj, cmd: Obj, move bounds: Rect, space: u64);
+    @c_symbol("kCIContextWorkingColorSpace") fn k_working() -> std.ffi.Ptr<u64>;
+    @c_symbol("kCIContextCacheIntermediates") fn k_cache() -> std.ffi.Ptr<u64>;
+    @c_symbol("kCIImageColorSpace") fn k_space() -> std.ffi.Ptr<u64>;
+    fn device_rgb() -> u64 = "CGColorSpaceCreateDeviceRGB";
+}
+
+pub const MTL_BGRA8: u64 = 80
+
+pub fn need(o: Option<Obj>, step: str) -> Obj fails { AppleError } {
+    match o { .Some(v) => v, .None => fail AppleError { step: step.clone(), status: 0 } }
+}
+
+@derive(Copy)
+pub struct Screen { app: Obj, window: Obj, layer: Obj, device: Obj, queue: Obj, mode: Obj, cache: u64, ci: Obj, ci_opts: u64, rgb: u64, w: u64, h: u64 }
+
+/// Times for one drawn frame, in seconds on the `Sys.now` clock.
+@derive(Copy)
+pub struct Drawn { done: f64, gpu: f64, drawable_wait: f64, drawable: Obj }
+
+pub fn open_screen(w: u64, h: u64, sync: bool) -> Screen needs { Gpu, App, Cf, Ci, std.Unsafe } fails { AppleError } {
+    let app = App.shared(App.app_class())
+    let _ = App.policy(app, 0)
+    App.launch(app)
+    let device = need(Gpu.device(), "find a GPU")?
+    let queue = need(Gpu.queue(device), "create GPU queue")?
+    let rect = Rect { x: 0.0, y: 0.0, w: w.to_f64() / 2.0, h: h.to_f64() / 2.0 }
+    let window = App.init_window(App.alloc(App.window_class()), move rect, 3, 2, false)
+    App.title(window, App.string(App.string_class(), c"Blood video test"))
+    let layer = App.layer(App.layer_class())
+    let _ = Cf.retain(layer.raw)
+    App.set_device(layer, device)
+    App.set_format(layer, MTL_BGRA8)
+    App.set_fb_only(layer, false)
+    App.set_size(layer, move Size { w: w.to_f64(), h: h.to_f64() })
+    App.set_count(layer, 3)
+    App.set_sync(layer, sync)
+    let view = App.view(window)
+    App.set_layer(view, layer)
+    App.wants_layer(view, true)
+    App.center(window)
+    // Float above other windows, on every Space and over full-screen apps, so the display really shows it.
+    App.level(window, 3)
+    App.spaces(window, 257)
+    App.show(window)
+    let mode = App.string(App.string_class(), c"kCFRunLoopDefaultMode")
+    let _ = Cf.retain(mode.raw)
+    let cache: u64 = 0
+    ok(Gpu.cache_new(0, 0, device, 0, mut cache), "create texture cache")?
+    // No color management: treat pixel values as they are, like the plain copy does.
+    let none = Ci.null(Ci.null_class()).raw
+    let opts = new_dict()
+    Cf.dict_set(opts, Ci.k_working().read(), none)
+    Cf.dict_set(opts, Ci.k_cache().read(), Cf.no().read())
+    let ci = need(Ci.context(Ci.context_class(), queue, opts), "create Core Image context")?
+    let _ = Cf.retain(ci.raw)
+    Cf.release(opts)
+    let ci_opts = new_dict()
+    Cf.dict_set(ci_opts, Ci.k_space().read(), none)
+    App.activate(app, true)
+    App.flush(App.transaction_class())
+    Screen { app, window, layer, device, queue, mode, cache, ci, ci_opts, rgb: Ci.device_rgb(), w, h }
+}
+
+/// Handle clicks, window moves and so on without waiting.
+pub fn Screen.pump(s: Screen) needs { App } {
+    loop {
+        let .Some(e) = App.next_event(s.app, 0xFFFFFFFFFFFFFFFFu64, 0, s.mode, true) else { break }
+        App.send(s.app, e)
+    }
+    App.flush(App.transaction_class())
+}
+
+/// Whether macOS says any part of the window can be seen.
+pub fn Screen.visible(s: Screen) -> bool needs { App } { (App.occlusion(s.window) & 2) != 0 }
+
+/// Put a decoded frame in the window: a plain copy for BGRA, or Core Image for NV12. If `check` is given, also copy what the window got into it.
+pub fn Screen.draw(s: Screen, img: u64, native: bool, check: Option<Obj>) -> Drawn needs { Gpu, App, Cf, Ci, Sys } fails { AppleError } {
+    let t0 = Sys.now()
+    let drawable = need(App.next(s.layer), "get a window buffer")?
+    let waited = Sys.now() - t0
+    let _ = Cf.retain(drawable.raw)
+    let held: u64 = 0
+    let cmd = need(Gpu.commands(s.queue), "create GPU commands")?
+    let dst = App.texture(drawable)
+    if native {
+        let pic = need(Ci.image(Ci.image_class(), img, s.ci_opts), "wrap frame as image")?
+        Ci.render(s.ci, pic, dst, cmd, move Rect { x: 0.0, y: 0.0, w: s.w.to_f64(), h: s.h.to_f64() }, s.rgb)
+    } else {
+        ok(Gpu.cache_texture(0, s.cache, img, 0, MTL_BGRA8, s.w, s.h, 0, mut held), "wrap frame as texture")?
+        let src = need(Gpu.cache_get(held), "frame texture")?
+        let enc = need(Gpu.blit(cmd), "create GPU copy")?
+        Gpu.copy(enc, src, dst)
+        Gpu.end(enc)
+    }
+    if check is .Some(buf) {
+        let from = Extent { a: 0, b: 0, c: 0 }
+        let size = Extent { a: s.w, b: s.h, c: 1 }
+        let enc = need(Gpu.blit(cmd), "create check copy")?
+        Gpu.read_back(enc, dst, 0, 0, move from, move size, buf, 0, s.w * 4, s.w * s.h * 4)
+        Gpu.end(enc)
+    }
+    Gpu.present(cmd, drawable)
+    Gpu.commit(cmd)
+    Gpu.wait(cmd)
+    let done = Sys.now()
+    if held != 0 { Cf.release(held) }
+    // 4 means completed, 5 means failed
+    if Gpu.status(cmd) != 4 { fail AppleError { step: "GPU copy", status: Gpu.status(cmd).to_i32() } }
+    Drawn { done, gpu: Gpu.gpu_end(cmd) - Gpu.gpu_start(cmd), drawable_wait: waited, drawable }
+}

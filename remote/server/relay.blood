@@ -1,0 +1,421 @@
+/// The part that talks to the viewer. It handles everything that comes from the network, so it has next to
+/// no rights: a service account without privileges, that can't write files or see the screen. It calls the
+/// viewer, so Windows' firewall can stay closed to incoming traffic.
+namespace server
+
+/// The connection to one viewer. `saved` are the Mac's addresses as set on this PC, and `places` those and what
+/// its name led to: the ones to call in turn. `hellos` are the latest calls that nobody has answered.
+struct Link { me: [u8; 32], peer: [u8; 32], to: std.sys.SocketAddr, saved: Vec<std.sys.SocketAddr>, places: Vec<std.sys.SocketAddr>, name: str, lookup: Lookup, tries: u64, hellos: Vec<(std.sys.SocketAddr, remote.Handshake)>, session: remote.Session, live: bool, asked: u64, heard: u64, outbox: remote.Outbox, again: u64, unsent: u64, id: u32
+    /// What the viewer holds down, the pointer pictures it may ask for, and what we last said about the pointer.
+    hands: remote.InputIn, shapes: Vec<(u64, Vec<u8>)>, shows: bool, pointed_at: u64, screen_w: u16
+    /// Copied text both ways, and what the viewer asked for last.
+    clip_out: remote.ClipOut, clip_in: remote.ClipIn, wish: Option<remote.Wish>, view: Option<remote.View>
+    /// Lists of copied files both ways, what is being fetched from the Mac, and which run of requests that's for.
+    offer_out: remote.ClipOut, offer_in: remote.ClipIn, puller: remote.Puller, run: u32, ahead: remote.Ahead
+    pad: remote.PadIn, pad_test: u8
+    /// Whether the viewer wants our own mouse, and how that is going.
+    mouse: Option<u8>, mouse_is: u8
+    /// What the viewer wants to hear, and the sound on its way.
+    hear: Option<remote.Hear>, sound: remote.SoundOut
+    /// How the network is doing, and the share of the bitrate that the screen part knows of.
+    health: remote.Governor, told: u64, full: u64, bits: u64
+}
+
+/// Above this many bits per microsecond, big frames are spread out so that the network can keep up.
+const PACE: u64 = 500
+/// Packets that may always go out at once.
+const BURST: u64 = 64
+
+/// Send a packet. False if Windows wouldn't take it, which is no problem: lost pieces are asked for again.
+fn post(fd: std.os.Fd, to: std.sys.SocketAddr, packet: [u8]) -> bool needs { std.sys.Net } {
+    let n = std.sys.Net.send_to(fd, to, packet) ?? 0
+    n > 0
+}
+
+/// Asks for the addresses of a computer's network name, such as "my-mac.local", without waiting for the answer:
+/// finding out that there is none takes Windows almost 3 seconds. `room` is an OVERLAPPED (4 words), where the
+/// answer goes (1), what kind of address we want (9), and where the name is (1). It's 0 when nothing is being asked. Windows
+/// signals `done` once it has finished with all of that, and refuses to look anything up without it.
+struct Lookup { room: u64, done: u64, next: u64 }
+
+fn Lookup.ask(mut u: Lookup, name: str) needs { Sys, std.Unsafe } {
+    u.room = Sys.calloc(15, 8)
+    let its_name = copy_wide(name)
+    std.ffi.MutPtr.from_raw<u64>(u.room).write_at(3, u.done)
+    std.ffi.MutPtr.from_raw<u64>(u.room).write_at(14, its_name)
+    // Family 2: IPv4
+    std.ffi.MutPtr.from_raw<u32>(u.room + 40).write_at(1, 2)
+    let r = Sys.look_up(its_name, 0, 0, 0, u.room + 40, u.room + 32, 0, u.room, 0, 0)
+    // 997: it's looking. Anything else is an error, or an answer it already had, and then there's no signal.
+    if r == 0 { let _ = Sys.set_event(u.done) } else if r != 997 { u.close() }
+}
+
+/// The answer, once there is one. Empty if nobody has that name.
+fn Lookup.answer(mut u: Lookup) -> Option<Vec<std.sys.SocketAddr>> needs { Sys, std.Unsafe } {
+    if u.room == 0 || Sys.wait(u.done, 0) != 0 { return .None }
+    let r = Sys.looked_up(u.room)
+    let out: Vec<std.sys.SocketAddr> = []
+    let first = std.ffi.Ptr.from_raw<u64>(u.room).read_at(4)
+    let at = if r == 0 { first } else { 0 }
+    // ADDRINFOEXW: the address at byte 32, the next entry at byte 64. The numbers of an address are at its byte 4.
+    while at != 0 && out.len() < 4 {
+        let a = std.ffi.Ptr.from_raw<u64>(at).read_at(4)
+        if a != 0 {
+            let o: [u8; 4] = [0; 4]
+            for i in 0..4u64 { o[i] = std.ffi.Ptr.from_raw<u8>(a).read_at(4 + i) }
+            out.push(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(o), remote.PORT))
+        }
+        at = std.ffi.Ptr.from_raw<u64>(at).read_at(8)
+    }
+    if first != 0 { Sys.free_addresses(first) }
+    u.close()
+    .Some(out)
+}
+
+fn Lookup.close(mut u: Lookup) needs { Sys, std.Unsafe } {
+    Sys.free(std.ffi.Ptr.from_raw<u64>(u.room).read_at(14))
+    Sys.free(u.room)
+    u.room = 0
+}
+
+/// How long to give one address before calling the next, in microseconds. Each is called at most twice a second.
+/// The first one gets a head start, so list the fastest way first.
+fn wait_for(places: u64) -> u64 { std.num.max(500000 / std.num.max(places, 1), 150000) }
+
+/// Call the viewer at each address in turn, until it answers at one.
+fn Link.call(mut l: Link, fd: std.os.Fd) needs { std.sys.Net, std.sys.Random, Sys, std.Unsafe } fails { std.os.Errno, remote.BadPacket } {
+    let t = now()
+    if l.live || t < l.asked + wait_for(l.places.len()) { return }
+    // The Mac's address may have changed since pairing, so look its name up now and then
+    if l.lookup.answer() is .Some(found) {
+        l.places = l.saved.clone()
+        for a in found { if !l.places.contains(a) { l.places.push(a) } }
+    }
+    if t > l.lookup.next && l.lookup.room == 0 && !l.name.is_empty() { l.lookup.ask(l.name); l.lookup.next = t + 10000000 }
+    let to = l.places[l.tries % l.places.len()]
+    l.tries += 1
+    l.asked = now()
+    let fresh = remote.arr32(std.sys.Random.bytes(32)?)
+    let (state, msg) = remote.write_hello(l.me, fresh, l.peer, std.bytes.of_str(remote.VERSION), [])?
+    // On a slow way, the answer may come after the next calls, so remember a few
+    if l.hellos.len() >= 12 { l.hellos = l.hellos[1..l.hellos.len()].to_vec() }
+    l.hellos.push((to, state))
+    let b = std.bytes.Bytes.with_capacity(msg.len() + 1)
+    b.push_byte(remote.HELLO)
+    b.push_bytes(msg)
+    let _ = post(fd, to, b.view_of())
+}
+
+/// Handle everything the viewer has sent. Packets that aren't genuine are ignored.
+fn Link.listen(mut l: Link, fd: std.os.Fd, mut screen: Pipe) needs { std.sys.Net, Sys } {
+    let b = std.bytes.Bytes.with_capacity(2048)
+    for _ in 0..256 {
+        b.clear()
+        let from = std.sys.Net.recv_from(fd, mut b, 2048) ?? return
+        if from.len == 0 { continue }
+        // Strangers and damaged packets get no answer and no log line
+        l.handle(fd, mut screen, b.view_of()) ?? ()
+    }
+}
+
+fn Link.handle(mut l: Link, fd: std.os.Fd, mut screen: Pipe, p: [u8]) needs { std.sys.Net, Sys } fails { remote.BadPacket } {
+    if p[0] == remote.REPLY {
+        // Where it came from can be faked, but only the right call fits
+        let hit: Option<(std.sys.SocketAddr, remote.Keys)> = .None
+        for (a, h) in l.hellos {
+            let call = h.clone()
+            let keys = try { let (k, _) = call.read_reply(p[1..p.len])?; Option.Some(k) } catch { remote.BadPacket {} => .None }
+            if keys is .Some(k) { hit = .Some((a, k)); break }
+        }
+        let .Some((to, keys)) = hit else { return }
+        l.to = to
+        l.hellos = []
+        l.session = remote.Session.new(keys, true)
+        l.live = true
+        l.heard = now()
+        l.hands = remote.InputIn.new()
+        l.pad = remote.PadIn.new()
+        l.pad_test = 0
+        l.mouse = .None
+        l.pointed_at = 0
+        l.again = 0
+        l.unsent = 0
+        l.clip_out = remote.ClipOut.new()
+        l.clip_in = remote.ClipIn.new()
+        l.offer_out = remote.ClipOut.of(remote.MSG_OFFER)
+        l.offer_in = remote.ClipIn.of(remote.MSG_OFFER)
+        l.puller = remote.Puller.new(0)
+        l.ahead = remote.Ahead.new()
+        l.hear = .None
+        l.sound = remote.SoundOut.new()
+        l.wish = .None
+        l.view = .None
+        l.health = remote.Governor.new()
+        l.told = 1000
+        screen.send(N_LOG, std.bytes.of_str("Viewer connected at ${to.ip()}"))
+        // The screen part lets go of everything and starts with a complete picture
+        screen.send(N_LIVE, [1])
+        // Any message tells the viewer that the new keys work
+        l.send(fd, [remote.MSG_PING])?
+        return
+    }
+    if !l.live { return }
+    let m = l.session.open(p)?
+    l.heard = now()
+    if m.len() == 0 { return }
+    if m[0] == remote.MSG_NEED_KEY { screen.send(N_NEED_KEY, []) }
+    if m[0] == remote.MSG_REPORT {
+        l.health.hear(m, l.session.sent, l.bits, l.full, now())
+        let s = l.health.share
+        // Small steps up aren't worth a message each
+        if (s != l.told || l.health.pause > 0) && (s < l.told || l.health.pause > 0 || s == 1000 || s >= l.told + l.told / 30) {
+            l.told = s
+            let b = std.bytes.Bytes.with_capacity(4)
+            b.push_u16_le(s.to_u16())
+            b.push_u16_le((l.health.pause / 1000).to_u16())
+            l.health.pause = 0
+            screen.send(N_SHARE, b.view_of())
+        }
+    }
+    if m[0] == remote.MSG_AGAIN {
+        for part in l.outbox.find(m) { l.again += 1; l.send(fd, part)? }
+    }
+    if m[0] == remote.MSG_INPUT || m[0] == remote.MSG_MOVE {
+        for e in l.hands.take(m) { let (p, place) = e.plain(); screen.send(N_EVENT, pack_event(p, place)) }
+        if m[0] == remote.MSG_INPUT { l.send(fd, l.hands.confirmation())? }
+    }
+    if l.pad.take(m, now()) is .Some((on, all)) {
+        for p in all { screen.send(N_PAD, p.pack()) }
+        if !on { screen.send(N_PAD, []) }
+    }
+    if m[0] == remote.MSG_PAD_TEST && m.len() == 2 && m[1] != l.pad_test { l.pad_test = m[1]; screen.send(N_PAD_TEST, []) }
+    if m[0] == remote.MSG_MOUSE && m.len() == 2 {
+        if !(l.mouse is .Some(old) && old == m[1]) { l.mouse = .Some(m[1]); screen.send(N_MOUSE, [m[1]]) }
+        // The viewer repeats its message, so an answer that gets lost doesn't matter
+        l.send(fd, [remote.MSG_MOUSE, l.mouse_is])?
+    }
+    if m[0] == remote.MSG_WANT_SHAPE && m.len() == 9 {
+        let id = std.bytes.load_u64_le(m, 1)
+        for (have, packed) in l.shapes.clone() { if have == id { for part in remote.split_shape(packed) { l.send(fd, part)? } } }
+    }
+    if remote.unpack_wish(m) is .Some(w) && !(l.wish is .Some(old) && old == w) {
+        l.wish = .Some(w)
+        screen.send(N_WISH, m)
+    }
+    if remote.unpack_view(m) is .Some(v) && !(l.view is .Some(old) && old == v) { l.view = .Some(v); screen.send(N_VIEW, m) }
+    if remote.unpack_hear(m) is .Some(h) && !(l.hear is .Some(old) && old == h) { l.hear = .Some(h); screen.send(N_HEAR, m) }
+    if m[0] == remote.MSG_CLIP && l.wish is .Some(w) && w.share {
+        if l.clip_in.take(m) is .Some(text) { screen.send(N_CLIP, text) }
+        l.send(fd, l.clip_in.confirmation())?
+    }
+    l.clip_out.confirmed(m, now())
+    if l.wish is .Some(w) && w.share {
+        if m[0] == remote.MSG_OFFER {
+            if l.offer_in.take(m) is .Some(list) { screen.send(N_OFFERED, list) }
+            l.send(fd, l.offer_in.confirmation())?
+        }
+        l.offer_out.confirmed(m, now())
+        if remote.unpack_ask(m) is .Some(a) {
+            if l.ahead.ask(a, now()) is .Some(no) { l.send(fd, no)? }
+            for r in l.ahead.reads(now()) { screen.send(N_READ, r.pack()) }
+            for x in l.ahead.answers(now()) { l.send(fd, x)? }
+        }
+        for g in l.puller.take(m, now()) {
+            let b = std.bytes.Bytes.with_capacity(g.data.len() + 12)
+            b.push_u32_le(l.run)
+            b.push_u64_le(g.at)
+            b.push_bytes(g.data)
+            screen.send(N_GOT, b.view_of())
+        }
+    }
+    if m[0] == remote.MSG_BYE { l.gone("Viewer closed", 0, mut screen) }
+    if m[0] == remote.MSG_PING && m.len() == 9 {
+        let b = std.bytes.Bytes.with_capacity(17)
+        b.push_byte(remote.MSG_PONG)
+        b.push_bytes(m[1..9])
+        b.push_u64_le(now())
+        l.send(fd, b.view_of())?
+    }
+}
+
+fn Link.gone(mut l: Link, why: str, how: u8, mut screen: Pipe) needs { Sys } {
+    l.live = false
+    l.tries = 0
+    l.lookup.next = now() + 2000000
+    screen.send(N_LIVE, [how])
+    let slow = if l.health.lowest < 1000 { ". The network needed as little as ${l.health.lowest / 10}% of the bitrate" } else { "" }
+    screen.send(N_LOG, std.bytes.of_str("$why. Of ${l.session.sent} packets, ${l.again} were sent again and Windows refused ${l.unsent}$slow"))
+}
+
+/// Notice a silent viewer. Keys are released soon, the rest of the connection gets more time.
+fn Link.watch(mut l: Link, mut screen: Pipe) needs { Sys } {
+    if !l.live { return }
+    let t = now()
+    if l.pad.quiet(t) { screen.send(N_PAD, remote.AT_REST.pack()) }
+    if t > l.heard + 1500000 { for e in l.hands.let_go() { screen.send(N_EVENT, pack_event(e, false)) } }
+    if t > l.heard + 5000000 { l.gone("Viewer gone", 2, mut screen) }
+}
+
+/// Pass on what the screen part made.
+fn Link.pass(mut l: Link, fd: std.os.Fd, n: Note) needs { std.sys.Net, Sys } fails { remote.BadPacket } {
+    if n.kind == N_FRAME && l.live && unpack_frame(n.body, l.id) is .Some(info) {
+        let video = n.body.view_of()[25..n.body.len()]
+        l.send_frame(fd, remote.split_frame(info, video), remote.spare_pieces(info, video, l.health.spare()))?
+    }
+    if n.kind == N_SHAPE {
+        let id = remote.shape_id(n.body)
+        let others: Vec<(u64, Vec<u8>)> = []
+        for (have, p) in l.shapes { if have != id { others.push((have, p.clone())) } }
+        // The newest is last. 16 are plenty.
+        if others.len() > 15 { others = others[others.len() - 15..others.len()].to_vec() }
+        if others.len() == l.shapes.len() { for part in remote.split_shape(n.body) { l.send(fd, part)? } }
+        others.push((id, n.body.clone()))
+        l.shapes = others
+        l.pointed_at = 0
+    }
+    if n.kind == N_POINTER && n.body.len() == 3 {
+        l.shows = n.body[0] == 1
+        l.screen_w = std.bytes.load_u16_le(n.body, 1)
+        l.pointed_at = 0
+    }
+    if n.kind == N_PACE && n.body.len() == 5 { l.send(fd, n.body)? }
+    if n.kind == N_MOUSE && n.body.len() == 1 { l.mouse_is = n.body[0]; if l.mouse is .Some(_) { l.send(fd, [remote.MSG_MOUSE, l.mouse_is])? } }
+    if n.kind == N_FULL && n.body.len() == 4 { l.full = std.bytes.load_u32_le(n.body, 0).to_u64() }
+    if n.kind == N_COPIED && l.live { let _ = l.clip_out.put(n.body) }
+    if n.kind == N_OFFER && l.live {
+        let _ = l.offer_out.put(n.body)
+        if remote.unpack_offer(n.body) is .Some(o) { l.ahead.offer(o) }
+    }
+    if n.kind == N_NOFILE { l.send(fd, n.body)? }
+    if n.kind == N_PIECES && n.body.len() > 14 && remote.unpack_read(n.body.view_of()[0..14]) is .Some(a) {
+        l.ahead.got(a, n.body.view_of()[14..n.body.len()])
+        for m in l.ahead.answers(now()) { l.send(fd, m)? }
+    }
+    if n.kind == N_QUIT { l.puller = l.puller.again(0) }
+    if n.kind == N_GET && n.body.len() == 24 {
+        let (run, id) = (std.bytes.load_u32_le(n.body, 0), std.bytes.load_u32_le(n.body, 4))
+        if run != l.run || l.puller.id != id { l.puller = l.puller.again(id); l.run = run }
+        l.puller.want(std.bytes.load_u32_le(n.body, 8), std.bytes.load_u64_le(n.body, 12), std.bytes.load_u32_le(n.body, 20).to_u64(), now())
+    }
+}
+
+/// Send sound on. The copies need as much room again, so they're left out on a very slow network.
+fn Link.play(mut l: Link, fd: std.os.Fd, n: Note) needs { std.sys.Net } fails { remote.BadPacket } {
+    if n.kind != N_SOUND || n.body.len() == 0 || !l.live || !(l.hear is .Some(h) && h.on) { return }
+    let copy = l.full * l.health.share / 1000 > 6000000
+    for i in 0..(n.body.len() - 1) / remote.PIECE_BYTES {
+        let at = 1 + i * remote.PIECE_BYTES
+        l.send(fd, l.sound.pack(n.body.view_of()[at..at + remote.PIECE_BYTES], i == 0 && n.body[0] == 1, copy))?
+    }
+}
+
+/// Tell the viewer about the pointer: at once if it changed, and ten times a second in case that got lost.
+fn Link.point(mut l: Link, fd: std.os.Fd) needs { std.sys.Net, Sys } fails { remote.BadPacket } {
+    let t = now()
+    if !l.live || l.shapes.len() == 0 || t < l.pointed_at + 100000 { return }
+    l.pointed_at = t
+    let b = std.bytes.Bytes.with_capacity(12)
+    b.push_byte(remote.MSG_POINTER)
+    b.push_byte(if l.shows { 1 } else { 0 })
+    let (id, _) = l.shapes[l.shapes.len() - 1]
+    b.push_u64_le(id)
+    b.push_u16_le(l.screen_w)
+    l.send(fd, b.view_of())?
+}
+
+fn Link.send(mut l: Link, fd: std.os.Fd, m: [u8]) needs { std.sys.Net } fails { remote.BadPacket } {
+    if !l.live { return }
+    let p = l.session.seal(m)?
+    if !post(fd, l.to, p) { l.unsent += 1 }
+}
+
+/// Send a frame's messages and spare pieces, and keep the messages in case some get lost anyway.
+fn Link.send_frame(mut l: Link, fd: std.os.Fd, move parts: Vec<Vec<u8>>, spares: Vec<Vec<u8>>) needs { std.sys.Net, Sys } fails { remote.BadPacket } {
+    let since = now()
+    let (sent, bits): (u64, u64) = (0, 0)
+    for m in parts {
+        l.send(fd, m)?
+        sent += 1
+        bits += m.len() * 8
+        if sent > BURST { while now() < since + bits / PACE {} }
+    }
+    for m in spares { l.send(fd, m)?; bits += m.len() * 8 }
+    l.bits += bits
+    l.outbox.keep(l.id, parts)
+    l.id += 1
+}
+
+/// Our key, the Mac's key, its addresses with spaces between, and its name, one per line.
+fn read_orders(leash: u64) -> Vec<str> needs { Sys } fails { WinError } {
+    let all = std.bytes.Bytes.with_capacity(400)
+    loop {
+        let some: Vec<u8> = Vec.zeroed_u8(400)
+        let got: u32 = 0
+        yes(Sys.read(leash, mut some, 400, mut got, 0), "read the orders")?
+        all.push_bytes(some.view_of()[0..got.to_u64()])
+        let lines = std.text.split(std.text.from_utf8_lossy(all.view_of()), "\n")
+        if lines.len() >= 5 { return lines }
+        if all.len() > 2000 { fail WinError { step: "understand the orders", code: 0 } }
+    }
+}
+
+/// Runs until the service or the screen part is gone. The service holds the other end of `leash`. Returns 0 if
+/// the service ended it, 9 if frame numbers ran out, and else why the pipe broke.
+pub fn run_relay(screen_h: u64, leash: u64, sound_h: u64) -> u32 needs { std.sys.Net, std.sys.Random, Sys, std.Unsafe }
+    fails { WinError, std.os.Errno, std.sys.IoError, std.Malformed, remote.BadPacket } {
+    let orders = read_orders(leash)?
+    let screen = Pipe.new(screen_h)
+    let sounds = Pipe.new(sound_h)
+    let hears = false
+    let ready: u32 = 0
+    // Both parts start at the same moment. If the screen part doesn't make it, the service ends us.
+    while !screen.open_yet() {
+        if Sys.peek(leash, 0, 0, 0, mut ready, 0) == 0 { return 0 }
+        Sys.sleep(5)
+    }
+    let saved: Vec<std.sys.SocketAddr> = []
+    for a in addresses_in(orders[2])? { saved.push(std.sys.SocketAddr.parse_ip(a, remote.PORT)?) }
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    // Room for a whole big frame. Windows' usual 64 KB is less than one.
+    let grown = std.os.with_win32_socket(fd.borrow(), |socket| {
+        let room: i32 = 4194304
+        Sys.set_option(socket, 0xffff, 0x1001, mut room, 4) == 0
+    })
+    if !(grown is .Some(ok) && ok) { screen.send(N_LOG, std.bytes.of_str("Windows didn't enlarge the send buffer, so big frames may lose pieces")) }
+    let l = Link { me: remote.arr32(remote.unhex(orders[0])?), peer: remote.arr32(remote.unhex(orders[1])?), to: saved[0], saved: saved.clone(), places: saved.clone(), name: orders[3].clone(), lookup: Lookup { room: 0, done: Sys.new_event(0, 0, 0, 0), next: now() + 2000000 }, tries: 0,
+        hellos: [], session: remote.Session.unused(), live: false, asked: 0, heard: 0, outbox: remote.Outbox.new(), again: 0, unsent: 0, id: 0,
+        hands: remote.InputIn.new(), pad: remote.PadIn.new(), pad_test: 0, mouse: .None, mouse_is: remote.MOUSE_NONE, shapes: [], shows: true, pointed_at: 0, screen_w: 0,
+        clip_out: remote.ClipOut.new(), clip_in: remote.ClipIn.new(), wish: .None, view: .None, offer_out: remote.ClipOut.of(remote.MSG_OFFER), offer_in: remote.ClipIn.of(remote.MSG_OFFER), puller: remote.Puller.new(0), run: 0, ahead: remote.Ahead.new(), hear: .None, sound: remote.SoundOut.new(), health: remote.Governor.new(), told: 1000, full: 30000000, bits: 0 }
+    let timer = Sys.new_timer(0, 0, 2, 0x1F0003)
+    // Frame numbers must not wrap around, so start afresh long before
+    while !screen.broken && l.id < 4000000000 {
+        if Sys.peek(leash, 0, 0, 0, mut ready, 0) == 0 { return 0 }
+        l.call(fd)?
+        l.listen(fd, mut screen)
+        l.watch(mut screen)
+        // Without it there's still a picture
+        if !hears { hears = sounds.open_yet() }
+        if hears && !sounds.broken { for n in sounds.take() { l.play(fd, n)? } }
+        for n in screen.take() { l.pass(fd, n)? }
+        l.point(fd)?
+        if l.live {
+            for m in l.clip_out.messages(now()) { l.send(fd, m)? }
+            for m in l.offer_out.messages(now()) { l.send(fd, m)? }
+            for m in l.puller.requests(now()) { l.send(fd, m)? }
+        }
+        if l.puller.failed || (!l.live && l.puller.waiting() > 0) {
+            l.puller = remote.Puller.new(0)
+            let b = std.bytes.Bytes.with_capacity(4)
+            b.push_u32_le(l.run)
+            screen.send(N_NOGOT, b.view_of())
+        }
+        if l.live { nap(timer) } else { Sys.sleep(5) }
+    }
+    if screen.broken { screen.why } else { 9 }
+}
+
+test "a few addresses are called twice a second, many a bit slower" {
+    assert wait_for(1) == 500000 && wait_for(2) == 250000 && wait_for(3) == 166666 && wait_for(8) == 150000
+}

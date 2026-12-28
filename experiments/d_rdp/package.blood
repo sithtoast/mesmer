@@ -1,0 +1,8 @@
+/// Experiment D: which Remote Desktop apps accept Blood's TLS, and how far do they get without Windows' own login?
+Package {
+    name: "d_rdp"
+    version: "0.1.0"
+    entry: "d_rdp.main"
+    toolchain: "0.0.22"
+    deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+}

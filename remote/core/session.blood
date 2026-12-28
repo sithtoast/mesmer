@@ -1,0 +1,111 @@
+/// Encrypted packets once both sides have keys. Every packet has its own number, which is also its nonce.
+namespace remote
+
+pub const PORT: u16 = 47800
+pub const HELLO: u8 = 1
+pub const REPLY: u8 = 2
+pub const DATA: u8 = 3
+/// Mixed into the handshake, so that incompatible versions refuse each other.
+pub const VERSION: str = "blood-remote 1"
+const HEADER: u64 = 12
+const WINDOW: u64 = 2048
+
+/// Remembers recent packet numbers, so a recorded packet can't be played back.
+pub struct Replay { next: u64, seen: Vec<u64> }
+
+pub fn Replay.new() -> Replay { Replay { next: 0, seen: Vec.filled(WINDOW / 64, 0u64) } }
+
+/// Whether packet `n` is new. Call `mark` only after the packet proves genuine.
+pub fn Replay.fresh(r: Replay, n: u64) -> bool {
+    if n >= r.next { return true }
+    if r.next - n > WINDOW { return false }
+    let at = n % WINDOW
+    ((r.seen[at / 64] >> (at % 64)) & 1) == 0
+}
+
+pub fn Replay.mark(mut r: Replay, n: u64) {
+    if n >= r.next {
+        // Forget the slots that the window just moved over
+        let skipped = std.num.min(n - r.next, WINDOW)
+        for i in 0..skipped { r.clear(n - 1 - i) }
+        r.next = n + 1
+    }
+    let at = n % WINDOW
+    r.seen[at / 64] = r.seen[at / 64] | (1u64 << (at % 64))
+}
+
+fn Replay.clear(mut r: Replay, n: u64) {
+    let at = n % WINDOW
+    r.seen[at / 64] = r.seen[at / 64] & ~(1u64 << (at % 64))
+}
+
+/// `sent` and `arrived` count packets.
+pub struct Session { send_key: [u8; 32], recv_key: [u8; 32], sent: u64, arrived: u64, replay: Replay }
+
+/// How many of the other side's packets never arrived.
+pub fn Session.missing(s: Session) -> u64 { s.replay.next - s.arrived }
+
+/// `caller` is true on the side that sent the hello.
+pub fn Session.new(k: Keys, caller: bool) -> Session {
+    let (send_key, recv_key) = if caller { (k.hello_side, k.reply_side) } else { (k.reply_side, k.hello_side) }
+    Session { send_key, recv_key, sent: 0, arrived: 0, replay: Replay.new() }
+}
+
+/// A placeholder for before there is a connection. Never used to send or receive.
+pub fn Session.unused() -> Session {
+    Session { send_key: [0; 32], recv_key: [0; 32], sent: 0, arrived: 0, replay: Replay.new() }
+}
+
+/// Wrap one message as a packet ready to send.
+pub fn Session.seal(mut s: Session, msg: [u8]) -> Vec<u8> fails { BadPacket } {
+    let b = std.bytes.Bytes.with_capacity(HEADER + msg.len + 16)
+    b.push_u32_le(DATA.to_u32())
+    b.push_u64_le(s.sent)
+    let head: [u8; 12] = [0; 12]
+    let view = b.view_of()
+    for i in 0..HEADER { head[i] = view[i] }
+    std.crypto.chacha20_poly1305_seal(s.send_key, nonce(s.sent), head, msg, mut b) ?? fail BadPacket {}
+    s.sent += 1
+    b.into_vec()
+}
+
+/// Check and decrypt one packet.
+pub fn Session.open(mut s: Session, packet: [u8]) -> Vec<u8> fails { BadPacket } {
+    if packet.len < HEADER + 16 || packet[0] != DATA { fail BadPacket {} }
+    let n = std.bytes.load_u64_le(packet, 4)
+    if !s.replay.fresh(n) { fail BadPacket {} }
+    let b = std.bytes.Bytes.with_capacity(packet.len)
+    std.crypto.chacha20_poly1305_open(s.recv_key, nonce(n), packet[0..HEADER], packet[HEADER..packet.len], mut b) ?? fail BadPacket {}
+    s.replay.mark(n)
+    s.arrived += 1
+    b.into_vec()
+}
+
+test "replayed packets are refused, late ones are not" {
+    let r = Replay.new()
+    for n in [0u64, 1, 5, 3] { assert r.fresh(n); r.mark(n) }
+    for n in [0u64, 1, 5, 3] { assert !r.fresh(n) }
+    assert r.fresh(4)
+    r.mark(5000)
+    assert !r.fresh(5000)
+    assert r.fresh(4999)
+    assert r.fresh(5000 - 2047)
+    assert !r.fresh(5000 - 2048)
+    // Slots reused from the first round were cleared
+    for n in 2953..5000u64 { assert r.fresh(n) }
+}
+
+test "packets open only once, only on the other side, and only undamaged" {
+    let k = Keys { hello_side: std.crypto.sha256([1]), reply_side: std.crypto.sha256([2]), hash: std.crypto.sha256([3]) }
+    let pc = Session.new(k, true)
+    let mac = Session.new(k, false)
+    try {
+        let p = pc.seal([7, 8, 9])?
+        assert (try { let _ = pc.open(p)?; false } catch { BadPacket {} => true })
+        let bad = p.clone()
+        bad[13] = bad[13] ^ 1
+        assert (try { let _ = mac.open(bad)?; false } catch { BadPacket {} => true })
+        assert mac.open(p)? == [7, 8, 9]
+        assert (try { let _ = mac.open(p)?; false } catch { BadPacket {} => true })
+    } catch { BadPacket {} => assert false }
+}

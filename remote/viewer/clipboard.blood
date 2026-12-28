@@ -1,0 +1,171 @@
+/// What was copied on the Mac, for the PC, and the other way around.
+namespace viewer
+
+pub extern service Board {
+    @objc_class("NSPasteboard") fn class() -> Obj;
+    @objc("generalPasteboard") fn general(c: Obj) -> Obj;
+    /// Goes up whenever something is copied. Looking at it doesn't count as reading.
+    @objc("changeCount") fn number(b: Obj) -> i64;
+    @objc("types") fn kinds(b: Obj) -> Option<Obj>;
+    @objc("containsObject:") fn contains(list: Obj, o: Obj) -> bool;
+    @objc("stringForType:") fn read(b: Obj, kind: Obj) -> Option<Obj>;
+    @objc("clearContents") fn clear(b: Obj) -> i64;
+    @objc("dataForType:") fn data(b: Obj, kind: Obj) -> Option<Obj>;
+    @objc("setData:forType:") fn write_data(b: Obj, d: Obj, kind: Obj) -> bool;
+    @objc_class("NSData") fn data_class() -> Obj;
+    @objc("dataWithContentsOfFile:") fn load(c: Obj, path: Obj) -> Option<Obj>;
+    @objc("setString:forType:") fn write(b: Obj, s: Obj, kind: Obj) -> bool;
+    @objc("pasteboardItems") fn items(b: Obj) -> Option<Obj>;
+    @objc("count") fn count(list: Obj) -> u64;
+    @objc("objectAtIndex:") fn at(list: Obj, i: u64) -> Obj;
+    @objc_class("NSURL") fn url_class() -> Obj;
+    @objc("URLWithString:") fn url(c: Obj, s: Obj) -> Option<Obj>;
+    @objc("filePathURL") fn plain_url(u: Obj) -> Option<Obj>;
+    @objc("path") fn path(u: Obj) -> Option<Obj>;
+    @objc("fileURLWithPath:") fn url_for(c: Obj, path: Obj) -> Obj;
+    @objc_class("NSMutableArray") fn array_class() -> Obj;
+    @objc("array") fn array(c: Obj) -> Obj;
+    @objc("addObject:") fn add(list: Obj, o: Obj);
+    @objc("writeObjects:") fn write_all(b: Obj, list: Obj) -> bool;
+    @objc("lengthOfBytesUsingEncoding:") fn size(s: Obj, encoding: u64) -> u64;
+    @objc("UTF8String") fn bytes(s: Obj) -> u64;
+}
+
+const TEXT: str = "public.utf8-plain-text"
+const FILE: str = "public.file-url"
+const PNG: str = "public.png"
+/// Marks a picture that came from the PC, so that it isn't sent back.
+const OURS: str = "local.blood-remote.picture"
+
+/// `seen` is the clipboard's number when we last read it, or -1, and `newest` when we last looked. `last` is what both sides have. `front` is
+/// when the window was last in front.
+pub struct Clipboard { board: Obj, seen: i64, newest: i64, last: Vec<u8>, front: f64
+    /// Files that were copied, until someone takes them.
+    files: Vec<str>
+    /// A copied picture as a PNG, until someone takes it. Empty if it couldn't be made.
+    picture: Option<Vec<u8>>
+    /// Pictures that are still becoming one, and the thread that does it.
+    making: Vec<Making>, thread: u64
+}
+
+pub fn Clipboard.new() -> Clipboard needs { Board, Cf, Queue } {
+    let board = Board.general(Board.class())
+    let _ = Cf.retain(board.raw())
+    Clipboard { board, seen: -1, newest: -1, last: [], front: 0.0, files: [], picture: .None, making: [], thread: Queue.new(0, 0) }
+}
+
+/// The PC is new, so it may not have what we have.
+pub fn Clipboard.start(mut c: Clipboard) { c.seen = -1; c.last = [] }
+
+/// The bytes of a Mac text, or none if it's too long.
+fn text_bytes(s: Obj) -> Vec<u8> needs { Board, std.Unsafe } {
+    // 4 is UTF-8
+    let size = Board.size(s, 4)
+    if size == 0 || size > remote.MAX_CLIP { return [] }
+    let at = Board.bytes(s)
+    if at == 0 { return [] }
+    [std.ffi.Ptr.from_raw<u8>(at).read_at(i) for i in 0..size]
+}
+
+/// Where the copied files are.
+pub fn Clipboard.paths(c: Clipboard) -> Vec<str> needs { Board, Sys, App, std.Unsafe } {
+    let out: Vec<str> = []
+    let .Some(items) = Board.items(c.board) else { return out }
+    for i in 0..Board.count(items) {
+        let .Some(s) = Board.read(Board.at(items, i), text(FILE)) else { continue }
+        let .Some(u) = Board.url(Board.url_class(), s) else { continue }
+        // Finder may give a file's number instead of its place
+        let .Some(plain) = Board.plain_url(u) else { continue }
+        if Board.path(plain) is .Some(p) { out.push(std.text.from_utf8_lossy(text_bytes(p))) }
+    }
+    out
+}
+
+/// Take the picture that was copied. Prefers the kind that needs no work.
+fn Clipboard.take_picture(mut c: Clipboard, kinds: Obj) needs { Board, Sys, App, Cf, Queue, Image, std.Unsafe } {
+    if Board.contains(kinds, text(OURS)) { return }
+    for kind in [PNG, "public.tiff", "public.jpeg", "public.heic"] {
+        if !Board.contains(kinds, text(kind)) { continue }
+        let .Some(d) = Board.data(c.board, text(kind)) else { continue }
+        if kind == PNG { c.picture = .Some(data_bytes(d.raw)) } else { c.making.push(Making.new(d, c.seen, c.thread)) }
+        return
+    }
+}
+
+/// The copied picture, once it's ready. Call often.
+pub fn Clipboard.taken(mut c: Clipboard) -> Option<Vec<u8>> needs { Board, Sys, Cf, Image, std.Unsafe } {
+    let left: Vec<Making> = []
+    for m in c.making {
+        match m.done() {
+            // Not if something else was copied meanwhile
+            .Some(png) => { if m.number == Board.number(c.board) { c.picture = .Some(png) } }
+            .None => left.push(m.clone())
+        }
+    }
+    c.making = left
+    std.mem.take(mut c.picture)
+}
+
+/// A picture from the PC, in the PNG file `path`. Not if something else was copied since `number`.
+pub fn Clipboard.accept_picture(mut c: Clipboard, path: str, number: i64) -> bool needs { Board, Sys, App, std.Unsafe } {
+    if Board.number(c.board) != number { return false }
+    let .Some(d) = Board.load(Board.data_class(), text(path)) else { return false }
+    let _ = Board.clear(c.board)
+    let ok = Board.write_data(c.board, d, text(PNG))
+    let _ = Board.write(c.board, text("1"), text(OURS))
+    c.last = []
+    c.seen = Board.number(c.board)
+    ok
+}
+
+/// Files from the PC, ready to paste. Not if something else was copied since `number`.
+pub fn Clipboard.accept_files(mut c: Clipboard, paths: Vec<str>, number: i64) -> bool needs { Board, Sys, App, std.Unsafe } {
+    if paths.len() == 0 || Board.number(c.board) != number { return false }
+    let list = Board.array(Board.array_class())
+    for p in paths { Board.add(list, Board.url_for(Board.url_class(), text(p))) }
+    let _ = Board.clear(c.board)
+    let ok = Board.write_all(c.board, list)
+    c.last = []
+    c.seen = Board.number(c.board)
+    ok
+}
+
+pub fn Clipboard.number(c: Clipboard) -> i64 needs { Board } { Board.number(c.board) }
+
+/// New text for the PC, if there is any. Only while the window is in front: what's copied in other apps
+/// stays on the Mac until the person comes back to the PC's screen. Call about ten times a second.
+pub fn Clipboard.news(mut c: Clipboard, front: bool, now: f64) -> Option<Vec<u8>> needs { Board, Sys, App, Cf, Queue, Image, std.Unsafe } {
+    if !front { return .None }
+    c.front = now
+    let n = Board.number(c.board)
+    if n == c.seen { return .None }
+    // Apps may copy in several steps, and add the mark for private text last
+    if n != c.newest { c.newest = n; return .None }
+    c.seen = n
+    let .Some(kinds) = Board.kinds(c.board) else { return .None }
+    // Password managers mark what nobody else should keep or pass on
+    for mark in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType", "com.agilebits.onepassword"] {
+        if Board.contains(kinds, text(mark)) { return .None }
+    }
+    // Finder adds the files' names as text, which nobody means to copy
+    if Board.contains(kinds, text(FILE)) { c.files = c.paths(); c.last = []; return .None }
+    let t: Vec<u8> = if Board.contains(kinds, text(TEXT)) && Board.read(c.board, text(TEXT)) is .Some(s) { text_bytes(s) } else { [] }
+    if t.len() == 0 || remote.only_link(t) {
+        let before = (c.making.len(), c.picture is .None)
+        c.take_picture(kinds)
+        if (c.making.len(), c.picture is .None) != before { c.last = []; return .None }
+    }
+    if t.len() == 0 || t == c.last { return .None }
+    c.last = t.clone()
+    .Some(t)
+}
+
+/// Text from the PC. Ignored when the window hasn't been in front for a while, so that the PC can't change
+/// the Mac's clipboard while someone works in other apps.
+pub fn Clipboard.accept(mut c: Clipboard, t: [u8], now: f64) needs { Board, Sys, App, std.Unsafe } {
+    if now > c.front + 2.0 || t.len == 0 || t.len > remote.MAX_CLIP { return }
+    let _ = Board.clear(c.board)
+    let _ = Board.write(c.board, text(std.text.from_utf8_lossy(t)), text(TEXT))
+    c.last = t.to_vec()
+    c.seen = Board.number(c.board)
+}

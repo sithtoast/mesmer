@@ -1,0 +1,86 @@
+/// The Apple C functions this experiment calls. Core Foundation objects cross as plain addresses.
+namespace c_video
+
+@derive(Copy) @repr(C)
+pub struct CmTime { value: i64, timescale: i32, flags: u32, epoch: i64 }
+
+@derive(Copy) @repr(C)
+pub struct CmTiming { duration: CmTime, pts: CmTime, dts: CmTime }
+
+@derive(Copy) @repr(C)
+pub struct DecodeCallback { func: u64, refcon: u64 }
+
+pub extern service Sys {
+    fn calloc(n: u64, size: u64) -> u64 = "calloc";
+    fn free(p: u64) = "free";
+    fn usleep(us: u32) -> i32 = "usleep";
+    /// Seconds on the same clock Metal uses for its GPU and display timestamps.
+    fn now() -> f64 = "CACurrentMediaTime";
+}
+
+pub extern service Cf {
+    fn retain(o: u64) -> u64 = "CFRetain";
+    fn release(o: u64) = "CFRelease";
+    fn number(alloc: u64, kind: i64, mut v: i32) -> u64 = "CFNumberCreate";
+    fn dict(alloc: u64, cap: i64, kcb: std.ffi.Ptr<u64>, vcb: std.ffi.Ptr<u64>) -> u64 = "CFDictionaryCreateMutable";
+    fn dict_set(d: u64, k: u64, v: u64) = "CFDictionarySetValue";
+    fn bool_value(b: u64) -> u8 = "CFBooleanGetValue";
+    @c_symbol("kCFTypeDictionaryKeyCallBacks") fn key_cb() -> std.ffi.Ptr<u64>;
+    @c_symbol("kCFTypeDictionaryValueCallBacks") fn value_cb() -> std.ffi.Ptr<u64>;
+    @c_symbol("kCFBooleanTrue") fn yes() -> std.ffi.Ptr<u64>;
+    @c_symbol("kCFBooleanFalse") fn no() -> std.ffi.Ptr<u64>;
+}
+
+pub extern service Cv {
+    fn create(alloc: u64, w: u64, h: u64, fmt: u32, attrs: u64, mut out: u64) -> i32 = "CVPixelBufferCreate";
+    fn lock(pb: u64, flags: u64) -> i32 = "CVPixelBufferLockBaseAddress";
+    fn unlock(pb: u64, flags: u64) -> i32 = "CVPixelBufferUnlockBaseAddress";
+    fn base(pb: u64) -> u64 = "CVPixelBufferGetBaseAddress";
+    fn stride(pb: u64) -> u64 = "CVPixelBufferGetBytesPerRow";
+    fn surface(pb: u64) -> u64 = "CVPixelBufferGetIOSurface";
+    @c_symbol("kCVPixelBufferPixelFormatTypeKey") fn k_format() -> std.ffi.Ptr<u64>;
+    @c_symbol("kCVPixelBufferMetalCompatibilityKey") fn k_metal() -> std.ffi.Ptr<u64>;
+    @c_symbol("kCVPixelBufferIOSurfacePropertiesKey") fn k_surface() -> std.ffi.Ptr<u64>;
+}
+
+pub extern service Cm {
+    fn format_of(sb: u64) -> u64 = "CMSampleBufferGetFormatDescription";
+    fn data_of(sb: u64) -> u64 = "CMSampleBufferGetDataBuffer";
+    fn data_len(bb: u64) -> u64 = "CMBlockBufferGetDataLength";
+    fn copy_out(bb: u64, off: u64, len: u64, dst: u64) -> i32 = "CMBlockBufferCopyDataBytes";
+    fn param_set(fmt: u64, i: u64, mut p: u64, mut len: u64, count: u64, hdr: u64) -> i32 = "CMVideoFormatDescriptionGetH264ParameterSetAtIndex";
+    fn format_from(alloc: u64, n: u64, ptrs: u64, sizes: u64, hdr: i32, mut out: u64) -> i32 = "CMVideoFormatDescriptionCreateFromH264ParameterSets";
+    fn block(alloc: u64, mem: u64, len: u64, block_alloc: u64, src: u64, off: u64, data_len: u64, flags: u32, mut out: u64) -> i32 = "CMBlockBufferCreateWithMemoryBlock";
+    fn sample(alloc: u64, data: u64, fmt: u64, n: i64, nt: i64, timing: CmTiming, ns: i64, sizes: u64, mut out: u64) -> i32 = "CMSampleBufferCreateReady";
+}
+
+pub extern service Vt {
+    fn enc_new(alloc: u64, w: i32, h: i32, codec: u32, spec: u64, src: u64, calloc: u64, cb: std.ffi.CFn<fn(u64, u64, i32, u32, u64) -> ()>, refcon: u64, mut out: u64) -> i32 = "VTCompressionSessionCreate";
+    fn enc_frame(s: u64, img: u64, move pts: CmTime, move dur: CmTime, props: u64, src: u64, info: u64) -> i32 = "VTCompressionSessionEncodeFrame";
+    fn enc_finish(s: u64, move until: CmTime) -> i32 = "VTCompressionSessionCompleteFrames";
+    fn enc_end(s: u64) = "VTCompressionSessionInvalidate";
+    fn set(s: u64, k: u64, v: u64) -> i32 = "VTSessionSetProperty";
+    fn get(s: u64, k: u64, alloc: u64, mut out: u64) -> i32 = "VTSessionCopyProperty";
+    fn dec_new(alloc: u64, fmt: u64, spec: u64, attrs: u64, cb: DecodeCallback, mut out: u64) -> i32 = "VTDecompressionSessionCreate";
+    fn dec_frame(s: u64, sb: u64, flags: u32, src: u64, info: u64) -> i32 = "VTDecompressionSessionDecodeFrame";
+    fn dec_end(s: u64) = "VTDecompressionSessionInvalidate";
+    @c_symbol("kVTCompressionPropertyKey_RealTime") fn k_realtime() -> std.ffi.Ptr<u64>;
+    @c_symbol("kVTCompressionPropertyKey_AllowFrameReordering") fn k_reorder() -> std.ffi.Ptr<u64>;
+    @c_symbol("kVTCompressionPropertyKey_AverageBitRate") fn k_bitrate() -> std.ffi.Ptr<u64>;
+    @c_symbol("kVTCompressionPropertyKey_MaxKeyFrameInterval") fn k_gop() -> std.ffi.Ptr<u64>;
+    @c_symbol("kVTCompressionPropertyKey_ExpectedFrameRate") fn k_fps() -> std.ffi.Ptr<u64>;
+    @c_symbol("kVTDecompressionPropertyKey_RealTime") fn k_dec_realtime() -> std.ffi.Ptr<u64>;
+    @c_symbol("kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder") fn k_need_hw() -> std.ffi.Ptr<u64>;
+    @c_symbol("kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder") fn k_using_hw() -> std.ffi.Ptr<u64>;
+}
+
+/// Addresses of this package's own callbacks, taken at link time.
+pub extern service Callbacks {
+    @c_symbol("c_video_on_encoded") fn encoded() -> std.ffi.CFn<fn(u64, u64, i32, u32, u64) -> ()>;
+    @c_symbol("c_video_on_decoded") fn decoded() -> std.ffi.CFn<fn(u64, u64, i32, u32, u64, move CmTime, move CmTime) -> ()>;
+}
+
+/// Lends a byte slice straight to Core Media, with no copy on our side.
+pub extern service Fill {
+    fn bytes(@ptr src: [u8], bb: u64, off: u64, len: u64) -> i32 = "CMBlockBufferReplaceDataBytes";
+}

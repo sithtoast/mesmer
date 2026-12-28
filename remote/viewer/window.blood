@@ -1,0 +1,482 @@
+/// The viewer's window. Core Image converts the decoder's color on the GPU, so there's no shader of ours.
+namespace viewer
+
+/// Any Objective-C object or class.
+@derive(Copy) @repr(transparent)
+pub struct Obj { priv raw: u64 }
+pub fn Obj.raw(o: Obj) -> u64 { o.raw }
+
+@derive(Copy) @repr(C)
+pub struct Rect { x: f64, y: f64, w: f64, h: f64 }
+@derive(Copy) @repr(C)
+pub struct Size { w: f64, h: f64 }
+
+pub extern service Gpu {
+    fn device() -> Option<Obj> = "MTLCreateSystemDefaultDevice";
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush";
+    fn pool_pop(p: u64) = "objc_autoreleasePoolPop";
+    fn device_rgb() -> u64 = "CGColorSpaceCreateDeviceRGB";
+    @objc("newCommandQueue") fn queue(d: Obj) -> Option<Obj>;
+    @objc("commandBuffer") fn commands(q: Obj) -> Option<Obj>;
+    @objc("presentDrawable:") fn present(c: Obj, d: Obj);
+    @objc("commit") fn commit(c: Obj);
+    @objc("waitUntilCompleted") fn wait(c: Obj);
+    @objc("status") fn status(c: Obj) -> u64;
+    @objc_class("CIContext") fn context_class() -> Obj;
+    @objc_class("CIImage") fn image_class() -> Obj;
+    @objc_class("NSNull") fn null_class() -> Obj;
+    @objc("null") fn null(c: Obj) -> Obj;
+    @objc("contextWithMTLCommandQueue:options:") fn context(c: Obj, queue: Obj, opts: u64) -> Option<Obj>;
+    @objc("imageWithCVPixelBuffer:options:") fn image(c: Obj, pb: u64, opts: u64) -> Option<Obj>;
+    @objc("render:toMTLTexture:commandBuffer:bounds:colorSpace:")
+    fn render(c: Obj, img: Obj, tex: Obj, cmd: Obj, move bounds: Rect, space: u64);
+    @c_symbol("kCIContextWorkingColorSpace") fn k_working() -> std.ffi.Ptr<u64>;
+    @c_symbol("kCIContextCacheIntermediates") fn k_cache() -> std.ffi.Ptr<u64>;
+    @c_symbol("kCIImageColorSpace") fn k_space() -> std.ffi.Ptr<u64>;
+}
+
+pub extern service App {
+    @objc_class("NSApplication") fn app_class() -> Obj;
+    @objc_class("NSWindow") fn window_class() -> Obj;
+    @objc_class("CAMetalLayer") fn layer_class() -> Obj;
+    @objc_class("NSString") fn string_class() -> Obj;
+    @objc_class("NSProcessInfo") fn process_class() -> Obj;
+    @objc("processInfo") fn process(c: Obj) -> Obj;
+    @objc("beginActivityWithOptions:reason:") fn begin(p: Obj, options: u64, reason: Obj) -> Obj;
+    @objc_class("CATransaction") fn transaction_class() -> Obj;
+    @objc("sharedApplication") fn shared(c: Obj) -> Obj;
+    @objc("setActivationPolicy:") fn policy(a: Obj, p: i64) -> bool;
+    @objc("finishLaunching") fn launch(a: Obj);
+    @objc("nextEventMatchingMask:untilDate:inMode:dequeue:") fn next_event(a: Obj, mask: u64, until: u64, mode: Obj, take: bool) -> Option<Obj>;
+    @objc("sendEvent:") fn send(a: Obj, e: Obj);
+    @objc("activateIgnoringOtherApps:") fn activate(a: Obj, yes: bool);
+    @objc("alloc") fn alloc(c: Obj) -> Obj;
+    @objc("layer") fn layer(c: Obj) -> Obj;
+    /// `s` is the address of zero-ended text.
+    @objc("stringWithUTF8String:") fn string(c: Obj, s: u64) -> Obj;
+    @objc("initWithContentRect:styleMask:backing:defer:") fn init_window(w: Obj, move r: Rect, style: u64, backing: u64, later: bool) -> Obj;
+    @objc("setReleasedWhenClosed:") fn free_on_close(w: Obj, yes: bool);
+    @objc("setTitle:") fn title(w: Obj, t: Obj);
+    @objc("contentView") fn view(w: Obj) -> Obj;
+    @objc("setContentSize:") fn resize(w: Obj, move s: Size);
+    @objc("setContentAspectRatio:") fn shape(w: Obj, move s: Size);
+    @objc("setLayer:") fn set_layer(v: Obj, l: Obj);
+    @objc("setWantsLayer:") fn wants_layer(v: Obj, yes: bool);
+    @objc("center") fn center(w: Obj);
+    @objc("makeKeyAndOrderFront:") fn show(w: Obj, sender: u64);
+    @objc("isVisible") fn is_open(w: Obj) -> bool;
+    @objc("isMiniaturized") fn is_minimized(w: Obj) -> bool;
+    @objc("occlusionState") fn occlusion(w: Obj) -> u64;
+    @objc("setLevel:") fn level(w: Obj, l: i64);
+    @objc("windowNumber") fn number(w: Obj) -> i64;
+    @objc("flush") fn flush(c: Obj);
+    @objc("setDevice:") fn set_device(l: Obj, d: Obj);
+    @objc("setPixelFormat:") fn set_format(l: Obj, f: u64);
+    @objc("setFramebufferOnly:") fn set_fb_only(l: Obj, yes: bool);
+    @objc("setDrawableSize:") fn set_size(l: Obj, move s: Size);
+    @objc("nextDrawable") fn next(l: Obj) -> Option<Obj>;
+    @objc("texture") fn texture(d: Obj) -> Obj;
+    @objc("presentedTime") fn presented(d: Obj) -> f64;
+    @objc("width") fn width(t: Obj) -> u64;
+    @objc("height") fn height(t: Obj) -> u64;
+    @objc("isKeyWindow") fn has_keys(w: Obj) -> bool;
+    @objc("setAcceptsMouseMovedEvents:") fn want_moves(w: Obj, yes: bool);
+    @objc("bounds") fn bounds(v: Obj) -> Rect;
+    @objc("orderOut:") fn hide(w: Obj, sender: u64);
+    @objc_class("NSAlert") fn alert_class() -> Obj;
+    @objc("init") fn init(a: Obj) -> Obj;
+    @objc("setMessageText:") fn headline(a: Obj, t: Obj);
+    @objc("setInformativeText:") fn detail(a: Obj, t: Obj);
+    @objc("addButtonWithTitle:") fn add_button(a: Obj, t: Obj) -> Obj;
+    @objc("runModal") fn run(a: Obj) -> i64;
+    @objc("setContentsGravity:") fn gravity(l: Obj, g: Obj);
+    @objc_class("NSColor") fn color_class() -> Obj;
+    @objc("blackColor") fn black(c: Obj) -> Obj;
+    @objc("setBackgroundColor:") fn back_color(w: Obj, c: Obj);
+    @objc("styleMask") fn style(w: Obj) -> u64;
+    @objc("screen") fn screen(w: Obj) -> Option<Obj>;
+    @objc("frame") fn frame(s: Obj) -> Rect;
+    @objc("visibleFrame") fn free_area(s: Obj) -> Rect;
+    @objc("backingScaleFactor") fn dots(s: Obj) -> f64;
+}
+
+/// Ask a question and wait for the answer. True for the first button. Without a second one it only tells.
+pub fn ask(headline: str, detail: str, first: str, second: str) -> bool needs { Sys, Cf, Gpu, App, std.Unsafe } {
+    let pool = Gpu.pool_push()
+    defer Gpu.pool_pop(pool)
+    let app = App.shared(App.app_class())
+    let _ = App.policy(app, 0)
+    App.activate(app, true)
+    let a = App.init(App.alloc(App.alert_class()))
+    defer Cf.release(a.raw)
+    App.headline(a, text(headline))
+    App.detail(a, text(detail))
+    let _ = App.add_button(a, text(first))
+    if !second.is_empty() { let _ = App.add_button(a, text(second)) }
+    // 1000 is the first button
+    App.run(a) == 1000
+}
+
+pub fn Window.hide(s: Window) needs { App } { App.hide(s.window, 0) }
+
+/// Marks our own events, so that they aren't mistaken for macOS's.
+pub const PICKED: i16 = 4780
+
+/// The Mac's keyboard, mouse and pointer.
+pub extern service Input {
+    @objc("type") fn kind(e: Obj) -> u64;
+    @objc("keyCode") fn code(e: Obj) -> u16;
+    @objc("modifierFlags") fn flags(e: Obj) -> u64;
+    @objc("buttonNumber") fn button(e: Obj) -> i64;
+    @objc("locationInWindow") fn place(e: Obj) -> Size;
+    @objc("scrollingDeltaX") fn dx(e: Obj) -> f64;
+    @objc("scrollingDeltaY") fn dy(e: Obj) -> f64;
+    /// How far the mouse moved. Down counts as positive.
+    @objc("deltaX") fn mx(e: Obj) -> f64;
+    @objc("deltaY") fn my(e: Obj) -> f64;
+    /// Whether the Mac's pointer follows the mouse.
+    fn tie(yes: u32) -> i32 = "CGAssociateMouseAndMouseCursorPosition";
+    @objc("hasPreciseScrollingDeltas") fn exact(e: Obj) -> bool;
+    /// Seconds since an event of a kind anywhere on the Mac, even one that no app was told about.
+    fn quiet(source: i32, kind: u32) -> f64 = "CGEventSourceSecondsSinceLastEventType";
+    @objc_class("NSCursor") fn cursor_class() -> Obj;
+    @objc_class("NSImage") fn picture_class() -> Obj;
+    @objc("arrowCursor") fn arrow(c: Obj) -> Obj;
+    @objc("set") fn use(c: Obj);
+    /// Each has to be undone by the other, once.
+    @objc("hide") fn hide(c: Obj);
+    @objc("unhide") fn unhide(c: Obj);
+    @objc("currentCursor") fn current(c: Obj) -> Option<Obj>;
+    /// Whether macOS picks the pointer in a window by itself. It would bring back the arrow whenever the title changes.
+    @objc("disableCursorRects") fn pick_ours(w: Obj);
+    @objc("enableCursorRects") fn pick_theirs(w: Obj);
+    @objc("initWithCGImage:size:") fn init_picture(p: Obj, img: u64, move size: Size) -> Obj;
+    @objc("initWithImage:hotSpot:") fn init_cursor(c: Obj, picture: Obj, move hot: Size) -> Obj;
+    @objc("subtype") fn subtype(e: Obj) -> i16;
+    @objc("data1") fn data(e: Obj) -> i64;
+    fn canvas(data: u64, w: u64, h: u64, bits: u64, row: u64, space: u64, info: u32) -> u64 = "CGBitmapContextCreate";
+    fn canvas_image(c: u64) -> u64 = "CGBitmapContextCreateImage";
+}
+
+fn need(o: Option<Obj>, step: str) -> Obj fails { AppleError } {
+    match o { .Some(v) => v, .None => fail AppleError { step: step.clone(), status: 0 } }
+}
+
+/// The caller must be inside an autorelease pool, which frees the string later.
+pub fn text(s: str) -> Obj needs { Sys, App, std.Unsafe } {
+    let c = to_c(std.bytes.of_str(s))
+    defer Sys.free(c)
+    App.string(App.string_class(), c)
+}
+
+@derive(Copy)
+pub struct Window { app: Obj, window: Obj, layer: Obj, queue: Obj, mode: Obj, ci: Obj, ci_opts: u64, rgb: u64, w: u64, h: u64,
+    /// Where buffers are fetched, what we share with that thread, and whether one is on its way.
+    fetcher: u64, shared: u64, asked: bool,
+    /// The PC's pointer as a Mac cursor, or 0 for the usual arrow, and whether the mouse is over the picture.
+    cursor: u64, inside: bool,
+    /// The number of the menu item that was just chosen, or 0.
+    pub picked: i64
+    /// Whether the mouse belongs to a game: the Mac's pointer stays put, and only distances count.
+    captured: bool
+}
+
+pub fn open_window(title: str) -> Window needs { Sys, Gpu, App, Cf, Queue, std.Unsafe } fails { AppleError } {
+    let app = App.shared(App.app_class())
+    let _ = App.policy(app, 0)
+    App.launch(app)
+    // Never slow us down for being hidden, nor put the Mac to sleep: this is live, and delays matter
+    let activity = App.begin(App.process(App.process_class()), 0xFF00FFFFFF, text("Showing the PC's screen"))
+    let _ = Cf.retain(activity.raw)
+    let device = need(Gpu.device(), "find a GPU")?
+    let queue = need(Gpu.queue(device), "create a GPU queue")?
+    // Title bar, close, minimize and resize
+    let window = App.init_window(App.alloc(App.window_class()), move Rect { x: 0.0, y: 0.0, w: 1280.0, h: 720.0 }, 15, 2, false)
+    App.free_on_close(window, false)
+    App.title(window, text(title))
+    let layer = App.layer(App.layer_class())
+    let _ = Cf.retain(layer.raw)
+    App.set_device(layer, device)
+    // 80 is plain 8-bit BGRA
+    App.set_format(layer, 80)
+    App.set_fb_only(layer, false)
+    // In full screen, keep the picture's shape and leave the rest black
+    App.gravity(layer, text("resizeAspect"))
+    App.back_color(window, App.black(App.color_class()))
+    let view = App.view(window)
+    App.set_layer(view, layer)
+    App.wants_layer(view, true)
+    App.want_moves(window, true)
+    App.center(window)
+    App.show(window, 0)
+    App.activate(app, true)
+    let mode = text("kCFRunLoopDefaultMode")
+    let _ = Cf.retain(mode.raw)
+    // No color management: show pixel values as they are
+    let none = Gpu.null(Gpu.null_class()).raw
+    let opts = new_dict()
+    defer Cf.release(opts)
+    Cf.dict_set(opts, Gpu.k_working().read(), none)
+    Cf.dict_set(opts, Gpu.k_cache().read(), Cf.no().read())
+    let ci = need(Gpu.context(Gpu.context_class(), queue, opts), "create a Core Image context")?
+    let _ = Cf.retain(ci.raw)
+    let ci_opts = new_dict()
+    Cf.dict_set(ci_opts, Gpu.k_space().read(), none)
+    let shared = Sys.calloc(2, 8)
+    std.ffi.MutPtr.from_raw<u64>(shared).write_at(0, layer.raw)
+    Window { app, window, layer, queue, mode, ci, ci_opts, rgb: Gpu.device_rgb(), w: 0, h: 0, fetcher: Queue.new(0, 0), shared, asked: false, cursor: 0, inside: false, picked: 0, captured: false }
+}
+
+/// Handle keys, clicks, moves and so on without waiting. What's meant for the PC goes into `hands` and
+/// `out`. False once the window is closed.
+pub fn Window.pump(mut s: Window, mut hands: Hands, mut out: remote.InputOut) -> bool needs { App, Input, Sys } {
+    let place: (u16, u16) = (out.x, out.y)
+    loop {
+        let .Some(e) = App.next_event(s.app, 0xFFFFFFFFFFFFFFFFu64, 0, s.mode, true) else { break }
+        let kind = Input.kind(e)
+        let front = App.has_keys(s.window)
+        // Our own, from the menu
+        if kind == 15 && Input.subtype(e) == PICKED { s.picked = Input.data(e); continue }
+        // 10 and 11 are a key going down and up, 12 is for the modifiers
+        if kind >= 10 && kind <= 12 {
+            if front {
+                // Control-Option-Command-G. While a game has the mouse, the menu is out of reach.
+                if kind == 10 && Input.code(e) == 5 && Input.flags(e) & 0x1C0000 == 0x1C0000 { s.picked = GAME; hands.let_go(); continue }
+                // 1 is the hardware, 10 a key going down
+                hands.modifiers(Input.flags(e), Sys.now(), Input.quiet(1, 10))
+                if kind != 12 { hands.key(Input.code(e), kind == 10) } else if Input.code(e) == 57 { hands.caps() }
+            }
+            // macOS would beep, since no part of the window takes keys
+            continue
+        }
+        // Down and up for left, right and other buttons, moves, moves with each held, and scrolling
+        let down = kind == 1 || kind == 3 || kind == 25
+        let up = kind == 2 || kind == 4 || kind == 26
+        let dragged = kind == 6 || kind == 7 || kind == 27
+        if (down || up || dragged || kind == 5 || kind == 22) && App.number(e) == App.number(s.window) {
+            if s.captured && front {
+                if dragged || kind == 5 { hands.slide(Input.mx(e), Input.my(e)) }
+                if down || up {
+                    hands.modifiers(Input.flags(e), Sys.now(), Input.quiet(1, 10))
+                    hands.button(if kind < 3 { 0 } else if kind < 5 { 1 } else { std.num.max(Input.button(e), 2).to_u16() }, down, 0, 0)
+                }
+                if kind == 22 { hands.turn(Input.dx(e), Input.dy(e), Input.exact(e)) }
+                continue
+            }
+            let at = Input.place(e)
+            let pic = s.picture()
+            let (px, py) = (at.w - pic.x, at.h - pic.y)
+            s.enter(px >= 0.0 && py >= 0.0 && px < pic.w && py < pic.h)
+            // The Mac counts from the bottom, Windows from the top. A drag may leave the picture.
+            place = (part(px, pic.w), part(pic.h - py, pic.h))
+            let (x, y) = place
+            // A click that brings the window to the front isn't meant for the PC
+            if front && (s.inside || hands.buttons.len() > 0) {
+                out.move_to(x, y)
+                if down || up {
+                    hands.modifiers(Input.flags(e), Sys.now(), Input.quiet(1, 10))
+                    let button = if kind < 3 { 0 } else if kind < 5 { 1 } else { std.num.max(Input.button(e), 2).to_u16() }
+                    hands.button(button, down, x, y)
+                }
+                if kind == 22 { hands.turn(Input.dx(e), Input.dy(e), Input.exact(e)) }
+            }
+            App.send(s.app, e)
+            // Handling the event may have put the arrow back
+            s.point(front)
+            continue
+        }
+        App.send(s.app, e)
+    }
+    let (x, y) = place
+    hands.scroll(x, y)
+    s.keep_pointer()
+    if !App.has_keys(s.window) { hands.let_go() }
+    App.flush(App.transaction_class())
+    App.is_open(s.window) || App.is_minimized(s.window)
+}
+
+/// Where the picture is in the window: as large as fits, and centered.
+fn Window.picture(s: Window) -> Rect needs { App } { centered(App.bounds(App.view(s.window)), s.w.to_f64(), s.h.to_f64()) }
+
+fn centered(whole: Rect, w: f64, h: f64) -> Rect {
+    if w <= 0.0 || h <= 0.0 { return whole }
+    let across = whole.w / w
+    let down = whole.h / h
+    let scale = if across < down { across } else { down }
+    Rect { x: (whole.w - w * scale) / 2.0, y: (whole.h - h * scale) / 2.0, w: w * scale, h: h * scale }
+}
+
+test "the picture sits in the middle" {
+    let a = centered(Rect { x: 0.0, y: 0.0, w: 1500.0, h: 1000.0 }, 3000.0, 1000.0)
+    assert a.x == 0.0 && a.y == 250.0 && a.w == 1500.0 && a.h == 500.0
+    let b = centered(Rect { x: 0.0, y: 0.0, w: 1500.0, h: 1000.0 }, 1000.0, 1000.0)
+    assert b.x == 250.0 && b.y == 0.0 && b.w == 1000.0
+}
+
+/// The size of the Mac's screen that the window is on, in its real pixels.
+pub fn Window.screen_size(s: Window) -> (u16, u16) needs { App } {
+    let .Some(d) = App.screen(s.window) else { return (0, 0) }
+    let f = App.frame(d)
+    ((f.w * App.dots(d)).to_u16(), (f.h * App.dots(d)).to_u16())
+}
+
+pub fn Window.has_keys(s: Window) -> bool needs { App } { App.has_keys(s.window) }
+
+/// How far `v` is along `whole`, from 0 to 65535.
+fn part(v: f64, whole: f64) -> u16 {
+    if v <= 0.0 || whole <= 0.0 { return 0 }
+    std.num.min((v / whole * 65536.0).to_u64(), 65535).to_u16()
+}
+
+test "places on the screen" {
+    assert part(-3.0, 100.0) == 0 && part(0.0, 100.0) == 0 && part(50.0, 100.0) == 32768
+    assert part(100.0, 100.0) == 65535 && part(1.0, 0.0) == 0
+}
+
+/// Let a game have the mouse, or give it back. Only while the window is in front and the mouse is over the
+/// picture, so that it can't get stuck.
+pub fn Window.capture(mut s: Window, wanted: bool, mut hands: Hands) needs { App, Input } {
+    let yes = wanted && s.inside && App.has_keys(s.window)
+    if yes == s.captured { return }
+    s.captured = yes
+    hands.game = yes
+    hands.slid = false
+    let _ = Input.tie(if yes { 0 } else { 1 })
+    // An invisible picture isn't enough, because macOS puts the arrow back now and then
+    let c = Input.cursor_class()
+    if yes { Input.hide(c) } else { Input.unhide(c) }
+}
+
+/// The mouse moved onto the picture or off it.
+fn Window.enter(mut s: Window, inside: bool) needs { Input } {
+    if inside == s.inside { return }
+    s.inside = inside
+    if inside { Input.pick_ours(s.window) } else { Input.pick_theirs(s.window); Input.use(Input.arrow(Input.cursor_class())) }
+}
+
+/// Bring the PC's pointer back if something else replaced it.
+fn Window.keep_pointer(s: Window) needs { App, Input } {
+    if s.captured || !s.inside || s.cursor == 0 || !App.has_keys(s.window) { return }
+    if Input.current(Input.cursor_class()) is .Some(c) && c.raw == s.cursor { return }
+    s.point(true)
+}
+
+fn Window.point(s: Window, front: bool) needs { Input } {
+    if !front || !s.inside { return }
+    if s.cursor != 0 { Input.use(Obj { raw: s.cursor }) } else { Input.use(Input.arrow(Input.cursor_class())) }
+}
+
+/// Use the PC's pointer over the picture. macOS moves and draws it, so it never lags. `from_w` is the
+/// width of the PC's screen, to show the pointer in the picture's scale. No shape hides it.
+pub fn Window.set_pointer(mut s: Window, shape: Option<remote.Shape>, from_w: u64) needs { Sys, Cf, App, Input, std.Unsafe } {
+    let p = match shape { .Some(p) => p.clone(), .None => remote.Shape { w: 1, h: 1, hot_x: 0, hot_y: 0, rgba: [0, 0, 0, 0] } }
+    let data = Sys.calloc(p.w * p.h, 4)
+    defer Sys.free(data)
+    let to = std.ffi.MutPtr.from_raw<u8>(data)
+    for i in 0..p.rgba.len() { to.write_at(i, p.rgba[i]) }
+    // 1 is red, green, blue, then opacity
+    let canvas = Input.canvas(data, p.w, p.h, 8, p.w * 4, s.rgb, 1)
+    if canvas == 0 { return }
+    defer Cf.release(canvas)
+    let img = Input.canvas_image(canvas)
+    if img == 0 { return }
+    defer Cf.release(img)
+    let scale = pointer_scale(s.picture().w, from_w, p.h)
+    let picture = Input.init_picture(App.alloc(Input.picture_class()), img, move Size { w: p.w.to_f64() * scale, h: p.h.to_f64() * scale })
+    defer Cf.release(picture.raw)
+    let old = s.cursor
+    s.cursor = Input.init_cursor(App.alloc(Input.cursor_class()), picture, move Size { w: p.hot_x.to_f64() * scale, h: p.hot_y.to_f64() * scale }).raw
+    s.point(App.has_keys(s.window))
+    if old != 0 { Cf.release(old) }
+}
+
+/// Mac points per PC pixel. In a small window the pointer stays big enough to see.
+fn pointer_scale(view_w: f64, from_w: u64, h: u64) -> f64 {
+    let exact = view_w / std.num.max(from_w, 1).to_f64()
+    let least = 24.0 / std.num.max(h, 1).to_f64()
+    if exact < least { least } else { exact }
+}
+
+pub fn Window.width(s: Window) -> u64 needs { App } { s.picture().w.to_u64() }
+
+pub fn Window.set_title(s: Window, t: str) needs { Sys, App, Input, std.Unsafe } {
+    App.title(s.window, text(t))
+    if !s.captured { s.point(App.has_keys(s.window)) }
+}
+
+pub fn Window.seen(s: Window) -> bool needs { App } { (App.occlusion(s.window) & 2) != 0 }
+
+/// Match the window to the video's shape.
+pub fn Window.fit(mut s: Window, w: u64, h: u64) needs { App } {
+    if w == s.w && h == s.h { return }
+    let first = s.w == 0
+    s.w = w
+    s.h = h
+    let shape = Size { w: w.to_f64(), h: h.to_f64() }
+    App.set_size(s.layer, move shape)
+    App.shape(s.window, move shape)
+    // 0x4000: in full screen, which has its own size
+    if App.style(s.window) & 0x4000 != 0 { return }
+    let wide = if first { 1280.0 } else { App.bounds(App.view(s.window)).w }
+    let tall = wide * h.to_f64() / w.to_f64()
+    // Not taller than the screen has room for, with the title bar
+    let most = match App.screen(s.window) { .Some(d) => App.free_area(d).h - 40.0, .None => 800.0 }
+    if tall > most { wide = wide * most / tall; tall = most }
+    App.resize(s.window, move Size { w: wide, h: tall })
+    App.center(s.window)
+}
+
+/// Runs on another thread, because macOS can take a whole second to hand over a buffer. `shared` holds
+/// the window's layer, then the answer: a buffer, or 1 if there was none.
+@c_fn("remote_fetch_buffer")
+pub fn fetch_buffer(shared: u64) {
+    provide { App, Gpu, Cf, std.Unsafe } {
+        let pool = Gpu.pool_push()
+        let p = std.ffi.MutPtr.from_raw<u64>(shared)
+        let answer: u64 = match App.next(Obj { raw: p.read_at(0) }) { .Some(b) => Cf.retain(b.raw), .None => 1 }
+        Gpu.pool_pop(pool)
+        p.write_at(1, answer)
+    }
+}
+
+/// A buffer to draw into, if one is ready. Never waits. `draw` or release it.
+pub fn Window.buffer(mut s: Window) -> Option<Obj> needs { App, Cf, Queue, std.Unsafe } {
+    let p = std.ffi.MutPtr.from_raw<u64>(s.shared)
+    if s.asked {
+        let answer = p.read_at(1)
+        if answer == 0 { return .None }
+        s.asked = false
+        p.write_at(1, 0)
+        if answer != 1 {
+            let b = Obj { raw: answer }
+            let t = App.texture(b)
+            // One from before the video changed size is of no use
+            if App.width(t) == s.w && App.height(t) == s.h { return .Some(b) }
+            Cf.release(answer)
+        }
+    }
+    s.ask()
+    .None
+}
+
+/// Have the next buffer fetched. The answer turns up in `shared`.
+fn Window.ask(mut s: Window) needs { Queue } {
+    if s.asked { return }
+    s.asked = true
+    Queue.run(s.fetcher, s.shared, Queue.fetch())
+}
+
+/// Draw a decoded frame into `buffer` and wait for the GPU to finish. The buffer later knows when it
+/// reached the display. Release it after use.
+pub fn Window.draw(mut s: Window, img: u64, buffer: Obj) needs { Gpu, App, Queue } fails { AppleError } {
+    let cmd = need(Gpu.commands(s.queue), "create GPU commands")?
+    let pic = need(Gpu.image(Gpu.image_class(), img, s.ci_opts), "wrap a frame")?
+    Gpu.render(s.ci, pic, App.texture(buffer), cmd, move Rect { x: 0.0, y: 0.0, w: s.w.to_f64(), h: s.h.to_f64() }, s.rgb)
+    Gpu.present(cmd, buffer)
+    Gpu.commit(cmd)
+    Gpu.wait(cmd)
+    // 4 means completed
+    if Gpu.status(cmd) != 4 { fail AppleError { step: "draw a frame", status: Gpu.status(cmd).to_i32() } }
+    // Have one ready for the next frame
+    s.ask()
+}

@@ -1,0 +1,73 @@
+/// `server check`: which graphics cards and encoders this PC has, and how fast encoding its screen is.
+/// Nothing is sent or saved.
+namespace server
+
+/// The value that `part` thousandths of a sorted list are at or below.
+fn at_part(sorted: Vec<u64>, part: u64) -> u64 { sorted[std.num.min(sorted.len() * part / 1000, sorted.len() - 1)] }
+
+fn ms(us: u64) -> str { "${us / 1000}.${us % 1000 / 100}" }
+
+test "times are picked and written plainly" {
+    let v: Vec<u64> = [100, 200, 300, 12340]
+    assert ms(at_part(v, 500)) == "0.3"
+    assert ms(at_part(v, 1000)) == "12.3"
+}
+
+fn list_cards() needs { std.sys.Stdio, Sys, Media, Com, std.Unsafe } fails { WinError } {
+    let factory: u64 = 0
+    hr(Media.factory(guid(0x770aae78, 0xf26f, 0x4dba, 0xa829253c83d1b387), mut factory), "open graphics")?
+    defer drop(factory)
+    say("Graphics cards and their H.264 encoders:")
+    for i in 0..16u64 {
+        let adapter: u64 = 0
+        if Com.get1(slot(factory, 12), factory, i, mut adapter) < 0 { break }
+        defer drop(adapter)
+        let c = card(adapter)?
+        let found = card_encoders(c)?
+        say("  ${c.name}${if found.len() == 0 { ": none" } else { "" }}")
+        for f in found {
+            say("    ${encoder_name(f)}")
+            drop(f)
+        }
+    }
+}
+
+/// Encode the screen for a few seconds and report. Returns whether a graphics card did it.
+fn measure(mut screen: Screen, bitrate: u32, soft: bool) -> bool needs { std.sys.Stdio, Sys, Media, Com, std.Unsafe } fails { WinError } {
+    let notes: Vec<str> = []
+    let e = open_encoder(screen, bitrate, soft, mut notes)?
+    defer e.close()
+    for n in notes { say("  $n") }
+    say("Testing ${e.name} at ${screen.w}x${screen.h}")
+    let times: Vec<u64> = []
+    let (bytes, keys, lost_settings): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..150u64 {
+        let t = now()
+        // The newest screen, or the last one again if nothing changed
+        let g = screen.grab(12)? ?? Grab { drawn: t, got: t, converted: now() }
+        let out: Vec<Encoded> = []
+        while !e.free(mut out)? { e.rest() }
+        e.give(screen, g, i % 50 == 0)?
+        while !e.done(mut out)? { e.rest() }
+        for f in out {
+            times.push(now() - f.grab.converted)
+            bytes += f.data.len()
+            if remote.is_complete(f.data) { keys += 1; if !remote.has_settings(f.data) { lost_settings += 1 } }
+        }
+    }
+    if times.len() == 0 { say("  FAILED: no frames came out"); return e.hard }
+    times.sort()
+    say("  ${times.len()} of 150 frames, ${bytes / times.len() / 1024} KB each on average, after removing ${e.padding / times.len() / 1024} KB of padding. Milliseconds to encode: middle ${ms(at_part(times, 500))}, 99% ${ms(at_part(times, 990))}, worst ${ms(at_part(times, 1000))}")
+    say("  complete pictures: $keys, asked for 3${if lost_settings > 0 { ", $lost_settings WITHOUT SETTINGS" } else { "" }}. Frames held back: ${e.held}")
+    for r in e.refused { say("  it has no setting for: $r") }
+    e.hard
+}
+
+pub fn check_pc(o: Options) needs { std.sys.Stdio, Sys, Media, Com, std.Unsafe } fails { WinError } {
+    list_cards()?
+    let screen = open_screen(o.max_w, o.max_h)?
+    defer screen.close()
+    say("Main screen: ${screen.from_w}x${screen.from_h}, planned for ${screen.fps} frames per second, on ${screen.card.name}")
+    // Then the software encoder, to compare
+    if !o.soft && measure(mut screen, o.bitrate, false)? || o.soft { let _ = measure(mut screen, o.bitrate, true)? }
+}

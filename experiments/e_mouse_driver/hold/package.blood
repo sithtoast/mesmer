@@ -1,0 +1,10 @@
+/// Adds the mouse for as long as this runs.
+Package {
+    name: "hold"
+    version: "0.1.0"
+    entry: "hold.main"
+    ffi: Ffi {
+        symbols: ["calloc", "Sleep", "SwDeviceCreate", "SwDeviceClose", "hold_made"]
+        windows: Link { libs: ["kernel32", "swdevice"] }
+    }
+}

@@ -1,0 +1,261 @@
+/// The Windows functions the server calls. COM objects cross as plain addresses.
+namespace server
+
+pub extern service Sys {
+    fn calloc(n: u64, size: u64) -> u64 = "calloc";
+    fn free(p: u64) = "free";
+    fn last_error() -> u32 = "GetLastError";
+    fn ticks(mut t: i64) -> i32 = "QueryPerformanceCounter";
+    fn tick_rate(mut f: i64) -> i32 = "QueryPerformanceFrequency";
+    fn sleep(ms: u32) = "Sleep";
+    fn dpi_aware(ctx: i64) -> i32 = "SetProcessDpiAwarenessContext";
+    fn new_timer(attributes: u64, name: u64, flags: u32, access: u32) -> u64 = "CreateWaitableTimerExW";
+    fn set_timer(timer: u64, mut due: i64, period: i32, done: u64, arg: u64, wake: i32) -> i32 = "SetWaitableTimer";
+    fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    fn close(handle: u64) -> i32 = "CloseHandle";
+    fn send_input(n: u32, list: u64, size: i32) -> u32 = "SendInput";
+    fn key_state(key: i32) -> i16 = "GetAsyncKeyState";
+    fn cursor_info(info: u64) -> i32 = "GetCursorInfo";
+    /// 0 and 1 are the main screen's width and height.
+    fn metric(i: i32) -> i32 = "GetSystemMetrics";
+    fn exe_path(module: u64, @ptr mut buf: [u16], len: u32) -> u32 = "GetModuleFileNameW";
+    fn create_file(@ptr name: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn read(h: u64, @ptr mut to: [u8], n: u32, mut got: u32, later: u64) -> i32 = "ReadFile";
+    fn write(h: u64, @ptr data: [u8], n: u32, mut put: u32, later: u64) -> i32 = "WriteFile";
+    /// How many bytes a pipe has for us, without waiting. 0 when it's broken.
+    fn peek(h: u64, buf: u64, n: u32, got: u64, mut ready: u32, left: u64) -> i32 = "PeekNamedPipe";
+    fn clock(@ptr mut t: [u16]) = "GetLocalTime";
+    fn keep_awake(flags: u32) -> u32 = "SetThreadExecutionState";
+    fn windows_folder(@ptr mut to: [u16], room: u32) -> u32 = "GetSystemWindowsDirectoryW";
+    fn copy_file(@ptr from: [u16], @ptr to: [u16], keep: i32) -> i32 = "CopyFileW";
+    fn make_folder(@ptr path: [u16], security: u64) -> i32 = "CreateDirectoryW";
+    fn known_folder(@ptr id: [u8], flags: u32, token: u64, mut out: u64) -> i32 = "SHGetKnownFolderPath";
+    fn new_event(security: u64, manual: i32, set: i32, name: u64) -> u64 = "CreateEventW";
+    fn set_event(h: u64) -> i32 = "SetEvent";
+    fn this_process() -> u64 = "GetCurrentProcess";
+    fn kill(process: u64, code: u32) -> i32 = "TerminateProcess";
+    fn exit_code(process: u64, mut code: u32) -> i32 = "GetExitCodeProcess";
+    /// The session at the PC itself, as opposed to Remote Desktop ones.
+    fn console_session() -> u32 = "WTSGetActiveConsoleSessionId";
+    fn input_desktop(flags: u32, inherit: i32, access: u32) -> u64 = "OpenInputDesktop";
+    fn join_desktop(d: u64) -> i32 = "SetThreadDesktop";
+    fn lock() -> i32 = "LockWorkStation";
+    fn screen_mode(device: u64, n: u32, mode: u64) -> i32 = "EnumDisplaySettingsW";
+    fn change_screen(device: u64, mode: u64, window: u64, flags: u32, extra: u64) -> i32 = "ChangeDisplaySettingsExW";
+    fn close_desktop(d: u64) -> i32 = "CloseDesktop";
+    fn desktop_info(d: u64, what: i32, @ptr mut buf: [u16], bytes: u32, needed: u64) -> i32 = "GetUserObjectInformationW";
+    /// Look a name up in the background. Windows writes to `out` and `overlapped` later, so they're addresses.
+    fn look_up(name: u64, service: u64, space: u32, provider: u64, hints: u64, out: u64, timeout: u64, overlapped: u64, done: u64, handle: u64) -> i32 = "GetAddrInfoExW";
+    /// 10036 while a look-up is still going, 0 once it has worked.
+    fn looked_up(overlapped: u64) -> i32 = "GetAddrInfoExOverlappedResult";
+    fn free_addresses(p: u64) = "FreeAddrInfoExW";
+    fn set_option(socket: u64, level: i32, name: i32, mut v: i32, len: i32) -> i32 = "setsockopt";
+}
+
+/// Starting processes with chosen rights, and pipes between them.
+pub extern service Rights {
+    fn open(process: u64, access: u32, mut out: u64) -> i32 = "OpenProcessToken";
+    fn copy(t: u64, access: u32, attrs: u64, level: i32, kind: i32, mut out: u64) -> i32 = "DuplicateTokenEx";
+    fn set(t: u64, what: i32, value: u64, len: u32) -> i32 = "SetTokenInformation";
+    fn log_on(@ptr user: [u16], @ptr domain: [u16], password: u64, kind: u32, provider: u32, mut out: u64) -> i32 = "LogonUserW";
+    fn restrict(t: u64, flags: u32, n1: u32, off: u64, n2: u32, drop: u64, n3: u32, only: u64, mut out: u64) -> i32 = "CreateRestrictedToken";
+    fn run(t: u64, app: u64, cmd: u64, pa: u64, ta: u64, inherit: i32, flags: u32, env: u64, dir: u64, si: u64, pi: u64) -> i32 = "CreateProcessAsUserW";
+    fn rules(@ptr text: [u16], revision: u32, mut out: u64, size: u64) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW";
+    fn sid(@ptr text: [u16], mut out: u64) -> i32 = "ConvertStringSidToSidW";
+    fn new_pipe(@ptr name: [u16], mode: u32, kind: u32, most: u32, out_size: u32, in_size: u32, wait: u32, security: u64) -> u64 = "CreateNamedPipeW";
+    fn new_leash(mut reader: u64, mut writer: u64, security: u64, size: u32) -> i32 = "CreatePipe";
+    fn set_handle(h: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation";
+}
+
+@derive(Copy) @repr(C)
+pub struct ServiceStatus { kind: u32, state: u32, accepts: u32, exit: u32, step: u32, checkpoint: u32, hint: u32 }
+
+pub extern service Svc {
+    fn manager(machine: u64, db: u64, access: u32) -> u64 = "OpenSCManagerW";
+    fn create(m: u64, @ptr name: [u16], @ptr title: [u16], access: u32, kind: u32, start: u32, on_error: u32,
+        @ptr cmd: [u16], group: u64, tag: u64, deps: u64, account: u64, password: u64) -> u64 = "CreateServiceW";
+    fn change(s: u64, kind: u32, start: u32, on_error: u32, @ptr cmd: [u16], group: u64, tag: u64, deps: u64, account: u64, password: u64, @ptr title: [u16]) -> i32 = "ChangeServiceConfigW";
+    fn extra(s: u64, what: u32, info: u64) -> i32 = "ChangeServiceConfig2W";
+    fn open(m: u64, @ptr name: [u16], access: u32) -> u64 = "OpenServiceW";
+    fn start(s: u64, argc: u32, argv: u64) -> i32 = "StartServiceW";
+    fn control(s: u64, code: u32, mut st: ServiceStatus) -> i32 = "ControlService";
+    fn query(s: u64, mut st: ServiceStatus) -> i32 = "QueryServiceStatus";
+    fn delete(s: u64) -> i32 = "DeleteService";
+    fn close(s: u64) -> i32 = "CloseServiceHandle";
+    fn dispatch(table: u64) -> i32 = "StartServiceCtrlDispatcherW";
+    fn on_control(@ptr name: [u16], cb: std.ffi.CFn<fn(u32, u32, u64, u64) -> u32>, arg: u64) -> u64 = "RegisterServiceCtrlHandlerExW";
+    fn report(h: u64, st: ServiceStatus) -> i32 = "SetServiceStatus";
+    @c_symbol("remote_service_main") fn main_fn() -> std.ffi.CFn<fn(u32, u64) -> ()>;
+    @c_symbol("remote_service_control") fn control_fn() -> std.ffi.CFn<fn(u32, u32, u64, u64) -> u32>;
+}
+
+pub extern service Media {
+    /// How soon a process gets its turn on the graphics card, from 0 to 5. Normal is 2.
+    fn card_turn(process: u64, level: u32) -> i32 = "D3DKMTSetProcessSchedulingPriorityClass";
+    fn factory(@ptr id: [u8], mut out: u64) -> i32 = "CreateDXGIFactory1";
+    fn device(adapter: u64, kind: u32, software: u64, flags: u32, levels: u64, n: u32, sdk: u32,
+        mut dev: u64, level: u64, mut ctx: u64) -> i32 = "D3D11CreateDevice";
+    fn com_start(reserved: u64, model: u32) -> i32 = "CoInitializeEx";
+    fn create(@ptr class: [u8], outer: u64, context: u32, @ptr id: [u8], mut out: u64) -> i32 = "CoCreateInstance";
+    fn start(version: u32, flags: u32) -> i32 = "MFStartup";
+    fn new_type(mut out: u64) -> i32 = "MFCreateMediaType";
+    fn new_sample(mut out: u64) -> i32 = "MFCreateSample";
+    fn new_buffer(size: u32, mut out: u64) -> i32 = "MFCreateMemoryBuffer";
+    fn new_attributes(mut out: u64, n: u32) -> i32 = "MFCreateAttributes";
+    fn new_manager(mut token: u32, mut out: u64) -> i32 = "MFCreateDXGIDeviceManager";
+    fn wrap_texture(@ptr kind: [u8], texture: u64, part: u32, flip: i32, mut out: u64) -> i32 = "MFCreateDXGISurfaceBuffer";
+    /// The category is a GUID passed by value, which on x64 means by address.
+    fn list(@ptr category: [u8], flags: u32, input: u64, @ptr output: [u8], filter: u64, mut out: u64, mut n: u32) -> i32 = "MFTEnum2";
+    fn free_list(p: u64) = "CoTaskMemFree";
+}
+
+/// Calls through a COM object's function table: `f` is the function's address, `o` the object. Named by
+/// the shape of the arguments: `call` takes numbers and addresses, `get` also hands back an object.
+pub extern service Com {
+    @indirect fn call0(f: u64, o: u64) -> i32;
+    @indirect fn call1(f: u64, o: u64, a: u64) -> i32;
+    @indirect fn call2(f: u64, o: u64, a: u64, b: u64) -> i32;
+    @indirect fn call3(f: u64, o: u64, a: u64, b: u64, c: u64) -> i32;
+    @indirect fn call4(f: u64, o: u64, a: u64, b: u64, c: u64, d: u64) -> i32;
+    @indirect fn call5(f: u64, o: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i32;
+    @indirect fn call6(f: u64, o: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u64) -> i32;
+    @indirect fn put(f: u64, o: u64, v: f64) -> i32;
+    @indirect fn get0(f: u64, o: u64, mut out: u64) -> i32;
+    @indirect fn get1(f: u64, o: u64, a: u64, mut out: u64) -> i32;
+    @indirect fn get2(f: u64, o: u64, a: u64, b: u64, mut out: u64) -> i32;
+    @indirect fn get3(f: u64, o: u64, a: u64, b: u64, c: u64, mut out: u64) -> i32;
+    @indirect fn query(f: u64, o: u64, @ptr id: [u8], mut out: u64) -> i32;
+    @indirect fn set_number(f: u64, o: u64, @ptr key: [u8], v: u64) -> i32;
+    @indirect fn set_id(f: u64, o: u64, @ptr key: [u8], @ptr v: [u8]) -> i32;
+    @indirect fn set_bytes(f: u64, o: u64, @ptr key: [u8], @ptr v: [u8], n: u64) -> i32;
+    @indirect fn get_bytes(f: u64, o: u64, @ptr key: [u8], to: u64, n: u64, got: u64) -> i32;
+}
+
+/// A Windows call that failed: which step, and Windows' code.
+pub struct WinError { step: str, code: u32 }
+
+/// Graphics and media calls report failure as a negative number.
+pub fn hr(result: i32, step: str) fails { WinError } {
+    if result < 0 { fail WinError { step: step.clone(), code: result.to_u32() } }
+}
+
+/// Address of function `i` in a COM object's table.
+pub fn slot(o: u64, i: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(std.ffi.Ptr.from_raw<u64>(o).read()).read_at(i)
+}
+
+pub fn drop(o: u64) needs { Com, std.Unsafe } { if o != 0 { let _ = Com.call0(slot(o, 2), o) } }
+
+/// Ask an object for another of its interfaces.
+pub fn query(o: u64, id: [u8; 16], step: str) -> u64 needs { Com, std.Unsafe } fails { WinError } {
+    let out: u64 = 0
+    hr(Com.query(slot(o, 0), o, id, mut out), step)?
+    out
+}
+
+/// A GUID in the memory order Windows expects.
+pub fn guid(a: u32, b: u16, c: u16, d: u64) -> [u8; 16] {
+    let g: [u8; 16] = [0; 16]
+    for i in 0..4u32 { g[i.to_u64()] = ((a >> (i * 8)) & 255).to_u8() }
+    for i in 0..2u16 {
+        g[4 + i.to_u64()] = ((b >> (i * 8)) & 255).to_u8()
+        g[6 + i.to_u64()] = ((c >> (i * 8)) & 255).to_u8()
+    }
+    for i in 0..8u64 { g[8 + i] = ((d >> (56 - i * 8)) & 255).to_u8() }
+    g
+}
+
+test "GUIDs have Windows' mixed byte order" {
+    assert remote.hex(guid(0x770aae78u32, 0xf26fu16, 0x4dbau16, 0xa829253c83d1b387u64)) == "78ae0a776ff2ba4da829253c83d1b387"
+}
+
+/// Microseconds on the clock that also stamps screen updates.
+pub fn micros(ticks: i64) -> u64 needs { Sys } {
+    let f: i64 = 0
+    let _ = Sys.tick_rate(mut f)
+    ((ticks / f) * 1000000 + (ticks % f) * 1000000 / f).to_u64()
+}
+
+/// Wait half a millisecond. Plain Sleep can take 15 times as long.
+pub fn nap(timer: u64) needs { Sys } {
+    let due: i64 = -5000
+    if timer == 0 || Sys.set_timer(timer, mut due, 0, 0, 0, 0) == 0 { Sys.sleep(1); return }
+    let _ = Sys.wait(timer, 10)
+}
+
+/// Text that Windows stored as 16-bit letters, up to the first zero.
+pub fn text_at(p: u64, most: u64) -> str needs { std.Unsafe } {
+    let units: Vec<u16> = []
+    for i in 0..most {
+        let c = std.ffi.Ptr.from_raw<u16>(p).read_at(i)
+        if c == 0 { break }
+        units.push(c)
+    }
+    std.sys.utf16_to_utf8(units) ?? "unnamed"
+}
+
+pub fn now() -> u64 needs { Sys } {
+    let t: i64 = 0
+    let _ = Sys.ticks(mut t)
+    micros(t)
+}
+
+pub fn wide(s: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(s) }
+
+/// Succeeds when a Windows call returned non-zero.
+pub fn yes(result: i32, step: str) needs { Sys } fails { WinError } {
+    if result == 0 { fail WinError { step: step.clone(), code: Sys.last_error() } }
+}
+
+/// A zero-ended copy at a fixed address, that Windows may keep or change.
+pub fn copy_wide(s: str) -> u64 needs { Sys, std.Unsafe } {
+    let w = wide(s)
+    let p = std.ffi.MutPtr.from_raw<u16>(Sys.calloc(w.len() + 1, 2))
+    for i in 0..w.len() { p.write_at(i, w[i]) }
+    p.raw()
+}
+
+/// Full path of this program.
+pub fn exe_path() -> str needs { Sys } fails { WinError } {
+    let buf: Vec<u16> = Vec.filled(4096, 0u16)
+    let n = Sys.exe_path(0, mut buf, 4096).to_u64()
+    if n == 0 || n >= 4096 { fail WinError { step: "find this program's path", code: Sys.last_error() } }
+    std.utf16.utf16_to_utf8_lossy(buf.view_of()[0..n])
+}
+
+/// The folder part of a Windows path, without the last backslash.
+pub fn folder_of(path: str) -> str {
+    let end = path.len()
+    for i in 0..path.len() { if path.byte(i) == 92u8 { end = i } }
+    path[0..end].clone()
+}
+
+test "folder_of drops the file name" { assert folder_of(r"C:\Some Folder\a.exe") == r"C:\Some Folder" }
+
+fn two(n: u16) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Add a line to `log.txt` next to this program. For the parts that run without a window. Nothing that
+/// was typed may ever go in here.
+pub fn log(line: str) needs { Sys, std.sys.Fs } {
+    let file = "${folder_of(exe_path() ?? return)}\\log.txt"
+    // Start over rather than grow forever
+    if (std.sys.Fs.read(file) ?? []).len() > 500000 { std.sys.Fs.remove(file) ?? () }
+    let t: Vec<u16> = Vec.filled(8, 0u16)
+    Sys.clock(mut t)
+    // Append only, creating the file if needed
+    let h = Sys.create_file(wide(file), 4, 7, 0, 4, 0x80, 0)
+    if h == NO_HANDLE { return }
+    let put: u32 = 0
+    let b = std.bytes.of_str("${t[0]}-${two(t[1])}-${two(t[3])} ${two(t[4])}:${two(t[5])}:${two(t[6])}  $line\r\n")
+    let _ = Sys.write(h, b, b.len().to_u32(), mut put, 0)
+    let _ = Sys.close(h)
+}
+
+pub const NO_HANDLE: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+/// Windows' error codes are normally written in hex.
+pub fn code_text(code: u32) -> str {
+    let b: [u8; 4] = [0; 4]
+    for i in 0..4u32 { b[3 - i.to_u64()] = ((code >> (i * 8)) & 255).to_u8() }
+    remote.hex(b)
+}

@@ -1,0 +1,82 @@
+/// A small box over the picture that says how copying files is going. It's only part of the window while there's
+/// something to say, because macOS shows the picture sooner with nothing on top.
+namespace viewer
+
+pub extern service Box {
+    @objc_class("CALayer") fn plain() -> Obj;
+    @objc_class("CATextLayer") fn words() -> Obj;
+    @objc_class("NSFont") fn font_class() -> Obj;
+    @objc("begin") fn begin(c: Obj);
+    @objc("commit") fn commit(c: Obj);
+    @objc("setDisableActions:") fn at_once(c: Obj, yes: bool);
+    @objc("addSublayer:") fn add(l: Obj, x: Obj);
+    @objc("removeFromSuperlayer") fn remove(l: Obj);
+    @objc("setFrame:") fn place(l: Obj, move r: Rect);
+    @objc("setCornerRadius:") fn round(l: Obj, r: f64);
+    @objc("setContentsScale:") fn dots(l: Obj, s: f64);
+    @objc("setString:") fn words_are(l: Obj, s: Obj);
+    @objc("setFontSize:") fn size(l: Obj, s: f64);
+    @objc("setFont:") fn font(l: Obj, f: Obj);
+    @objc("setForegroundColor:") fn ink(l: Obj, c: Obj);
+    @objc("setTruncationMode:") fn shorten(l: Obj, how: Obj);
+    /// With digits of equal width, so that the numbers don't wobble.
+    @objc("monospacedDigitSystemFontOfSize:weight:") fn digits(c: Obj, size: f64, weight: f64) -> Obj;
+    @objc("colorWithWhite:alpha:") fn gray(c: Obj, white: f64, alpha: f64) -> Obj;
+    @objc("colorWithSRGBRed:green:blue:alpha:") fn color(c: Obj, r: f64, g: f64, b: f64, a: f64) -> Obj;
+    @objc("CGColor") fn cg(c: Obj) -> Obj;
+}
+
+/// What the box says. `part` is how much is done, from 0 to 1, or below 0 for no bar.
+pub struct Notice { head: str, more: str, part: f64 }
+
+pub struct NoticeBox { on: Obj, box: Obj, head: Obj, more: Obj, track: Obj, bar: Obj, shown: bool }
+
+const WIDE: f64 = 400.0
+
+pub fn NoticeBox.new(w: Window) -> NoticeBox needs { App, Box, Sys, std.Unsafe } {
+    let colors = App.color_class()
+    let made = [App.init(App.alloc(Box.plain())), App.init(App.alloc(Box.words())), App.init(App.alloc(Box.words())), App.init(App.alloc(Box.plain())), App.init(App.alloc(Box.plain()))]
+    let (box, head, more, track, bar) = (made[0], made[1], made[2], made[3], made[4])
+    App.back_color(box, Box.cg(Box.gray(colors, 0.1, 0.88)))
+    Box.round(box, 10.0)
+    for (l, size, weight, white) in [(head, 13.0f64, 0.3f64, 1.0f64), (more, 12.0, 0.0, 0.75)] {
+        Box.font(l, Box.digits(Box.font_class(), size, weight))
+        Box.size(l, size)
+        Box.ink(l, Box.cg(Box.gray(colors, white, 1.0)))
+        Box.shorten(l, text("middle"))
+    }
+    App.back_color(track, Box.cg(Box.gray(colors, 1.0, 0.2)))
+    App.back_color(bar, Box.cg(Box.color(colors, 0.25, 0.6, 1.0, 1.0)))
+    for l in [track, bar] { Box.round(l, 2.0) }
+    for l in [head, more, track, bar] { Box.add(box, l) }
+    NoticeBox { on: w.layer, box, head, more, track, bar, shown: false }
+}
+
+/// Show `n`, or nothing. Call it again when something changes, also the window's size.
+pub fn NoticeBox.show(mut b: NoticeBox, n: Option<Notice>, w: Window) needs { App, Box, Sys, std.Unsafe } {
+    let .Some(n) = n else {
+        if b.shown { Box.remove(b.box); b.shown = false }
+        return
+    }
+    let whole = App.bounds(App.view(w.window))
+    let dots = if App.screen(w.window) is .Some(d) { App.dots(d) } else { 2.0 }
+    // macOS would let everything glide into place
+    let t = App.transaction_class()
+    Box.begin(t)
+    Box.at_once(t, true)
+    let width = if whole.w - 24.0 < WIDE { whole.w - 24.0 } else { WIDE }
+    let more: f64 = if n.more.is_empty() { 0.0 } else { 18.0 }
+    let bar: f64 = if n.part < 0.0 { 0.0 } else { 12.0 }
+    let tall = 36.0 + more + bar
+    // The Mac counts from the bottom, and a full-screen picture may have the menu bar come down over it
+    Box.place(b.box, Rect { x: (whole.w - width) / 2.0, y: whole.h - tall - 36.0, w: width, h: tall })
+    Box.place(b.head, Rect { x: 14.0, y: tall - 27.0, w: width - 28.0, h: 18.0 })
+    Box.place(b.more, Rect { x: 14.0, y: bar + 10.0, w: width - 28.0, h: more })
+    Box.place(b.track, Rect { x: 14.0, y: 11.0, w: if bar > 0.0 { width - 28.0 } else { 0.0 }, h: 4.0 })
+    Box.place(b.bar, Rect { x: 14.0, y: 11.0, w: if bar > 0.0 { (width - 28.0) * std.num.clamp(n.part, 0.0, 1.0) } else { 0.0 }, h: 4.0 })
+    for l in [b.head, b.more] { Box.dots(l, dots) }
+    Box.words_are(b.head, text(n.head))
+    Box.words_are(b.more, text(n.more))
+    if !b.shown { Box.add(b.on, b.box); b.shown = true }
+    Box.commit(t)
+}

@@ -1,0 +1,580 @@
+/// Files and pictures copied on the Mac, for pasting on the PC. A small program of its own offers them to Windows, as the
+/// person who is signed in. Explorer asks it for the list when someone pastes, and then for each file's bytes,
+/// so nothing travels before that, and Explorer shows the progress and can cancel. Windows calls this a data
+/// object: a block of memory that starts with the address of a table of functions, written here in Blood.
+namespace server
+
+pub extern service Ole {
+    fn start(zero: u64) -> i32 = "OleInitialize";
+    fn offer(object: u64) -> i32 = "OleSetClipboard";
+    fn still(object: u64) -> i32 = "OleIsCurrentClipboard";
+    /// A list of formats that Windows can walk through.
+    fn formats(n: u32, list: u64, mut out: u64) -> i32 = "SHCreateStdEnumFmtEtc";
+    fn wait(n: u32, handles: u64, all: i32, ms: u32, what: u32) -> u32 = "MsgWaitForMultipleObjects";
+    fn next(m: u64, window: u64, first: u32, last: u32, remove: u32) -> i32 = "PeekMessageW";
+    fn handle(m: u64) -> i64 = "DispatchMessageW";
+    fn retitle(window: u64, words: u64) -> i32 = "SetWindowTextW";
+    fn copy(to: u64, @ptr from: [u8], n: u64) -> u64 = "memcpy";
+    fn move_bytes(to: u64, from: u64, n: u64) -> u64 = "memmove";
+    @c_symbol("remote_data_query") fn data_query() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("remote_data_add") fn data_add() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("remote_data_release") fn data_release() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("remote_data_get") fn data_get() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("remote_data_has") fn data_has() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("remote_data_list") fn data_list() -> std.ffi.CFn<fn(u64, u32, u64) -> i32>;
+    @c_symbol("remote_later_query") fn later_query() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("remote_later_add") fn later_add() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("remote_later_release") fn later_release() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("remote_later_yes") fn later_yes() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("remote_later_done") fn later_done() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("remote_later_busy") fn later_busy() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("remote_file_query") fn file_query() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("remote_file_release") fn file_release() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("remote_file_read") fn file_read() -> std.ffi.CFn<fn(u64, u64, u32, u64) -> i32>;
+    @c_symbol("remote_file_seek") fn file_seek() -> std.ffi.CFn<fn(u64, i64, u32, u64) -> i32>;
+    @c_symbol("remote_file_about") fn file_about() -> std.ffi.CFn<fn(u64, u64, u32) -> i32>;
+    @c_symbol("remote_com_never") fn never() -> std.ffi.CFn<fn(u64) -> i32>;
+}
+
+// Answers that Windows knows
+const NOT_MADE: i32 = -2147467263
+const NO_SUCH_SIDE: i32 = -2147467262
+const NO_SUCH_FORMAT: i32 = -2147221404
+const CANT_READ: i32 = -2147287010
+
+/// The numbers a data object keeps, in places of 8 bytes: the two function tables come first.
+const REFS: u64 = 2
+const ROOM: u64 = 3
+const LIST: u64 = 4
+const LIST_SIZE: u64 = 5
+const ID: u64 = 6
+/// For a picture: 1, and once a program wanted it, where its bytes are.
+const PICTURE: u64 = 7
+const BYTES: u64 = 8
+const DATA_SIZE: u64 = 9
+/// What all objects share: the pipes, the run of requests that counts now, how many files are being read, a newer
+/// list that came in meanwhile with its length, the function tables, and the numbers of the three formats.
+const R_FROM: u64 = 0
+const R_TO: u64 = 1
+const R_RUN: u64 = 2
+const R_OPEN: u64 = 3
+const R_NEW: u64 = 4
+const R_NEW_SIZE: u64 = 5
+const R_FILE_TABLE: u64 = 6
+const R_NAMES: u64 = 7
+const R_BYTES: u64 = 8
+const R_EFFECT: u64 = 9
+/// Parts of files that came in while nobody was reading: the first of a chain. Each has the address of the next,
+/// the kind and the length in front.
+const R_KEPT: u64 = 10
+/// The formats of pictures: PNG, and the mark that says it's from the Mac.
+const R_PNG: u64 = 11
+const R_OURS: u64 = 12
+const ROOM_SIZE: u64 = 13
+/// What an open file keeps. The table and the count are in the same places as in a data object.
+const F_ROOM: u64 = 3
+const F_ID: u64 = 4
+const F_FILE: u64 = 5
+const F_SIZE: u64 = 6
+const F_POS: u64 = 7
+const F_RUN: u64 = 8
+const F_ASKED: u64 = 9
+const F_BUF: u64 = 10
+const F_BUF_AT: u64 = 11
+const F_BUF_SIZE: u64 = 12
+const FILE_SIZE: u64 = 13
+
+fn get(o: u64, i: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(o).read_at(i) }
+fn put(o: u64, i: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(o).write_at(i, v) }
+
+/// A name for Windows. Whatever it doesn't allow becomes "_".
+fn windows_name(name: str) -> str {
+    let parts: Vec<str> = []
+    for part in std.text.split(name, "/") {
+        let b = std.bytes.Bytes.with_capacity(part.len() + 1)
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            let bad = c < 32 || c == 34 || c == 42 || c == 58 || c == 60 || c == 62 || c == 63 || c == 92 || c == 124
+            let ends = i + 1 == part.len() && (c == 46 || c == 32)
+            b.push_byte(if bad || ends { 95 } else { c })
+        }
+        let p = std.text.from_utf8_lossy(b.view_of())
+        // Names that mean devices, with or without an ending
+        let stem = std.text.ascii_lower_str(std.text.split(p, ".")[0])
+        let device = stem == "con" || stem == "prn" || stem == "aux" || stem == "nul"
+            || (stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem.byte(3) >= 48 && stem.byte(3) <= 57)
+        parts.push(if device { "_$p" } else { p })
+    }
+    std.text.join(parts, "\\")
+}
+
+test "names from the Mac are fit for Windows" {
+    assert windows_name("a/b c.txt") == "a\\b c.txt"
+    assert windows_name("10:30?.txt") == "10_30_.txt" && windows_name("..\\x") == ".._x" && windows_name("dots.") == "dots_"
+    assert windows_name("CON") == "_CON" && windows_name("x/com1.txt") == "x\\_com1.txt" && windows_name("command") == "command"
+}
+
+/// Windows' list of files: a count, then 592 bytes for each. Two names that became the same get a number.
+fn names_list(o: remote.Offer) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4 + o.files.len() * 592)
+    b.push_u32_le(o.files.len().to_u32())
+    for f in o.files {
+        // Kind, size and progress are given, and the name has 16-bit letters
+        b.push_u32_le(0x80004044)
+        for _ in 0..8u64 { b.push_u32_le(0) }
+        // Folder or ordinary file
+        b.push_u32_le(if f.folder { 0x10 } else { 0x80 })
+        for _ in 0..6u64 { b.push_u32_le(0) }
+        b.push_u32_le((f.size >> 32).to_u32())
+        b.push_u32_le((f.size & 0xFFFFFFFF).to_u32())
+        let w = wide(windows_name(f.name))
+        for i in 0..260u64 { b.push_u16_le(if i < w.len() && i < 259 { w[i] } else { 0 }) }
+    }
+    b.into_vec()
+}
+
+test "the list has Windows' layout" {
+    let o = remote.Offer { id: 1, files: [remote.FileInfo { name: "a.b", size: 5000000000, folder: false }, remote.FileInfo { name: "d", size: 0, folder: true }], picture: false }
+    let l = names_list(o)
+    assert l.len() == 4 + 2 * 592 && std.bytes.load_u32_le(l, 0) == 2
+    assert std.bytes.load_u32_le(l, 4 + 64) == 1 && std.bytes.load_u32_le(l, 4 + 68) == 705032704 && std.bytes.load_u16_le(l, 4 + 72) == 97 && std.bytes.load_u16_le(l, 4 + 78) == 0
+    assert std.bytes.load_u32_le(l, 4 + 592 + 36) == 0x10 && std.bytes.load_u16_le(l, 4 + 592 + 72) == 100
+}
+
+/// Memory with a copy of `b`.
+fn keep(b: [u8]) -> u64 needs { Sys, Ole } {
+    let p = Sys.calloc(b.len + 1, 1)
+    let _ = Ole.copy(p, b, b.len)
+    p
+}
+
+fn table(functions: [u64]) -> u64 needs { Sys, std.Unsafe } {
+    let t = Sys.calloc(functions.len, 8)
+    for i in 0..functions.len { put(t, i, functions[i]) }
+    t
+}
+
+fn new_object(room: u64, tables: (u64, u64), id: u32, list: [u8]) -> u64 needs { Sys, Ole, std.Unsafe } {
+    let o = Sys.calloc(DATA_SIZE, 8)
+    let (first, second) = tables
+    put(o, 0, first)
+    put(o, 1, second)
+    put(o, REFS, 1)
+    put(o, ROOM, room)
+    put(o, LIST, keep(list))
+    put(o, LIST_SIZE, list.len)
+    put(o, ID, id.to_u64())
+    o
+}
+
+/// Whether the 16 bytes at `p` are this identifier.
+fn is_id(p: u64, id: [u8; 16]) -> bool needs { std.Unsafe } {
+    for i in 0..16u64 { if std.ffi.Ptr.from_raw<u8>(p).read_at(i) != id[i] { return false } }
+    true
+}
+
+const COM_END: u64 = 0xc000000000000046
+
+/// The side of a data object that Windows asks for: the object itself, or the one that says it may take long.
+fn side(o: u64, id: u64, out: u64) -> i32 needs { std.Unsafe } {
+    let at: u64 = 0
+    if is_id(id, guid(0u32, 0u16, 0u16, COM_END)) || is_id(id, guid(0x10eu32, 0u16, 0u16, COM_END)) { at = o }
+    if is_id(id, guid(0x3d8b0590u32, 0xf691u16, 0x11d2u16, 0x8ea9006097df5bd4u64)) { at = o + 8 }
+    put(out, 0, at)
+    if at == 0 { return NO_SUCH_SIDE }
+    put(o, REFS, get(o, REFS) + 1)
+    0
+}
+
+fn data_drop(o: u64) -> u32 needs { Sys, std.Unsafe } {
+    let n = get(o, REFS) - 1
+    put(o, REFS, n)
+    if n == 0 { Sys.free(get(o, LIST)); Sys.free(get(o, BYTES)); Sys.free(o) }
+    n.to_u32()
+}
+
+@c_fn("remote_data_query") pub fn data_query(o: u64, id: u64, out: u64) -> i32 { provide { std.Unsafe } { side(o, id, out) } }
+@c_fn("remote_data_add") pub fn data_add(o: u64) -> u32 { provide { std.Unsafe } { put(o, REFS, get(o, REFS) + 1); get(o, REFS).to_u32() } }
+@c_fn("remote_data_release") pub fn data_release(o: u64) -> u32 { provide { Sys, std.Unsafe } { data_drop(o) } }
+@c_fn("remote_later_query") pub fn later_query(o: u64, id: u64, out: u64) -> i32 { provide { std.Unsafe } { side(o - 8, id, out) } }
+@c_fn("remote_later_add") pub fn later_add(o: u64) -> u32 { provide { std.Unsafe } { put(o - 8, REFS, get(o - 8, REFS) + 1); get(o - 8, REFS).to_u32() } }
+@c_fn("remote_later_release") pub fn later_release(o: u64) -> u32 { provide { Sys, std.Unsafe } { data_drop(o - 8) } }
+/// Yes, please read the files on another thread, so that Explorer's window keeps working.
+@c_fn("remote_later_yes") pub fn later_yes(_o: u64, out: u64) -> i32 { provide { std.Unsafe } { std.ffi.MutPtr.from_raw<i32>(out).write(1); 0 } }
+@c_fn("remote_later_busy") pub fn later_busy(_o: u64, out: u64) -> i32 { provide { std.Unsafe } { std.ffi.MutPtr.from_raw<i32>(out).write(0); 0 } }
+@c_fn("remote_later_done") pub fn later_done(_o: u64) -> i32 { 0 }
+/// For what isn't needed.
+@c_fn("remote_com_never") pub fn com_never(_o: u64) -> i32 { NOT_MADE }
+
+/// Which of our formats a request is about, with the kind of memory it wants: 1 for the names, 2 for a file's
+/// bytes, 3 for "copy, don't move", 4 for a PNG, 5 for a bitmap, 6 for our mark, 0 for none.
+fn which(o: u64, f: u64) -> u8 needs { std.Unsafe } {
+    let kind = std.ffi.Ptr.from_raw<u16>(f).read().to_u64()
+    let how = std.ffi.Ptr.from_raw<u32>(f).read_at(6)
+    let room = get(o, ROOM)
+    if get(o, PICTURE) == 1 {
+        if how & 1 == 0 { return 0 }
+        return if kind == get(room, R_PNG) { 4 } else if kind == DIB.to_u64() { 5 } else if kind == get(room, R_OURS) { 6 } else { 0 }
+    }
+    if kind == get(room, R_NAMES) && how & 1 != 0 { return 1 }
+    if kind == get(room, R_BYTES) && how & 4 != 0 { return 2 }
+    if kind == get(room, R_EFFECT) && how & 1 != 0 { return 3 }
+    0
+}
+
+@c_fn("remote_data_has") pub fn data_has(o: u64, f: u64) -> i32 { provide { std.Unsafe } { if which(o, f) == 0 { NO_SUCH_FORMAT } else { 0 } } }
+
+/// Memory in the form that the clipboard wants, or 0.
+fn global(from: [u8]) -> u64 needs { Clip, Ole } {
+    let h = Clip.alloc(2, from.len)
+    let at = if h == 0 { 0 } else { Clip.lock(h) }
+    if at == 0 { return 0 }
+    let _ = Ole.copy(at, from, from.len)
+    let _ = Clip.unlock(h)
+    h
+}
+
+/// Something that reads file `i` of the list. 0 if there's no such file.
+fn open_file(o: u64, i: u64) -> u64 needs { Sys, std.Unsafe } {
+    let list = get(o, LIST)
+    if i >= std.ffi.Ptr.from_raw<u32>(list).read().to_u64() { return 0 }
+    // The file's entry, in steps of 4 bytes
+    let entry = std.ffi.Ptr.from_raw<u32>(list + 4 + i * 592)
+    if entry.read_at(9) == 0x10 { return 0 }
+    let room = get(o, ROOM)
+    let s = Sys.calloc(FILE_SIZE, 8)
+    put(s, 0, get(room, R_FILE_TABLE))
+    put(s, REFS, 1)
+    put(s, F_ROOM, room)
+    put(s, F_ID, get(o, ID))
+    put(s, F_FILE, i)
+    put(s, F_SIZE, (entry.read_at(16).to_u64() << 32) + entry.read_at(17).to_u64())
+    put(room, R_OPEN, get(room, R_OPEN) + 1)
+    s
+}
+
+/// Get the picture from the Mac, unless it's already here. Returns where it is and its size, or 0.
+fn picture_bytes(o: u64) -> (u64, u64) needs { Sys, Ole, std.Unsafe } {
+    let s = open_file(o, 0)
+    if s == 0 { return (0, 0) }
+    let size = get(s, F_SIZE)
+    if get(o, BYTES) == 0 && size > 0 && size <= remote.MAX_PICTURE {
+        let (to, done) = (Sys.calloc(size, 1), 0u64)
+        while to != 0 && done < size {
+            if get(s, F_BUF_SIZE) == 0 || done >= get(s, F_BUF_AT) + get(s, F_BUF_SIZE) { if !fill(s) { break } }
+            let part = std.num.min(get(s, F_BUF_AT) + get(s, F_BUF_SIZE), size) - done
+            let _ = Ole.move_bytes(to + done, get(s, F_BUF) + (done - get(s, F_BUF_AT)), part)
+            done += part
+            put(s, F_POS, done)
+        }
+        if done == size && remote.is_png([std.ffi.Ptr.from_raw<u8>(to).read_at(i) for i in 0..std.num.min(size, 16)]) { put(o, BYTES, to) } else { Sys.free(to) }
+    }
+    let _ = close_file(s)
+    (get(o, BYTES), size)
+}
+
+@c_fn("remote_data_get")
+pub fn data_get(o: u64, f: u64, out: u64) -> i32 { provide { Sys, Clip, Ole, Media, std.Unsafe } { provide { Com, Img } {
+    let what = which(o, f)
+    if what == 0 { return NO_SUCH_FORMAT }
+    let list = get(o, LIST)
+    let made: u64 = 0
+    if what == 1 { made = global([std.ffi.Ptr.from_raw<u8>(list).read_at(i) for i in 0..get(o, LIST_SIZE)]) }
+    if what == 3 { made = global([1, 0, 0, 0]) }
+    if what == 2 {
+        let i = std.ffi.Ptr.from_raw<i32>(f).read_at(5)
+        if i < 0 { return NO_SUCH_FORMAT }
+        made = open_file(o, i.to_u64())
+        if made == 0 { return NO_SUCH_FORMAT }
+    }
+    if what == 4 || what == 5 {
+        let (at, n) = picture_bytes(o)
+        if at == 0 { return CANT_READ }
+        made = if what == 5 { dib_from(at, n) ?? 0 } else { global([std.ffi.Ptr.from_raw<u8>(at).read_at(i) for i in 0..n]) }
+    }
+    if what == 6 { made = global([1, 0, 0, 0]) }
+    if made == 0 { return -2147024882 }
+    // STGMEDIUM: which kind, the memory or stream, and nobody else to tell
+    put(out, 0, if what == 2 { 4 } else { 1 })
+    put(out, 1, made)
+    put(out, 2, 0)
+    0
+} } }
+
+/// The formats we have, for programs that ask for all of them.
+@c_fn("remote_data_list")
+pub fn data_list(o: u64, way: u32, out: u64) -> i32 { provide { Sys, Ole, std.Unsafe } {
+    put(out, 0, 0)
+    // 1: for reading
+    if way != 1 { return NOT_MADE }
+    let room = get(o, ROOM)
+    let l = Sys.calloc(3 * 32, 1)
+    defer Sys.free(l)
+    let kinds = if get(o, PICTURE) == 1 { [(0u64, get(room, R_PNG), 1u32), (1, DIB.to_u64(), 1), (2, get(room, R_OURS), 1)] } else { [(0u64, get(room, R_NAMES), 1u32), (1, get(room, R_BYTES), 4), (2, get(room, R_EFFECT), 1)] }
+    for (i, kind, how) in kinds {
+        let e = l + i * 32
+        std.ffi.MutPtr.from_raw<u16>(e).write(kind.to_u16())
+        // The contents, all of them
+        std.ffi.MutPtr.from_raw<u32>(e).write_at(4, 1)
+        std.ffi.MutPtr.from_raw<i32>(e).write_at(5, -1)
+        std.ffi.MutPtr.from_raw<u32>(e).write_at(6, how)
+    }
+    let made: u64 = 0
+    let r = Ole.formats(3, l, mut made)
+    put(out, 0, made)
+    r
+} }
+
+/// Wait for a whole message from the pipe. For while Windows waits for us.
+fn read_note(h: u64) -> Option<Note> needs { Sys } {
+    let head = read_exactly(h, 5)?
+    let n = std.bytes.load_u32_le(head, 0).to_u64()
+    if n > MOST { return .None }
+    .Some(Note { kind: head[4], body: read_exactly(h, n)? })
+}
+
+fn read_exactly(h: u64, n: u64) -> Option<Vec<u8>> needs { Sys } {
+    let all = std.bytes.Bytes.with_capacity(n + 1)
+    while all.len() < n {
+        let some: Vec<u8> = Vec.zeroed_u8(n - all.len())
+        let got: u32 = 0
+        if Sys.read(h, mut some, (n - all.len()).to_u32(), mut got, 0) == 0 || got == 0 { return .None }
+        all.push_bytes(some.view_of()[0..got.to_u64()])
+    }
+    .Some(all.into_vec())
+}
+
+/// Keep a message for the file that will want it. The pipe has to stay empty, or its end would go unnoticed.
+fn put_away(room: u64, n: Note) needs { Sys, Ole, std.Unsafe } {
+    let k = Sys.calloc(24 + n.body.len() + 1, 1)
+    put(k, 1, n.kind.to_u64())
+    put(k, 2, n.body.len())
+    let _ = Ole.copy(k + 24, n.body, n.body.len())
+    let at = room + R_KEPT * 8
+    while get(at, 0) != 0 { at = get(at, 0) }
+    put(at, 0, k)
+}
+
+/// The next message: one that was kept, or else from the pipe.
+fn next_note(room: u64) -> Option<Note> needs { Sys, std.Unsafe } {
+    let k = get(room, R_KEPT)
+    if k == 0 { return read_note(get(room, R_FROM)) }
+    put(room, R_KEPT, get(k, 0))
+    let n = Note { kind: get(k, 1).to_u8(), body: [std.ffi.Ptr.from_raw<u8>(k + 24).read_at(i) for i in 0..get(k, 2)] }
+    Sys.free(k)
+    .Some(n)
+}
+
+/// Send a message, and say whether that worked.
+fn tell(room: u64, kind: u8, body: [u8]) -> bool needs { Sys, std.Unsafe } {
+    let p = Pipe.new(get(room, R_TO))
+    p.send(kind, body)
+    !p.broken
+}
+
+/// A newer list, for when there's time.
+fn set_aside(room: u64, list: [u8]) needs { Sys, Ole, std.Unsafe } {
+    if get(room, R_NEW) != 0 { Sys.free(get(room, R_NEW)) }
+    put(room, R_NEW, keep(list))
+    put(room, R_NEW_SIZE, list.len)
+}
+
+const PART_SIZE: u64 = remote.PART * remote.BLOCK
+/// How far to read ahead, in parts. Enough for a fast network, and it fits in the pipe.
+const AHEAD: u64 = 8
+
+/// Get the next bytes of a file into its buffer. False if they won't come.
+fn fill(s: u64) -> bool needs { Sys, Ole, std.Unsafe } {
+    let room = get(s, F_ROOM)
+    let (pos, size) = (get(s, F_POS), get(s, F_SIZE))
+    // Another file was read in between, or this one from somewhere else
+    if get(s, F_RUN) == 0 || get(s, F_RUN) != get(room, R_RUN) {
+        put(room, R_RUN, get(room, R_RUN) + 1)
+        put(s, F_RUN, get(room, R_RUN))
+        put(s, F_ASKED, pos / remote.BLOCK * remote.BLOCK)
+    }
+    let run = get(s, F_RUN)
+    loop {
+        while get(s, F_ASKED) < size && get(s, F_ASKED) < pos + AHEAD * PART_SIZE {
+            let at = get(s, F_ASKED)
+            let n = std.num.min(PART_SIZE, size - at)
+            let b = std.bytes.Bytes.with_capacity(28)
+            b.push_u32_le((run & 0xFFFFFFFF).to_u32())
+            b.push_u32_le(get(s, F_ID).to_u32())
+            b.push_u32_le(get(s, F_FILE).to_u32())
+            b.push_u64_le(at)
+            b.push_u32_le(n.to_u32())
+            if !tell(room, N_GET, b.view_of()) { return false }
+            put(s, F_ASKED, at + n)
+        }
+        let .Some(n) = next_note(room) else { return false }
+        if n.kind == N_OFFERED { set_aside(room, n.body) }
+        if n.kind == N_NOGOT && n.body.len() == 4 && std.bytes.load_u32_le(n.body, 0).to_u64() == run { put(s, F_RUN, 0); return false }
+        if n.kind == N_GOT && n.body.len() > 12 && std.bytes.load_u32_le(n.body, 0).to_u64() == run {
+            let data = n.body.view_of()[12..n.body.len()]
+            if get(s, F_BUF) != 0 { Sys.free(get(s, F_BUF)) }
+            put(s, F_BUF, keep(data))
+            put(s, F_BUF_AT, std.bytes.load_u64_le(n.body, 4))
+            put(s, F_BUF_SIZE, data.len)
+            return true
+        }
+    }
+}
+
+@c_fn("remote_file_read")
+pub fn file_read(s: u64, to: u64, most: u32, got: u64) -> i32 { provide { Sys, Ole, std.Unsafe } {
+    let done: u64 = 0
+    let ok = true
+    while done < most.to_u64() && get(s, F_POS) < get(s, F_SIZE) {
+        let (pos, at, n) = (get(s, F_POS), get(s, F_BUF_AT), get(s, F_BUF_SIZE))
+        if n == 0 || pos < at || pos >= at + n {
+            if !fill(s) { ok = false; break }
+            continue
+        }
+        let part = std.num.min(at + n - pos, most.to_u64() - done)
+        let _ = Ole.move_bytes(to + done, get(s, F_BUF) + (pos - at), part)
+        done += part
+        put(s, F_POS, pos + part)
+    }
+    if got != 0 { std.ffi.MutPtr.from_raw<u32>(got).write(done.to_u32()) }
+    if ok { 0 } else { CANT_READ }
+} }
+
+@c_fn("remote_file_seek")
+pub fn file_seek(s: u64, by: i64, from: u32, out: u64) -> i32 { provide { std.Unsafe } {
+    let base = if from == 1 { get(s, F_POS) } else if from == 2 { get(s, F_SIZE) } else { 0 }
+    let to = base.to_i64() + by
+    if to < 0 || from > 2 { return -2147287039 }
+    if to.to_u64() != get(s, F_POS) { put(s, F_POS, to.to_u64()); put(s, F_RUN, 0); put(s, F_BUF_SIZE, 0) }
+    if out != 0 { put(out, 0, to.to_u64()) }
+    0
+} }
+
+/// STATSTG: no name, 2 for a stream, and the size.
+@c_fn("remote_file_about")
+pub fn file_about(s: u64, out: u64, _flags: u32) -> i32 { provide { std.Unsafe } {
+    for i in 0..10u64 { put(out, i, 0) }
+    put(out, 1, 2)
+    put(out, 2, get(s, F_SIZE))
+    0
+} }
+
+@c_fn("remote_file_query")
+pub fn file_query(s: u64, id: u64, out: u64) -> i32 { provide { std.Unsafe } {
+    let ours = is_id(id, guid(0u32, 0u16, 0u16, COM_END)) || is_id(id, guid(0xcu32, 0u16, 0u16, COM_END)) || is_id(id, guid(0x0c733a30u32, 0x2a1cu16, 0x11ceu16, 0xade500aa0044773du64))
+    put(out, 0, if ours { s } else { 0 })
+    if !ours { return NO_SUCH_SIDE }
+    put(s, REFS, get(s, REFS) + 1)
+    0
+} }
+
+@c_fn("remote_file_release")
+pub fn file_release(s: u64) -> u32 { provide { Sys, std.Unsafe } { close_file(s) } }
+
+fn close_file(s: u64) -> u32 needs { Sys, std.Unsafe } {
+    let n = get(s, REFS) - 1
+    put(s, REFS, n)
+    if n == 0 {
+        let room = get(s, F_ROOM)
+        put(room, R_OPEN, get(room, R_OPEN) - 1)
+        // Cancelled along the way, so stop what's still coming
+        if get(s, F_RUN) == get(room, R_RUN) && get(s, F_POS) < get(s, F_SIZE) { put(room, R_RUN, get(room, R_RUN) + 1); let _ = tell(room, N_QUIT, []) }
+        if get(s, F_BUF) != 0 { Sys.free(get(s, F_BUF)) }
+        Sys.free(s)
+    }
+    n.to_u32()
+}
+
+/// Marks a picture that came from the Mac, so that it isn't sent back.
+pub const OURS: str = "Blood Remote Picture"
+
+/// The program that does the work. Runs until the screen part closes the pipes, and then takes the files off the clipboard.
+pub fn run_paste(reader: u64, writer: u64) needs { Sys, Clip, Ole, Com, std.Unsafe } {
+    if Ole.start(0) < 0 { return }
+    let room = Sys.calloc(ROOM_SIZE, 8)
+    put(room, R_FROM, reader)
+    put(room, R_TO, writer)
+    let not_made = Ole.never().raw()
+    let data = table([Ole.data_query().raw(), Ole.data_add().raw(), Ole.data_release().raw(), Ole.data_get().raw(), not_made, Ole.data_has().raw(), not_made, not_made,
+        Ole.data_list().raw(), not_made, not_made, not_made])
+    let later = table([Ole.later_query().raw(), Ole.later_add().raw(), Ole.later_release().raw(), Ole.later_done().raw(), Ole.later_yes().raw(), Ole.later_done().raw(), Ole.later_busy().raw(), Ole.later_done().raw()])
+    put(room, R_FILE_TABLE, table([Ole.file_query().raw(), Ole.data_add().raw(), Ole.file_release().raw(), Ole.file_read().raw(), not_made, Ole.file_seek().raw(), not_made, not_made,
+        not_made, not_made, not_made, not_made, Ole.file_about().raw(), not_made]))
+    put(room, R_NAMES, Clip.format(wide("FileGroupDescriptorW")).to_u64())
+    put(room, R_BYTES, Clip.format(wide("FileContents")).to_u64())
+    put(room, R_EFFECT, Clip.format(wide("Preferred DropEffect")).to_u64())
+    put(room, R_PNG, Clip.format(wide("PNG")).to_u64())
+    put(room, R_OURS, Clip.format(wide(OURS)).to_u64())
+    let m = Sys.calloc(8, 8)
+    let now_there: u64 = 0
+    let ready: u32 = 0
+    loop {
+        // Wake up for Windows' messages, which is how Explorer's questions arrive
+        let _ = Ole.wait(0, 0, 0, 20, 0x04FF)
+        while Ole.next(m, 0, 0, 0, 1) != 0 { let _ = Ole.handle(m) }
+        if Sys.peek(reader, 0, 0, 0, mut ready, 0) == 0 { break }
+        // Nobody has a file open, so nobody will want these
+        while get(room, R_OPEN) == 0 && get(room, R_KEPT) != 0 { let _ = next_note(room) }
+        while ready > 0 {
+            let .Some(n) = read_note(reader) else { break }
+            if n.kind == N_OFFERED { set_aside(room, n.body) } else if get(room, R_OPEN) > 0 { put_away(room, n) }
+            if Sys.peek(reader, 0, 0, 0, mut ready, 0) == 0 { break }
+        }
+        if get(room, R_NEW) == 0 { continue }
+        let list: Vec<u8> = [std.ffi.Ptr.from_raw<u8>(get(room, R_NEW)).read_at(i) for i in 0..get(room, R_NEW_SIZE)]
+        let .Some(o) = remote.unpack_offer(list) else { Sys.free(get(room, R_NEW)); put(room, R_NEW, 0); continue }
+        let made = new_object(room, (data, later), o.id, names_list(o))
+        if o.picture { put(made, PICTURE, 1) }
+        // Another program may have the clipboard open, so try again in a moment
+        if Ole.offer(made) < 0 { let _ = data_drop(made); Sys.sleep(30); continue }
+        Sys.free(get(room, R_NEW))
+        put(room, R_NEW, 0)
+        // The clipboard has its own hold on the new one
+        if now_there != 0 { let _ = data_drop(now_there) }
+        now_there = made
+    }
+    // The Mac is gone, so the files can't be pasted any more
+    if now_there != 0 && Ole.still(now_there) == 0 { let _ = Ole.offer(0) }
+}
+
+/// The screen part's side. `next` is a list that hasn't been handed over.
+pub struct Paster { process: u64, to: Pipe, from: Pipe, next: Option<Vec<u8>>, tried: u64 }
+
+pub fn Paster.new() -> Paster { Paster { process: 0, to: Pipe.new(0), from: Pipe.new(0), next: .None, tried: 0 } }
+
+pub fn Paster.stop(mut p: Paster) needs { Sys } {
+    p.next = .None
+    if p.process == 0 { return }
+    for h in [p.to.h, p.from.h, p.process] { let _ = Sys.close(h) }
+    p.process = 0
+}
+
+/// Files that were copied on the Mac.
+pub fn Paster.put(mut p: Paster, move list: Vec<u8>) { p.next = .Some(list) }
+
+/// Pass on what the network part has for it.
+pub fn Paster.pass(mut p: Paster, n: Note) needs { Sys } { if p.process != 0 { p.to.send(n.kind, n.body) } }
+
+/// Keep things going, and return what it wants from the network part. Call often.
+pub fn Paster.step(mut p: Paster, mode: u8) -> Vec<Note> needs { Sys, Rights, Clip, std.sys.Fs, std.Unsafe } {
+    if mode == CLIP_OFF { p.stop(); return [] }
+    if p.process != 0 && (p.to.broken || p.from.broken) { let next = std.mem.take(mut p.next); p.stop(); p.next = next }
+    if p.next is .Some(list) && mode == CLIP_ON && (p.process != 0 || now() > p.tried + 2000000) {
+        if p.process == 0 {
+            p.tried = now()
+            try {
+                let token: u64 = 0
+                yes(Clip.user(Sys.console_session(), mut token), "find out who is signed in")?
+                defer { let _ = Sys.close(token) }
+                let (process, to, from) = start_helper(token, "paste", 4194304, "start the pasting part")?
+                p.process = process
+                p.to = Pipe.new(to)
+                p.from = Pipe.new(from)
+            } catch { WinError { step, code } => { log("Not sharing copied files: could not $step (code ${code_text(code)})"); return [] } }
+        }
+        p.to.send(N_OFFERED, list)
+        p.next = .None
+    }
+    if p.process == 0 { return [] }
+    p.from.take()
+}

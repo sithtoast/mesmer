@@ -1,0 +1,179 @@
+/// Noise_IK_25519_ChaChaPoly_SHA256, from https://noiseprotocol.org/noise.html. Each side already knows
+/// the other's public key. After two messages both have fresh keys that nobody else can work out.
+namespace remote
+
+const NAME: str = "Noise_IK_25519_ChaChaPoly_SHA256"
+/// Bytes a handshake message adds around its payload.
+pub const HELLO_EXTRA: u64 = 96
+pub const REPLY_EXTRA: u64 = 48
+
+/// A handshake or packet that isn't from who it should be, or was damaged.
+pub struct BadPacket {}
+
+pub fn arr32(s: [u8]) -> [u8; 32] requires s.len >= 32 {
+    let a: [u8; 32] = [0; 32]
+    for i in 0..32 { a[i] = s[i] }
+    a
+}
+
+/// Nonce for message number `n`: four zero bytes, then the number.
+pub fn nonce(n: u64) -> [u8; 12] {
+    let a: [u8; 12] = [0; 12]
+    for i in 0..8 { a[4 + i] = ((n >> (i * 8)) & 255).to_u8() }
+    a
+}
+
+pub struct Handshake { ck: [u8; 32], h: [u8; 32], k: [u8; 32], s: [u8; 32], s_pub: [u8; 32], e: [u8; 32], e_pub: [u8; 32], rs: [u8; 32], re: [u8; 32] }
+
+/// Keys for one connection, one per direction.
+pub struct Keys { hello_side: [u8; 32], reply_side: [u8; 32], hash: [u8; 32] }
+
+fn Handshake.mix_hash(mut n: Handshake, data: [u8]) {
+    let b = std.bytes.Bytes.with_capacity(32 + data.len)
+    b.push_bytes(n.h)
+    b.push_bytes(data)
+    n.h = std.crypto.sha256(b.view_of())
+}
+
+fn split_hkdf(ck: [u8; 32], ikm: [u8]) -> ([u8; 32], [u8; 32]) {
+    let prk = std.crypto.hkdf_sha256_extract(ck, ikm)
+    let out: [u8; 64] = [0; 64]
+    // 64 bytes is far below the limit, so this can't fail
+    std.crypto.hkdf_sha256_expand_into(prk, [], mut out) ?? ()
+    (arr32(out[0..32]), arr32(out[32..64]))
+}
+
+fn Handshake.mix_dh(mut n: Handshake, secret: [u8; 32], public: [u8; 32]) fails { BadPacket } {
+    let shared = std.crypto.x25519_shared(secret, public) ?? fail BadPacket {}
+    let (ck, k) = split_hkdf(n.ck, shared)
+    n.ck = ck
+    n.k = k
+}
+
+/// Encrypt with the current handshake key. IK uses each key for one message only, so the number is 0,
+/// except for the hello's payload, which follows a fresh key as well.
+fn Handshake.seal(mut n: Handshake, plain: [u8], mut out: std.bytes.Bytes) fails { BadPacket } {
+    let b = std.bytes.Bytes.with_capacity(plain.len + 16)
+    std.crypto.chacha20_poly1305_seal(n.k, nonce(0), n.h, plain, mut b) ?? fail BadPacket {}
+    n.mix_hash(b.view_of())
+    out.push_bytes(b.view_of())
+}
+
+fn Handshake.open(mut n: Handshake, sealed: [u8]) -> Vec<u8> fails { BadPacket } {
+    let b = std.bytes.Bytes.with_capacity(sealed.len)
+    std.crypto.chacha20_poly1305_open(n.k, nonce(0), n.h, sealed, mut b) ?? fail BadPacket {}
+    n.mix_hash(sealed)
+    b.into_vec()
+}
+
+/// `s` is our secret key and `e` a fresh random one for this handshake only.
+fn begin(s: [u8; 32], e: [u8; 32], rs: [u8; 32], responder: [u8; 32], prologue: [u8]) -> Handshake {
+    let name = arr32(std.bytes.of_str(NAME))
+    let zero: [u8; 32] = [0; 32]
+    let n = Handshake { ck: name, h: name, k: zero, s, s_pub: std.crypto.x25519_public(s), e, e_pub: std.crypto.x25519_public(e), rs, re: zero }
+    n.mix_hash(prologue)
+    n.mix_hash(responder)
+    n
+}
+
+/// First message, to someone whose public key we know.
+pub fn write_hello(s: [u8; 32], e: [u8; 32], rs: [u8; 32], prologue: [u8], payload: [u8]) -> (Handshake, Vec<u8>) fails { BadPacket } {
+    let n = begin(s, e, rs, rs, prologue)
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_bytes(n.e_pub)
+    n.mix_hash(n.e_pub)
+    n.mix_dh(e, rs)?
+    n.seal(n.s_pub, mut out)?
+    n.mix_dh(s, rs)?
+    n.seal(payload, mut out)?
+    (n, out.into_vec())
+}
+
+/// Read a hello. Fails unless it comes from `expect`.
+pub fn read_hello(s: [u8; 32], e: [u8; 32], expect: [u8; 32], prologue: [u8], msg: [u8]) -> (Handshake, Vec<u8>) fails { BadPacket } {
+    if msg.len < HELLO_EXTRA { fail BadPacket {} }
+    let n = begin(s, e, expect, std.crypto.x25519_public(s), prologue)
+    n.re = arr32(msg[0..32])
+    n.mix_hash(msg[0..32])
+    n.mix_dh(s, n.re)?
+    let who = n.open(msg[32..80])?
+    if !std.crypto.ct_eq(who, expect) { fail BadPacket {} }
+    n.mix_dh(s, expect)?
+    let payload = n.open(msg[80..msg.len])?
+    (n, payload)
+}
+
+pub fn Handshake.write_reply(mut n: Handshake, payload: [u8]) -> (Keys, Vec<u8>) fails { BadPacket } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_bytes(n.e_pub)
+    n.mix_hash(n.e_pub)
+    n.mix_dh(n.e, n.re)?
+    n.mix_dh(n.e, n.rs)?
+    n.seal(payload, mut out)?
+    (n.finish(), out.into_vec())
+}
+
+pub fn Handshake.read_reply(mut n: Handshake, msg: [u8]) -> (Keys, Vec<u8>) fails { BadPacket } {
+    if msg.len < REPLY_EXTRA { fail BadPacket {} }
+    n.re = arr32(msg[0..32])
+    n.mix_hash(msg[0..32])
+    n.mix_dh(n.e, n.re)?
+    n.mix_dh(n.s, n.re)?
+    let payload = n.open(msg[32..msg.len])?
+    (n.finish(), payload)
+}
+
+fn Handshake.finish(n: Handshake) -> Keys {
+    let (a, b) = split_hkdf(n.ck, [])
+    Keys { hello_side: a, reply_side: b, hash: n.h }
+}
+
+/// Lowercase hex to bytes.
+pub fn unhex(s: str) -> Vec<u8> fails { BadPacket } { std.enc.hex_decode_vec(s) ?? fail BadPacket {} }
+pub fn hex(b: [u8]) -> str { std.enc.hex_str(b) }
+
+// The published vector: https://github.com/mcginty/snow/blob/main/tests/vectors/cacophony.txt
+test "matches the published Noise IK test vector" {
+    try {
+        let is = arr32(unhex("e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1")?)
+        let ie = arr32(unhex("893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a")?)
+        let rs = arr32(unhex("4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893")?)
+        let re = arr32(unhex("bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b")?)
+        let rpub = std.crypto.x25519_public(rs)
+        assert hex(rpub) == "31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62"
+        let pro = unhex("4a6f686e2047616c74")?
+        let p1 = unhex("4c756477696720766f6e204d69736573")?
+        let p2 = unhex("4d757272617920526f746862617264")?
+        let (i, m1) = write_hello(is, ie, rpub, pro, p1)?
+        assert hex(m1) == "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944718da798efbcd91528520204f904b9bd6c7413dccdc214d951e15253e39987f18146e8cd0873654207148333479d4d16c289f0294b29960a72f48e0b7bba2e89083169825e59642148d492020664ccf7"
+        let (r, got1) = read_hello(rs, re, std.crypto.x25519_public(is), pro, m1)?
+        assert got1 == p1
+        let (rk, m2) = r.write_reply(p2)?
+        assert hex(m2) == "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088435361e70b2ed446e6c9ec387d1d6b3b840f194e373979d241b203c4acafccf5"
+        let (ik, got2) = i.read_reply(m2)?
+        assert got2 == p2
+        assert hex(ik.hash) == "0b0f68fb0c27e03ce9b97565995ed4838cc0581b762ef72b062f6a546419fad7"
+        assert hex(rk.hash) == hex(ik.hash)
+        // First message each way after the handshake
+        let out = std.bytes.Bytes.with_capacity(64)
+        std.crypto.chacha20_poly1305_seal(ik.hello_side, nonce(0), [], unhex("462e20412e20486179656b")?, mut out) ?? fail BadPacket {}
+        assert hex(out.view_of()) == "050e9f3c8fac16b68dbce8f8c4bfbf6617c897f9ada4aa29aa19c8"
+        out.clear()
+        std.crypto.chacha20_poly1305_seal(rk.reply_side, nonce(0), [], unhex("4361726c204d656e676572")?, mut out) ?? fail BadPacket {}
+        assert hex(out.view_of()) == "344233a6cabb7141d80f3da2fedc311d9646bbb0f505afe403a667"
+    } catch { BadPacket {} => assert false }
+}
+
+test "a hello from a stranger, or a damaged one, is refused" {
+    let a = arr32(std.crypto.sha256(std.bytes.of_str("a")))
+    let b = arr32(std.crypto.sha256(std.bytes.of_str("b")))
+    let c = arr32(std.crypto.sha256(std.bytes.of_str("c")))
+    let e = arr32(std.crypto.sha256(std.bytes.of_str("e")))
+    try {
+        let (_, m) = write_hello(c, e, std.crypto.x25519_public(b), [], [])?
+        assert (try { let _ = read_hello(b, e, std.crypto.x25519_public(a), [], m)?; false } catch { BadPacket {} => true })
+        assert (try { let _ = read_hello(b, e, std.crypto.x25519_public(c), [], m)?; true } catch { BadPacket {} => false })
+        m[90] = m[90] ^ 1
+        assert (try { let _ = read_hello(b, e, std.crypto.x25519_public(c), [], m)?; false } catch { BadPacket {} => true })
+    } catch { BadPacket {} => assert false }
+}

@@ -1,0 +1,112 @@
+/// How evenly the picture moves. Delay alone doesn't tell: motion looks smooth if pictures appear here at the same
+/// intervals at which the PC drew them. Only numbers are kept, in a small file next to the settings.
+namespace viewer
+
+/// Ten seconds at a time. `ahead` is when the PC drew the last picture, and `shown` when it appeared here.
+pub struct Pace { ahead: u64, shown: u64, since: f64, start: f64, lines: Vec<str>
+    /// In microseconds: between pictures on the PC and here, how far those two differ, encoding, the way here, and all of it.
+    there: Vec<u64>, here: Vec<u64>, off: Vec<u64>, encode: Vec<u64>, network: Vec<u64>, total: Vec<u64>
+    /// Pictures that macOS never showed, and what the PC counted: pictures drawn, and pictures sent.
+    unseen: u64, drawn: u64, sent: u64
+}
+
+/// Longer than this, and the PC's screen was simply still.
+const STILL: u64 = 100000
+
+const HEAD: str = "Milliseconds as middle/99%, every 10 seconds of motion"
+
+/// `before` is the file as it was, so that connecting again doesn't lose the last session.
+pub fn Pace.new(t: f64, before: str) -> Pace {
+    let lines: Vec<str> = []
+    for l in std.text.split(before, "\n") { if l != HEAD && l.len() > 0 && l.len() < 500 { lines.push(l.clone()) } }
+    if lines.len() > 0 && !std.text.starts_with(lines[lines.len() - 1], "--") { lines.push("-- connected again") }
+    Pace { ahead: 0, shown: 0, since: t, start: t, lines, there: [], here: [], off: [], encode: [], network: [], total: [], unseen: 0, drawn: 0, sent: 0 }
+}
+
+/// A picture that the PC drew at `drawn` appeared at `shown`, or never if that's 0. Each by its own clock.
+pub fn Pace.add(mut p: Pace, drawn: u64, shown: u64) {
+    if shown == 0 { p.unseen += 1; return }
+    if p.ahead > 0 && drawn > p.ahead && shown > p.shown && drawn - p.ahead < STILL {
+        let (a, b) = (drawn - p.ahead, shown - p.shown)
+        p.there.push(a)
+        p.here.push(b)
+        p.off.push(if a > b { a - b } else { b - a })
+    }
+    p.ahead = drawn
+    p.shown = shown
+}
+
+pub fn Pace.timed(mut p: Pace, encode: u64, network: u64, total: u64) {
+    p.encode.push(encode)
+    p.network.push(network)
+    p.total.push(total)
+}
+
+/// The PC counts once a second.
+pub fn Pace.count(mut p: Pace, m: [u8]) {
+    if m.len != 5 || m[0] != remote.MSG_PACE { return }
+    p.drawn += std.bytes.load_u16_le(m, 1).to_u64()
+    p.sent += std.bytes.load_u16_le(m, 3).to_u64()
+}
+
+/// The middle and what 99 of 100 stay below.
+fn both(v: Vec<u64>) -> str { "${ms(middle(v, 500))}/${ms(middle(v, 990))}" }
+
+fn each(n: u64, seconds: f64) -> u64 { (n.to_f64() / seconds + 0.5).to_u64() }
+
+/// After ten seconds, everything so far as text for the file.
+pub fn Pace.step(mut p: Pace, t: f64) -> Option<str> {
+    if t < p.since + 10.0 { return .None }
+    let seconds = t - p.since
+    // Mostly still pictures say nothing about motion
+    if p.there.len() > 100 {
+        let (late, off): (u64, u64) = (0, 0)
+        for v in p.here { if v > 25000 { late += 1 } }
+        for v in p.off { if v > 4000 { off += 1 } }
+        p.lines.push("${(t - p.start).to_u64()} s: a second: drawn ${each(p.drawn, seconds)}, sent ${each(p.sent, seconds)}, shown ${each(p.there.len(), seconds)}, unseen ${p.unseen} | apart there ${both(p.there)}, here ${both(p.here)}, uneven ${both(p.off)}, by over 4 ms ${off * 100 / p.off.len()}% | encode ${both(p.encode)}, network ${both(p.network)}, total ${both(p.total)} | gaps over 25 ms: $late")
+        if p.lines.len() > 180 { p.lines = p.lines[60..p.lines.len()].to_vec() }
+    }
+    let had = p.there.len() > 100
+    p.since = t
+    p.there = []
+    p.here = []
+    p.off = []
+    p.encode = []
+    p.network = []
+    p.total = []
+    p.unseen = 0
+    p.drawn = 0
+    p.sent = 0
+    if !had { return .None }
+    .Some(p.words())
+}
+
+pub fn Pace.words(p: Pace) -> str {
+    let all = "$HEAD\n"
+    for l in p.lines { all.push("$l\n") }
+    all
+}
+
+test "even motion counts as even, whatever the clocks say" {
+    let p = Pace.new(0.0, "")
+    for i in 0..300u64 { p.add(5000000 + i * 8333, 900000000 + i * 8333) }
+    assert p.there.len() == 299 && middle(p.off, 1000) == 0
+    // One comes a refresh late, so the next step is short
+    p.add(5000000 + 300 * 8333, 900000000 + 301 * 8333)
+    p.add(5000000 + 301 * 8333, 900000000 + 302 * 8333)
+    assert middle(p.off, 1000) == 8333
+    // Still for a second, then it goes on
+    p.add(9000000, 990000000)
+    assert p.there.len() == 301
+    p.add(0, 0)
+    assert p.unseen == 1
+    assert p.step(9.0) is .None && p.step(10.0) is .Some(_) && p.there.len() == 0 && p.step(20.0) is .None
+}
+
+test "the last session stays in the file" {
+    let p = Pace.new(0.0, "$HEAD\n10 s: a\n20 s: b\n")
+    assert p.words() == "$HEAD\n10 s: a\n20 s: b\n-- connected again\n"
+    // Connecting often without anything moving adds nothing
+    assert Pace.new(5.0, p.words()).words() == p.words()
+    assert Pace.new(0.0, "").words() == "$HEAD\n"
+}

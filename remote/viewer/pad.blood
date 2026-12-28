@@ -1,0 +1,163 @@
+/// Game controllers connected to this Mac, by cable or Bluetooth. macOS presents Xbox, PlayStation and others the
+/// same way, and only while the viewer is in front.
+namespace viewer
+
+pub extern service Play {
+    @objc_class("GCController") fn class() -> Obj;
+    /// The one that was used last.
+    @objc("current") fn current(c: Obj) -> Option<Obj>;
+    @objc("controllers") fn all(c: Obj) -> Obj;
+    @objc("setShouldMonitorBackgroundEvents:") fn always(c: Obj, yes: bool);
+    @objc("extendedGamepad") fn pad(c: Obj) -> Option<Obj>;
+    @objc("vendorName") fn vendor(c: Obj) -> Option<Obj>;
+    @objc("productCategory") fn category(c: Obj) -> Option<Obj>;
+    @objc("buttonA") fn a(p: Obj) -> Option<Obj>;
+    @objc("buttonB") fn b(p: Obj) -> Option<Obj>;
+    @objc("buttonX") fn x(p: Obj) -> Option<Obj>;
+    @objc("buttonY") fn y(p: Obj) -> Option<Obj>;
+    @objc("buttonMenu") fn menu(p: Obj) -> Option<Obj>;
+    @objc("buttonOptions") fn options(p: Obj) -> Option<Obj>;
+    @objc("touchpadButton") fn touchpad(p: Obj) -> Option<Obj>;
+    @objc("dpad") fn cross(p: Obj) -> Option<Obj>;
+    @objc("up") fn up(d: Obj) -> Option<Obj>;
+    @objc("down") fn down(d: Obj) -> Option<Obj>;
+    @objc("left") fn left(d: Obj) -> Option<Obj>;
+    @objc("right") fn right(d: Obj) -> Option<Obj>;
+    @objc("leftShoulder") fn lb(p: Obj) -> Option<Obj>;
+    @objc("rightShoulder") fn rb(p: Obj) -> Option<Obj>;
+    @objc("leftTrigger") fn lt(p: Obj) -> Option<Obj>;
+    @objc("rightTrigger") fn rt(p: Obj) -> Option<Obj>;
+    @objc("leftThumbstickButton") fn ls(p: Obj) -> Option<Obj>;
+    @objc("rightThumbstickButton") fn rs(p: Obj) -> Option<Obj>;
+    @objc("leftThumbstick") fn left_stick(p: Obj) -> Option<Obj>;
+    @objc("rightThumbstick") fn right_stick(p: Obj) -> Option<Obj>;
+    @objc("xAxis") fn across(s: Obj) -> Option<Obj>;
+    @objc("yAxis") fn upward(s: Obj) -> Option<Obj>;
+    @objc("isPressed") fn pressed(b: Obj) -> bool;
+    @objc("value") fn value(b: Obj) -> f32;
+    /// 2: macOS leaves this button to us.
+    @objc("setPreferredSystemGestureState:") fn gesture(b: Obj, state: i64);
+    @objc("respondsToSelector:") fn knows(o: Obj, what: u64) -> bool;
+    @objc("physicalInputProfile") fn profile(c: Obj) -> Obj;
+    @objc("buttons") fn buttons(p: Obj) -> Obj;
+    @objc("allKeys") fn names(d: Obj) -> Obj;
+    @objc("objectForKey:") fn look_up(d: Obj, key: Obj) -> Option<Obj>;
+}
+
+/// The controller in use, or 0, and its parts. `buttons` go with what the PC calls them.
+pub struct Gamepad { device: u64, buttons: Vec<(Obj, u32)>, sticks: Vec<Obj>, triggers: Vec<Obj>, looked: f64, said: Option<Notice>, said_at: f64 }
+
+pub fn Gamepad.new() -> Gamepad { Gamepad { device: 0, buttons: [], sticks: [], triggers: [], looked: 0.0, said: .None, said_at: 0.0 } }
+
+/// Controllers of the PlayStation have shapes for letters.
+fn has_shapes(name: str) -> bool { std.text.contains(name, "DualS") || std.text.contains(name, "PlayStation") }
+
+fn words(o: Option<Obj>) -> str needs { Board, std.Unsafe } { if o is .Some(s) { std.text.from_utf8_lossy(text_bytes(s)) } else { "" } }
+
+/// See which controller is there, a few times a second.
+fn Gamepad.look(mut g: Gamepad, t: f64) needs { Play, Menu, Board, Cf, App, Sys, std.Unsafe } {
+    if t < g.looked + 0.25 { return }
+    g.looked = t
+    let class = Play.class()
+    let found = Play.current(class)
+    // Until one is used, any will do
+    if found is .None { let all = Play.all(class); if Board.count(all) > 0 { found = .Some(Board.at(all, 0)) } }
+    let pad: Option<Obj> = if found is .Some(c) { Play.pad(c) } else { .None }
+    let now: u64 = if found is .Some(c) && pad is .Some(_) { c.raw() } else { 0 }
+    if now == g.device { return }
+    if g.device != 0 { Cf.release(g.device) }
+    g.device = now
+    g.buttons = []
+    g.sticks = []
+    g.triggers = []
+    g.said_at = t
+    let .Some(c) = found else { g.said = .Some(Notice { head: "Controller disconnected", more: "", part: -1.0 }); return }
+    let .Some(p) = pad else { return }
+    // Its parts live as long as it does
+    let _ = Cf.retain(now)
+    g.parts(p)
+    let name = words(Play.vendor(c))
+    let kind = words(Play.category(c))
+    let more = if has_shapes("$name $kind") { "Games see Xbox buttons:   ✕ A    ○ B    □ X    △ Y" } else { "Games on the PC can use it" }
+    g.said = .Some(Notice { head: if name.is_empty() { "Controller connected" } else { name }, more, part: -1.0 })
+}
+
+/// Find the parts of a controller.
+fn Gamepad.parts(mut g: Gamepad, p: Obj) needs { Play, Menu, Sys, std.Unsafe } {
+    let selector = to_c(std.bytes.of_str("touchpadButton"))
+    defer Sys.free(selector)
+    // Pressing a PlayStation's touchpad does the same as the small button next to it
+    let touchpad: Option<Obj> = if Play.knows(p, Menu.selector(selector)) { Play.touchpad(p) } else { .None }
+    for o in [Play.menu(p), Play.options(p)] { if o is .Some(b) { Play.gesture(b, 2) } }
+    let list = [(Play.a(p), remote.PAD_A), (Play.b(p), remote.PAD_B), (Play.x(p), remote.PAD_X), (Play.y(p), remote.PAD_Y),
+        (Play.menu(p), remote.PAD_MENU), (Play.options(p), remote.PAD_VIEW), (touchpad, remote.PAD_VIEW),
+        (Play.lb(p), remote.PAD_LB), (Play.rb(p), remote.PAD_RB), (Play.ls(p), remote.PAD_LS), (Play.rs(p), remote.PAD_RS)]
+    for (o, bit) in list { if o is .Some(b) { g.buttons.push((b, bit)) } }
+    if Play.cross(p) is .Some(d) {
+        for (o, bit) in [(Play.up(d), remote.PAD_UP), (Play.down(d), remote.PAD_DOWN), (Play.left(d), remote.PAD_LEFT), (Play.right(d), remote.PAD_RIGHT)] {
+            if o is .Some(b) { g.buttons.push((b, bit)) }
+        }
+    }
+    for s in [Play.left_stick(p), Play.right_stick(p)] {
+        if s is .Some(s) { for a in [Play.across(s), Play.upward(s)] { if a is .Some(a) { g.sticks.push(a) } } }
+    }
+    for o in [Play.lt(p), Play.rt(p)] { if o is .Some(b) { g.triggers.push(b) } }
+}
+
+/// What is held right now, or nothing without a controller. `front` is whether the viewer has the keyboard:
+/// otherwise everything counts as let go.
+pub fn Gamepad.now(mut g: Gamepad, front: bool, t: f64) -> Option<remote.Pad> needs { Play, Menu, Board, Cf, App, Sys, std.Unsafe } {
+    g.look(t)
+    if g.device == 0 { return .None }
+    let p = remote.AT_REST
+    if !front { return .Some(p) }
+    for (b, bit) in g.buttons { if Play.pressed(b) { p.buttons = p.buttons | bit } }
+    for i in 0..std.num.min(g.sticks.len(), 4) { p.sticks[i] = remote.stick(Play.value(g.sticks[i]).to_f64()) }
+    for i in 0..std.num.min(g.triggers.len(), 2) { p.triggers[i] = remote.trigger(Play.value(g.triggers[i]).to_f64()) }
+    .Some(p)
+}
+
+/// Say which controller there is, for a few seconds.
+pub fn Gamepad.notice(g: Gamepad, t: f64) -> Option<Notice> {
+    if t > g.said_at + 6.0 { return .None }
+    if g.said is .Some(n) { .Some(Notice { head: n.head.clone(), more: n.more.clone(), part: n.part }) } else { .None }
+}
+
+test "PlayStation controllers are recognized" {
+    assert has_shapes("DualSense Edge Wireless Controller DualSense") && has_shapes("DUALSHOCK 4 Wireless Controller DualShock 4")
+    assert !has_shapes("Xbox Wireless Controller Xbox One") && !has_shapes("")
+}
+
+/// For `viewer pads`: say what macOS calls the buttons of each controller, and which are pressed, for a minute.
+pub fn list_pads() needs { std.sys.Stdio, Play, Board, Gpu, App, Sys, std.Unsafe } {
+    let pool = Gpu.pool_push()
+    defer Gpu.pool_pop(pool)
+    let app = App.shared(App.app_class())
+    App.launch(app)
+    Play.always(Play.class(), true)
+    say("Connect a controller and press its buttons, one after another. This ends after a minute.")
+    let (known, last) = ("", "")
+    let until = Sys.now() + 60.0
+    while Sys.now() < until {
+        let inner = Gpu.pool_push()
+        defer Gpu.pool_pop(inner)
+        while App.next_event(app, 0xFFFFFFFFFFFFFFFFu64, 0, text("kCFRunLoopDefaultMode"), true) is .Some(e) { App.send(app, e) }
+        let all = Play.all(Play.class())
+        let (here, held) = ("", "")
+        for i in 0..Board.count(all) {
+            let c = Board.at(all, i)
+            let d = Play.buttons(Play.profile(c))
+            let names = Play.names(d)
+            here.push("${words(Play.vendor(c))} (${words(Play.category(c))}):")
+            for n in 0..Board.count(names) {
+                let key = Board.at(names, n)
+                here.push(" [${words(.Some(key))}]")
+                if Play.look_up(d, key) is .Some(b) && Play.pressed(b) { held.push(" [${words(.Some(key))}]") }
+            }
+            here.push("\n")
+        }
+        if here != known { say(if here.is_empty() { "No controller." } else { here }); known = here }
+        if held != last { if !held.is_empty() { say("pressed:$held") }; last = held }
+        let _ = Sys.poll(0, 0, 10)
+    }
+}

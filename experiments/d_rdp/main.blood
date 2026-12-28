@@ -1,0 +1,295 @@
+/// Answers an RDP app's greeting, starts Blood's TLS, and says how far the app gets. There's no screen behind it.
+///
+///     d_rdp ADDRESS:PORT CHAIN.pem KEY.pem [tls | hybrid] [256]
+///
+/// The last picks what to answer: TLS (the default), or also Network Level Authentication (hybrid), just to see
+/// whether an app's TLS works there. 256 allows only AES-256. Passwords are never shown, only whether one came.
+namespace d_rdp
+
+fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+struct Stop { why: str }
+
+fn digits(x: u64, n: u64) -> str {
+    let out = ""
+    for i in 0..n { std.text.push_byte(mut out, std.enc.hex_digit_lower((x >> ((n - 1 - i) * 4)) & 15)) }
+    out
+}
+
+/// The TCP connection, and what arrived but isn't used yet.
+struct Line { fd: std.os.Fd, raw: std.bytes.Bytes }
+
+/// The same with TLS. `plain` is what's decrypted but not used yet.
+struct Safe { l: Line, s: tls.Session, plain: std.bytes.Bytes }
+
+fn Line.more(mut l: Line) needs { std.sys.Net } fails { Stop } {
+    let n = std.sys.Net.recv_upto(l.fd, mut l.raw, 65536) ?? fail Stop { why: "the connection broke" }
+    if n == 0 { fail Stop { why: "the app closed the connection" } }
+}
+
+fn Line.put(l: Line, b: [u8]) needs { std.sys.Net } fails { Stop } {
+    std.sys.Net.send(l.fd, b) ?? fail Stop { why: "the connection broke while sending" }
+}
+
+fn hex(b: [u8]) -> str {
+    let out = ""
+    for x in b { out.push("${digits(x.to_u64(), 2)} ") }
+    out
+}
+
+/// RDP's opening message: X.224 in a TPKT. Returns what the app can do, as RDP's protocol bits. The conference
+/// answer must repeat them exactly, or Windows' app suspects tampering (error 0x609).
+fn greet(mut l: Line, answer: str) -> u32 needs { std.sys.Net, std.sys.Stdio } fails { Stop } {
+    while l.raw.len() < 4 || l.raw.len() < std.bytes.load_u16_be(l.raw.view_of(), 2).to_u64() { l.more()? }
+    let n = std.bytes.load_u16_be(l.raw.view_of(), 2).to_u64()
+    let m = l.raw.view_of()[0..n].to_vec()
+    l.raw.consume(n)
+    if m[0] != 3 || n < 11 || m[5] != 0xe0 { fail Stop { why: "this isn't an RDP greeting" } }
+    // The last 8 bytes, if they're there: type 1, flags, length 8, and the protocols
+    let can: u32 = if n >= 19 && m[n - 8] == 1 && m[n - 6] == 8 { std.bytes.load_u32_le(m, n - 4) } else { 0 }
+    let names: Vec<str> = []
+    for (bit, name) in [(1u32, "TLS"), (2, "NLA"), (4, "RDSTLS"), (8, "NLA with early result"), (16, "Entra")] { if can & bit != 0 { names.push(name.clone()) } }
+    say("  offers: ${if names.len() == 0 { "only RDP's old encryption" } else { std.text.join(names, ", ") }}")
+    let pick: u32 = if answer == "hybrid" && can & 2 != 0 { 2 } else { 1 }
+    let b = std.bytes.Bytes.with_capacity(19)
+    b.push_bytes([3, 0, 0, 19, 14, 0xd0, 0, 0, 0x12, 0x34, 0])
+    if can & pick == 0 {
+        // Type 3: refused. 1: TLS is required.
+        b.push_bytes([3, 0, 8, 0])
+        b.push_u32_le(1)
+        l.put(b.view_of())?
+        fail Stop { why: "the app doesn't offer TLS without Windows' own login" }
+    }
+    // Type 2, and flags: 1 for more about its screens
+    b.push_bytes([2, 1, 8, 0])
+    b.push_u32_le(pick)
+    l.put(b.view_of())?
+    can
+}
+
+fn secure(mut l: Line, server: tls.TlsServer) -> tls.Session needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let r = std.sys.Random.bytes(32) ?? fail Stop { why: "no random numbers" }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32u64 { seed[i] = r[i] }
+    let tx = std.bytes.Bytes.with_capacity(16384)
+    loop (hs: tls.ServerHandshake = server.handshake(seed)) {
+        let step: Result<tls.ServerProgress, tls.Error> = try { Result.Ok(hs.step(mut l.raw, mut tx)?) } catch { e => Result.Err(e) }
+        if tx.len() > 0 { l.put(tx.view_of()) ?? (); tx.clear() }
+        match move step {
+            .Err(e) => fail Stop { why: "TLS failed: ${describe(e)}" }
+            .Ok(tls.ServerProgress.Established { session, peer }) => {
+                say("  TLS 1.3 works: suite ${digits(peer.suite.code().to_u64(), 4)}")
+                return session
+            }
+            .Ok(tls.ServerProgress.NeedMore { hs: waiting }) => {
+                try { l.more()? } catch { Stop { why } => { let _ = waiting.abort(); fail Stop { why: "$why during TLS" } } }
+                continue(waiting)
+            }
+        }
+    }
+}
+
+fn rule_name(r: tls.Rule) -> str {
+    match r {
+        tls.Rule.BadRecord => "rule BadRecord"
+        tls.Rule.RecordOverflow => "rule RecordOverflow"
+        tls.Rule.BadRecordMac => "rule BadRecordMac"
+        tls.Rule.UnexpectedMessage => "rule UnexpectedMessage"
+        tls.Rule.Decode => "rule Decode"
+        tls.Rule.IllegalParameter => "rule IllegalParameter"
+        tls.Rule.VersionDowngrade => "rule VersionDowngrade"
+        tls.Rule.UnsupportedExtension => "rule UnsupportedExtension"
+        tls.Rule.MissingExtension => "rule MissingExtension"
+        tls.Rule.NoCommonSuite => "rule NoCommonSuite"
+        tls.Rule.NoCommonSignature => "rule NoCommonSignature"
+        tls.Rule.NoCommonGroup => "rule NoCommonGroup"
+        tls.Rule.BadKeyShare => "rule BadKeyShare"
+        tls.Rule.BadFinished => "rule BadFinished"
+        tls.Rule.InternalError => "rule InternalError"
+        _ => "another rule"
+    }
+}
+
+fn describe(e: tls.Error) -> str {
+    match e {
+        tls.Error.Alert { code, .. } => "the app sent alert $code"
+        tls.Error.Protocol { rule, .. } => rule_name(rule)
+        tls.Error.Truncated { .. } => "it ended early"
+        _ => "something else"
+    }
+}
+
+/// Read more of what's encrypted, until `n` bytes are there.
+fn Safe.want(mut c: Safe, n: u64) needs { std.sys.Net } fails { Stop } {
+    while c.plain.len() < n {
+        let tx = std.bytes.Bytes.with_capacity(1024)
+        let r: Option<tls.Opened> = try { .Some(c.s.open(mut c.l.raw, mut c.plain, mut tx)?) } catch { _ => .None }
+        if tx.len() > 0 { c.l.put(tx.view_of())? }
+        if r is .None { fail Stop { why: "couldn't decrypt" } }
+        if r is .Some(tls.Opened.PeerClosed) { fail Stop { why: "the app ended TLS" } }
+        if r is .Some(tls.Opened.NeedMore) { c.l.more()? }
+    }
+}
+
+/// One TPKT message, without its header.
+fn Safe.message(mut l: Safe) -> Vec<u8> needs { std.sys.Net } fails { Stop } {
+    l.want(4)?
+    if l.plain.view_of()[0] != 3 { fail Stop { why: "an unexpected message, starting with ${hex(l.plain.view_of()[0..1])}" } }
+    let n = std.bytes.load_u16_be(l.plain.view_of(), 2).to_u64()
+    l.want(n)?
+    let m = l.plain.view_of()[4..n].to_vec()
+    l.plain.consume(n)
+    m
+}
+
+fn Safe.say_back(mut l: Safe, body: [u8]) needs { std.sys.Net } fails { Stop } {
+    let b = std.bytes.Bytes.with_capacity(body.len + 7)
+    b.push_bytes([3, 0])
+    b.push_u16_be((body.len + 7).to_u16())
+    b.push_bytes([2, 0xf0, 0x80])
+    b.push_bytes(body)
+    let tx = std.bytes.Bytes.with_capacity(tls.sealed_len(b.len()))
+    if l.s.seal(b.view_of(), mut tx) is .Err(_) { fail Stop { why: "couldn't encrypt" } }
+    l.l.put(tx.view_of())?
+}
+
+/// Where `what` starts in `b`.
+fn find(b: [u8], what: [u8]) -> Option<u64> {
+    if b.len < what.len { return .None }
+    for i in 0..b.len - what.len + 1 { if b[i..i + what.len] == what { return .Some(i) } }
+    .None
+}
+
+fn wide_text(b: [u8]) -> str {
+    let out = ""
+    for i in 0..b.len / 2 { let c = std.bytes.load_u16_le(b, i * 2); if c == 0 { break }; if c >= 32 && c < 127 { std.text.push_byte(mut out, c.to_u8()) } else { out.push("?") } }
+    out
+}
+
+/// RDP inside TLS: the conference, the channels, and then the login that the app sends.
+fn meet(mut l: Safe, can: u32) needs { std.sys.Net, std.sys.Stdio } fails { Stop } {
+    let m = l.message()?
+    // The app's own description comes after "Duca"
+    let at = find(m, [0x44, 0x75, 0x63, 0x61]) ?? fail Stop { why: "no conference request" }
+    at += 4
+    at += if m[at] >= 0x80 { 2 } else { 1 }
+    let channels: Vec<str> = []
+    let early: u64 = 0
+    while at + 4 <= m.len() {
+        let kind = std.bytes.load_u16_le(m, at)
+        let n = std.bytes.load_u16_le(m, at + 2).to_u64()
+        if n < 4 || at + n > m.len() { break }
+        if kind == 0xc001 && n >= 146 { early = std.bytes.load_u16_le(m, at + 144).to_u64() }
+        if kind == 0xc001 { say("  the app is \"${wide_text(m[at + 24..at + 56])}\", RDP ${digits(std.bytes.load_u32_le(m, at + 4).to_u64(), 8)}, wants ${std.bytes.load_u16_le(m, at + 8)}x${std.bytes.load_u16_le(m, at + 10)}, early flags ${digits(early, 4)}") }
+        if kind == 0xc003 {
+            for i in 0..std.bytes.load_u32_le(m, at + 4).to_u64() {
+                let name = ""
+                for j in 0..8u64 { let c = m[at + 8 + i * 12 + j]; if c == 0 || c > 127 { break }; std.text.push_byte(mut name, c) }
+                channels.push(name)
+            }
+        }
+        at += n
+    }
+    say("  channels: ${std.text.join(channels, ", ")}")
+
+    // Our description: version, what the app offered, no encryption besides TLS, and channel numbers
+    let d = std.bytes.Bytes.with_capacity(256)
+    d.push_u16_le(0x0c01); d.push_u16_le(16); d.push_u32_le(0x00080004); d.push_u32_le(can)
+    // 8: no need to join channels one by one, if the app knows that too
+    d.push_u32_le(if early & 0x800 != 0 { 8 } else { 0 })
+    d.push_u16_le(0x0c02); d.push_u16_le(12); d.push_u32_le(0); d.push_u32_le(0)
+    let odd = channels.len() % 2
+    d.push_u16_le(0x0c03); d.push_u16_le((8 + (channels.len() + odd) * 2).to_u16()); d.push_u16_le(1003); d.push_u16_le(channels.len().to_u16())
+    for i in 0..channels.len() { d.push_u16_le((1004 + i).to_u16()) }
+    if odd == 1 { d.push_u16_le(0) }
+    let g = std.bytes.Bytes.with_capacity(256)
+    g.push_bytes([0x14, 0x76, 0x0a, 0x01, 0x01, 0x00, 0x01, 0xc0, 0x00, 0x4d, 0x63, 0x44, 0x6e])
+    per_len(mut g, d.len())
+    g.push_bytes(d.view_of())
+    let c = std.bytes.Bytes.with_capacity(256)
+    c.push_bytes([0x00, 0x05, 0x00, 0x14, 0x7c, 0x00, 0x01])
+    per_len(mut c, g.len())
+    c.push_bytes(g.view_of())
+    let r = std.bytes.Bytes.with_capacity(256)
+    r.push_bytes([0x0a, 1, 0, 2, 1, 0, 0x30, 0x1a, 2, 1, 0x22, 2, 1, 3, 2, 1, 0, 2, 1, 1, 2, 1, 0, 2, 1, 1, 2, 3, 0, 0xff, 0xf8, 2, 1, 2])
+    r.push_byte(4)
+    ber_len(mut r, c.len())
+    r.push_bytes(c.view_of())
+    let all = std.bytes.Bytes.with_capacity(300)
+    all.push_bytes([0x7f, 0x66])
+    ber_len(mut all, r.len())
+    all.push_bytes(r.view_of())
+    l.say_back(all.view_of())?
+
+    let joined: u64 = 0
+    loop {
+        let x = l.message()?
+        if x.len() < 4 { fail Stop { why: "a message that's too short" } }
+        let b = x[3..x.len()]
+        let kind = b[0] >> 2
+        if kind == 1 { continue }
+        if kind == 10 { say("  accepted our description")
+            // The app's number, 1101. It must not be one of the channels
+            l.say_back([0x2e, 0, 0, 100])?; continue }
+        if kind == 14 && b.len >= 5 { joined += 1; l.say_back([0x3e, 0, b[1], b[2], b[3], b[4], b[3], b[4]])?; continue }
+        if kind == 8 { fail Stop { why: "the app left the conference (${hex(b)})" } }
+        if kind != 25 || b.len < 8 { fail Stop { why: "an unexpected message ${hex(b[0..1])}" } }
+        let from: u64 = if b[6] >= 0x80 { 8 } else { 7 }
+        let p = b[from..b.len]
+        if p.len < 22 || std.bytes.load_u16_le(p, 0) & 0x40 == 0 { say("  joined $joined channels; a message of ${p.len} bytes before the login, starting ${hex(p[0..std.num.min(p.len, 8)])}"); continue }
+        let flags = std.bytes.load_u32_le(p, 8)
+        let (dn, un, pn) = (std.bytes.load_u16_le(p, 12).to_u64(), std.bytes.load_u16_le(p, 14).to_u64(), std.bytes.load_u16_le(p, 16).to_u64())
+        say("  joined $joined channels, and sent its login: user \"${if 24 + dn + un <= p.len { wide_text(p[24 + dn..24 + dn + un]) } else { "?" }}\", password ${if pn == 0 { "missing" } else { "sent, ${pn / 2} characters" }}, log on automatically: ${flags & 8 != 0}")
+        // Good-bye
+        l.say_back([0x21, 0x80])?
+        return
+    }
+}
+
+fn per_len(mut b: std.bytes.Bytes, n: u64) { b.push_u16_be((n + 0x8000).to_u16()) }
+
+fn ber_len(mut b: std.bytes.Bytes, n: u64) { b.push_byte(0x82); b.push_u16_be(n.to_u16()) }
+
+fn serve(move fd: std.os.Fd, server: tls.TlsServer, answer: str) needs { std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    let l = Line { fd, raw: std.bytes.Bytes.with_capacity(65536) }
+    say("an app connected")
+    let start: Result<(u32, tls.Session), str> = try { let can = greet(mut l, answer)?; Result.Ok((can, secure(mut l, server)?)) } catch { Stop { why } => Result.Err(why) }
+    match move start {
+        .Err(why) => { std.sys.Net.close_quiet(move l.fd); say("  STOPPED: $why") }
+        .Ok((can, session)) => {
+            let c = Safe { l: move l, s: session, plain: std.bytes.Bytes.with_capacity(65536) }
+            let end: Option<str> = try {
+                if answer == "hybrid" {
+                    c.want(1)?
+                    say("  and sent its first login message inside TLS (${c.plain.len()} bytes). That's as far as this goes")
+                } else { meet(mut c, can)?; say("  COMPLETE") }
+                .None
+            } catch { Stop { why } => .Some(why) }
+            let Safe { s, l: line, .. } = move c
+            s.abort()
+            std.sys.Net.close_quiet(move line.fd)
+            if end is .Some(why) { say("  STOPPED: $why") }
+        }
+    }
+}
+
+fn main() -> u8 {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() < 3 { say("d_rdp ADDRESS:PORT CHAIN.pem KEY.pem [tls | hybrid] [256]"); return 2 }
+        try {
+            let door = std.sys.Net.listen(std.sys.SocketAddr.parse(a[0])?, std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move door)
+            let id = tls.ServerIdentity.from_pem(std.bytes.of_str(std.sys.Fs.read_text(a[1])?), std.bytes.of_str(std.sys.Fs.read_text(a[2])?), [])?
+            let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [id], fallback: .Some(0), suites: if a.len() > 4 && a[4] == "256" { [tls.CipherSuite.Aes256GcmSha384] } else { [] } })?
+            defer server.close()
+            say("waiting on ${a[0]}")
+            while true { let fd = std.sys.Net.accept(door)?; serve(fd, server, if a.len() > 3 { a[3] } else { "tls" }) }
+            0
+        } catch {
+            std.sys.IoError { .. } => { say("a problem with a file or the network"); 1 }
+            std.Malformed { .. } => { say("ADDRESS:PORT must be like 10.211.55.2:3390"); 1 }
+            _ => { say("that certificate or key can't be used"); 1 }
+        }
+    }
+}

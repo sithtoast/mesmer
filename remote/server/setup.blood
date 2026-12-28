@@ -1,0 +1,247 @@
+/// Installing, removing and pairing. All of it needs an administrator.
+namespace server
+
+/// What Windows shows in its list of services. The folder, the service and the driver keep their first name,
+/// Blood Remote, so that an update finds the pairing and the mouse of an earlier version.
+const TITLE: str = "Mesmer"
+
+/// Where the program lives. Only administrators can change files in Program Files, so no ordinary program
+/// can put itself in the service's place. Windows is asked for the folder, because environment variables
+/// can be changed by anyone.
+fn home() -> str needs { Sys, Media, std.Unsafe } fails { WinError } {
+    let p: u64 = 0
+    hr(Sys.known_folder(guid(0x905e63b6u32, 0xc1bfu16, 0x494eu16, 0xb29c65b732d3d21au64), 0, 0, mut p), "find Program Files")?
+    let path = text_at(p, 1000)
+    Media.free_list(p)
+    "$path\\Blood Remote"
+}
+
+/// The files with the PC's secret key and the paired Mac, next to the installed program.
+fn keys_in(folder: str) -> str { "$folder\\keys" }
+
+/// The most addresses to remember for the Mac.
+const MAX_PLACES: u64 = 8
+
+/// The addresses in a text with spaces or commas between them, each once. The Mac listens on IPv4 only.
+pub fn addresses_in(text: str) -> Vec<str> fails { std.Malformed, remote.BadPacket } {
+    let out: Vec<str> = []
+    for part in std.text.split(std.text.replace(text, ",", " "), " ") {
+        if part.is_empty() { continue }
+        let a = std.sys.Ipv4Addr.parse(part)?.text()
+        if a == "0.0.0.0" { fail remote.BadPacket {} }
+        if !out.contains(a) { out.push(a) }
+    }
+    if out.len() == 0 || out.len() > MAX_PLACES { fail remote.BadPacket {} }
+    out
+}
+
+test "addresses are checked, and each is kept once" {
+    try {
+        assert addresses_in("192.168.1.20 100.101.102.103,192.168.1.20")? == ["192.168.1.20", "100.101.102.103"]
+    } catch { std.Malformed { .. } | remote.BadPacket {} => assert false }
+    for bad in ["", "192.168.1", "my-mac.local", "fe80::1", "0.0.0.0", "1.1.1.1 2.2.2.2 3.3.3.3 4.4.4.4 5.5.5.5 6.6.6.6 7.7.7.7 8.8.8.8 9.9.9.9"] {
+        assert (try { let _ = addresses_in(bad)?; false } catch { std.Malformed { .. } | remote.BadPacket {} => true })
+    }
+}
+
+/// The paired Mac. Its file has the key, an address, the name, and then the other addresses: earlier versions
+/// know only the first three lines, and still work with it.
+struct Mac { key: str, places: Vec<str>, name: str }
+
+fn mac_from(text: str) -> Mac fails { std.Malformed, remote.BadPacket } {
+    let l = std.text.split(text, "\n")
+    if l.len() < 3 { fail remote.BadPacket {} }
+    Mac { key: l[0].clone(), places: addresses_in(if l.len() > 3 { "${l[1]} ${l[3]}" } else { l[1].clone() })?, name: l[2].clone() }
+}
+
+fn Mac.text(m: Mac) -> str { "${m.key}\n${m.places[0]}\n${m.name}\n${std.text.join(m.places[1..m.places.len()].to_vec(), " ")}\n" }
+
+test "the paired Mac is remembered, also from an earlier version" {
+    try {
+        let old = mac_from("ab\n10.0.0.5\nmy-mac.local\n")?
+        assert old.places == ["10.0.0.5"] && old.name == "my-mac.local"
+        let m = mac_from(Mac { key: "ab", places: ["10.0.0.5", "100.64.0.9", "192.168.77.2"], name: "my-mac.local" }.text())?
+        assert m.key == "ab" && m.name == "my-mac.local" && m.places == ["10.0.0.5", "100.64.0.9", "192.168.77.2"]
+    } catch { std.Malformed { .. } | remote.BadPacket {} => assert false }
+}
+
+/// What the network part needs to know: our key, the Mac's key, its addresses and name. Read by the service.
+pub fn load_orders() -> str needs { std.sys.Fs, Sys } fails { WinError, std.sys.IoError, std.Malformed, remote.BadPacket } {
+    let keys = keys_in(folder_of(exe_path()?))
+    let mac = mac_from(std.sys.Fs.read_text("$keys\\mac.txt")?)?
+    "${std.sys.Fs.read_text("$keys\\secret.key")?.trim()}\n${mac.key}\n${std.text.join(mac.places, " ")}\n${mac.name}\n"
+}
+
+fn manager() -> u64 needs { Sys, Svc } fails { WinError } {
+    // 3: connect and create, which only administrators may
+    let m = Svc.manager(0, 0, 3)
+    if m == 0 { fail WinError { step: "open the service manager. Open PowerShell with \"Run as administrator\" and try again", code: Sys.last_error() } }
+    m
+}
+
+fn stop_service(s: u64) needs { Sys, Svc } fails { WinError } {
+    let st = ServiceStatus { kind: 0, state: 0, accepts: 0, exit: 0, step: 0, checkpoint: 0, hint: 0 }
+    let _ = Svc.control(s, 1, mut st)
+    for _ in 0..100 {
+        yes(Svc.query(s, mut st), "ask how the service is doing")?
+        if st.state == 1 { return }
+        Sys.sleep(100)
+    }
+    fail WinError { step: "stop the service", code: 0 }
+}
+
+/// Copy this program to Program Files and have it start with the PC. Also updates an earlier version.
+/// `options` are the maximum height and the bitrate, if given.
+pub fn install(options: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, Sys, Svc, Rights, Media, std.Unsafe }
+    fails { WinError, std.sys.IoError, std.os.Errno } {
+    let m = manager()?
+    defer { let _ = Svc.close(m) }
+    let folder = home()?
+    let exe = "$folder\\server.exe"
+    // 0xF01FF: every right
+    let s = Svc.open(m, wide(NAME), 0xF01FF)
+    if s != 0 { stop_service(s)? }
+    let _ = Sys.make_folder(wide(folder), 0)
+    let here = exe_path()?
+    if here != exe {
+        let copied = false
+        // The helpers may need a moment to let go of the old file
+        for _ in 0..30 {
+            copied = Sys.copy_file(wide(here), wide(exe), 0) != 0
+            if copied { break }
+            Sys.sleep(100)
+        }
+        if !copied {
+            // Windows doesn't let anyone replace a program that runs, but it can be renamed
+            std.sys.Fs.remove("$folder\\server.old") ?? ()
+            std.sys.Fs.rename(exe, "$folder\\server.old") ?? ()
+            copied = Sys.copy_file(wide(here), wide(exe), 0) != 0
+        }
+        if !copied { fail WinError { step: "copy the program to $folder", code: Sys.last_error() } }
+    }
+    // Full access for the system and administrators, nothing for anyone else
+    let keys = keys_in(folder)
+    if !std.sys.Fs.exists(keys)? {
+        let sa = Sys.calloc(3, 8)
+        defer Sys.free(sa)
+        std.ffi.MutPtr.from_raw<u64>(sa).write_at(0, 24)
+        std.ffi.MutPtr.from_raw<u64>(sa).write_at(1, rules("D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")?)
+        yes(Sys.make_folder(wide(keys), sa), "create the folder for the keys")?
+    }
+    if !std.sys.Fs.exists("$keys\\secret.key")? { std.sys.write_text("$keys\\secret.key", remote.hex(std.sys.Random.bytes(32)?))? }
+    let cmd = "\"$exe\" service"
+    for o in options { cmd.push(" $o") }
+    if s == 0 {
+        // Its own process, starting with the PC
+        s = Svc.create(m, wide(NAME), wide(TITLE), 0xF01FF, 0x10, 2, 1, wide(cmd), 0, 0, 0, 0, 0)
+        if s == 0 { fail WinError { step: "create the service", code: Sys.last_error() } }
+    } else { yes(Svc.change(s, 0x10, 2, 1, wide(cmd), 0, 0, 0, 0, 0, wide(TITLE)), "update the service")? }
+    defer { let _ = Svc.close(s) }
+    describe(s)
+    yes(Svc.start(s, 0, 0), "start the service")?
+    say("Installed in $folder, and running. It starts with the PC.")
+    if !std.sys.Fs.exists("$keys\\mac.txt")? { say("Next, open Mesmer on the Mac, and run here:  server.exe pair MAC-ADDRESS...") }
+}
+
+/// A description, and starting again after a crash.
+fn describe(s: u64) needs { Sys, Svc, std.Unsafe } {
+    let text = copy_wide("Shows this PC's screen on the paired Mac and lets it control the PC, including the sign-in page.")
+    let d = Sys.calloc(1, 8)
+    std.ffi.MutPtr.from_raw<u64>(d).write_at(0, text)
+    let _ = Svc.extra(s, 1, d)
+    // SERVICE_FAILURE_ACTIONS: forget failures after a day. One action: restart after 2 seconds.
+    let action = Sys.calloc(2, 4)
+    std.ffi.MutPtr.from_raw<u32>(action).write_at(0, 1)
+    std.ffi.MutPtr.from_raw<u32>(action).write_at(1, 2000)
+    let f = Sys.calloc(5, 8)
+    std.ffi.MutPtr.from_raw<u32>(f).write_at(0, 86400)
+    std.ffi.MutPtr.from_raw<u32>(f).write_at(6, 1)
+    std.ffi.MutPtr.from_raw<u64>(f).write_at(4, action)
+    let _ = Svc.extra(s, 2, f)
+    for p in [text, d, action, f] { Sys.free(p) }
+}
+
+pub fn uninstall() needs { std.sys.Stdio, std.sys.Fs, Sys, Svc, Media, Dev, std.Unsafe } fails { WinError } {
+    let m = manager()?
+    defer { let _ = Svc.close(m) }
+    let s = Svc.open(m, wide(NAME), 0xF01FF)
+    if s == 0 { say("The service isn't installed.") } else {
+        defer { let _ = Svc.close(s) }
+        stop_service(s)?
+        yes(Svc.delete(s), "remove the service")?
+        say("The service is gone.")
+    }
+    let left = undo()?
+    if left != "" { say("Windows still has $left for our own mouse. Restart the PC and run  server.exe mouse off") }
+    // The helpers may need a moment to let go of the program
+    let folder = home()?
+    for f in ["keys\\secret.key", "keys\\mac.txt", "log.txt", "server.exe"] {
+        for _ in 0..20 {
+            if !(std.sys.Fs.exists("$folder\\$f") ?? false) { break }
+            let gone = try { std.sys.Fs.remove("$folder\\$f")?; true } catch { std.sys.IoError { .. } => false }
+            if gone { break }
+            Sys.sleep(100)
+        }
+        if std.sys.Fs.exists("$folder\\$f") ?? false { say("Could not remove $folder\\$f") }
+    }
+    say("The keys are gone too. What's left of $folder is empty and can be deleted.")
+}
+
+/// Show where the PC looks for the Mac, or change it. The service notices within a second or so.
+pub fn addresses(new: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, Sys, Svc, Media, std.Unsafe }
+    fails { WinError, std.sys.IoError, std.Malformed, remote.BadPacket } {
+    // Only to check for an administrator
+    let _ = Svc.close(manager()?)
+    let file = "${keys_in(home()?)}\\mac.txt"
+    if !std.sys.Fs.exists(file)? { say("Not paired yet. Open Mesmer on the Mac, and run here:  server.exe pair MAC-ADDRESS..."); return }
+    let mac = mac_from(std.sys.Fs.read_text(file)?)?
+    if new.len() > 0 {
+        mac.places = addresses_in(std.text.join(new, " "))?
+        std.sys.write_text(file, mac.text())?
+    }
+    say("This PC looks for the Mac at:")
+    for a in mac.places { say("  $a") }
+    say("and by its name, ${mac.name}")
+}
+
+/// Get to know a Mac. Its viewer must be open and waiting for this.
+pub fn pair(where: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Net, Sys, Svc, Media, std.Unsafe }
+    fails { WinError, std.sys.IoError, std.os.Errno, std.Malformed, remote.BadPacket } {
+    // Only to check for an administrator
+    let _ = Svc.close(manager()?)
+    let keys = keys_in(home()?)
+    if !std.sys.Fs.exists("$keys\\secret.key")? { say("Run  server.exe install  first."); return }
+    let places = addresses_in(std.text.join(where, " "))?
+    let all: Vec<std.sys.SocketAddr> = []
+    for a in places { all.push(std.sys.SocketAddr.parse_ip(a, remote.PORT)?) }
+    let secret = remote.arr32(remote.unhex(std.sys.Fs.read_text("$keys\\secret.key")?.trim())?)
+    let p = remote.PairPc.new(secret, remote.arr32(std.sys.Random.bytes(32)?))
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    say("Looking for the Mac at ${std.text.join(places, " and ")}...")
+    let found: Option<remote.Match> = .None
+    let b = std.bytes.Bytes.with_capacity(2048)
+    // Two minutes
+    for i in 0..6000u64 {
+        if i % 15 == 0 { for to in all { let _ = std.sys.Net.send_to(fd, to, p.message()) ?? 0 } }
+        b.clear()
+        let got = std.sys.Net.recv_from(fd, mut b, 2048) ?? { Sys.sleep(20); continue }
+        if got.len == 0 { continue }
+        let first = p.mac is .None
+        if p.hear(b.view_of()) is .Some(r) { found = .Some(r); break }
+        // Go straight on to the next message
+        if first && p.mac is .Some(_) { for to in all { let _ = std.sys.Net.send_to(fd, to, p.message()) ?? 0 } }
+    }
+    let .Some(r) = found else { say("No answer. Is Mesmer open on the Mac and waiting to pair?"); return }
+    say("")
+    say("    ${r.code}")
+    say("")
+    say("Does the Mac (${r.name}) show the same code? Type yes if it does, then press Enter:")
+    let line = std.bytes.Bytes.with_capacity(64)
+    let _ = std.sys.Stdio.read_in(mut line)?
+    let answer = std.text.ascii_lower_str(std.text.from_utf8_lossy(line.view_of()).trim())
+    if answer != "yes" && answer != "y" { say("Not paired. Nothing was changed."); return }
+    std.sys.write_text("$keys\\mac.txt", Mac { key: remote.hex(r.key), places, name: r.name.clone() }.text())?
+    say("Paired. Confirm on the Mac too, and it will connect by itself.")
+}

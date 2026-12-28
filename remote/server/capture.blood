@@ -1,0 +1,252 @@
+/// The main screen, captured with Desktop Duplication, then resized and converted to video color on the GPU.
+namespace server
+
+const TIMEOUT: u32 = 0x887A0027
+const NV12: u32 = 103
+
+pub struct Screen {
+    dev: u64, ctx: u64, vdev: u64, vctx: u64, dup: u64, info: u64
+    /// The screen's size, and the size we send.
+    from_w: u32, from_h: u32, w: u32, h: u32
+    /// How many frames per second to plan for, and the graphics card it's connected to.
+    fps: u32, card: Card
+    enumerator: u64, processor: u64, stream: u64
+    /// Converted pictures. An encoder may still be reading one while the next is made, so they take turns.
+    pool: [u64; 4], targets: [u64; 4], turn: u64
+    /// The mouse pointer's newest picture, until someone takes it.
+    shape: Option<remote.Shape>
+    /// How many pictures Windows drew, also counting those that a newer one replaced.
+    pub drew: u64
+    /// Whether the card does our work before a game's.
+    pub first: bool
+}
+
+/// A graphics card: its name, the number Windows knows it by, and its maker's number.
+pub struct Card { name: str, id: [u8; 8], maker: u32 }
+
+pub fn card(adapter: u64) -> Card needs { Sys, Com, std.Unsafe } fails { WinError } {
+    // DXGI_ADAPTER_DESC: 128 letters of name, the maker at byte 256, and the number at byte 296
+    let desc = Sys.calloc(304, 1)
+    defer Sys.free(desc)
+    hr(Com.call1(slot(adapter, 8), adapter, desc), "describe the graphics card")?
+    let id: [u8; 8] = [0; 8]
+    for i in 0..8u64 { id[i] = std.ffi.Ptr.from_raw<u8>(desc + 296).read_at(i) }
+    Card { name: text_at(desc, 128), id, maker: std.ffi.Ptr.from_raw<u32>(desc).read_at(64) }
+}
+
+/// The graphics card and output showing the main screen, which is the one at position 0, 0.
+fn main_output(factory: u64, mut adapter: u64) -> u64 needs { Sys, Com, std.Unsafe } fails { WinError } {
+    let desc = Sys.calloc(96, 1)
+    defer Sys.free(desc)
+    for a in 0..16u64 {
+        adapter = 0
+        if Com.get1(slot(factory, 12), factory, a, mut adapter) < 0 { break }
+        for i in 0..16u64 {
+            let out: u64 = 0
+            if Com.get1(slot(adapter, 7), adapter, i, mut out) < 0 { break }
+            hr(Com.call1(slot(out, 7), out, desc), "describe a screen")?
+            // After the 64-byte name: left, top, right, bottom, attached
+            let d = std.ffi.Ptr.from_raw<i32>(desc + 64)
+            if d.read_at(4) != 0 && d.read_at(0) == 0 && d.read_at(1) == 0 { return out }
+            drop(out)
+        }
+        drop(adapter)
+    }
+    adapter = 0
+    fail WinError { step: "find the main screen", code: 0 }
+}
+
+/// Frames per second to plan for, from the refresh rate that Windows reports as a fraction. Remote Desktop
+/// says 32 and still delivers almost 60. Planning for too few makes every frame too big, and so late.
+fn rate(top: u32, bottom: u32) -> u32 {
+    if top == 0 || bottom == 0 { return 60 }
+    std.num.clamp((top + bottom / 2) / bottom, 60, 120)
+}
+
+test "the planned rate is never below 60" {
+    assert rate(32, 1) == 60
+    assert rate(0, 0) == 60
+    assert rate(59940, 1000) == 60
+    assert rate(119880, 1000) == 120
+    assert rate(240, 1) == 120
+}
+
+/// Size to send: no larger than `max_w` and `max_h`, same shape, and even as video needs.
+pub fn fit(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if w <= max_w && h <= max_h { return (w & ~1u32, h & ~1u32) }
+    // Whichever limit is tighter
+    if w.to_u64() * max_h.to_u64() > h.to_u64() * max_w.to_u64() { return (max_w & ~1u32, (h * max_w / w) & ~1u32) }
+    ((w * max_h / h) & ~1u32, max_h & ~1u32)
+}
+
+test "sizes keep their shape and stay even" {
+    assert fit(2560, 1440, 4096, 1440) == (2560, 1440)
+    assert fit(3600, 2066, 4096, 1080) == (1880, 1080)
+    assert fit(1367, 769, 4096, 1080) == (1366, 768)
+    // A very wide screen
+    assert fit(7680, 2160, 4096, 1440) == (4096, 1152)
+    assert fit(7680, 2160, 4096, 1080) == (3840, 1080)
+}
+
+/// A texture in GPU memory.
+fn texture(dev: u64, w: u32, h: u32, format: u32, bind: u32) -> u64 needs { Sys, Com, std.Unsafe } fails { WinError } {
+    let desc = Sys.calloc(11, 4)
+    defer Sys.free(desc)
+    let d = std.ffi.MutPtr.from_raw<u32>(desc)
+    // Width, height, levels, count, format, samples, quality, usage, bind, CPU access, misc
+    let fields: [u32; 11] = [w, h, 1, 1, format, 1, 0, 0, bind, 0, 0]
+    for i in 0..11 { d.write_at(i, fields[i]) }
+    let t: u64 = 0
+    hr(Com.get2(slot(dev, 5), dev, desc, 0, mut t), "create a texture")?
+    t
+}
+
+pub fn open_screen(max_w: u32, max_h: u32) -> Screen needs { Sys, Media, Com, std.Unsafe } fails { WinError } {
+    let factory: u64 = 0
+    hr(Media.factory(guid(0x770aae78, 0xf26f, 0x4dba, 0xa829253c83d1b387), mut factory), "open graphics")?
+    defer drop(factory)
+    let adapter: u64 = 0
+    let output = main_output(factory, mut adapter)?
+    defer drop(adapter)
+    defer drop(output)
+    let output1 = query(output, guid(0x00cddea8, 0x939b, 0x4b83, 0xa340a685226666cc), "get the capture interface")?
+    defer drop(output1)
+    let s = Screen { dev: 0, ctx: 0, vdev: 0, vctx: 0, dup: 0, info: Sys.calloc(48, 1), from_w: 0, from_h: 0, w: 0, h: 0,
+        fps: 60, card: card(adapter)?, enumerator: 0, processor: 0, stream: Sys.calloc(72, 1),
+        pool: [0; 4], targets: [0; 4], turn: 0, shape: .None, drew: 0, first: false }
+    errdefer s.close()
+    // 0x20 allows screen color, 0x800 allows video
+    hr(Media.device(adapter, 0, 0, 0x820, 0, 0, 7, mut s.dev, 0, mut s.ctx), "open the graphics card")?
+    s.go_first()
+    s.vdev = query(s.dev, guid(0x10ec4d5b, 0x975a, 0x4689, 0xb9e4d0aac30fe333), "get GPU video conversion")?
+    s.vctx = query(s.ctx, guid(0x61f21c45, 0x3c0e, 0x4a74, 0x9cea67100d9ad5e4), "get GPU video commands")?
+    hr(Com.get1(slot(output1, 22), output1, s.dev, mut s.dup), "start capturing the screen")?
+
+    // DXGI_OUTDUPL_DESC starts with the width, height and refresh rate, a fraction; slot 7 is its GetDesc
+    let desc = Sys.calloc(64, 1)
+    defer Sys.free(desc)
+    let _ = Com.call1(slot(s.dup, 7), s.dup, desc)
+    s.from_w = std.ffi.Ptr.from_raw<u32>(desc).read_at(0)
+    s.from_h = std.ffi.Ptr.from_raw<u32>(desc).read_at(1)
+    let (top, bottom) = (std.ffi.Ptr.from_raw<u32>(desc).read_at(2), std.ffi.Ptr.from_raw<u32>(desc).read_at(3))
+    s.fps = rate(top, bottom)
+    let (w, h) = fit(s.from_w, s.from_h, max_w, max_h)
+    s.w = w
+    s.h = h
+
+    // Whole frames, frames per second in and out, sizes, and 1 for "prefer speed"
+    let content: [u32; 10] = [0, s.fps, 1, s.from_w, s.from_h, s.fps, 1, w, h, 1]
+    let c = std.ffi.MutPtr.from_raw<u32>(desc)
+    for i in 0..10 { c.write_at(i, content[i]) }
+    hr(Com.get1(slot(s.vdev, 10), s.vdev, desc, mut s.enumerator), "set up GPU conversion")?
+    hr(Com.get2(slot(s.vdev, 4), s.vdev, s.enumerator, 0, mut s.processor), "start GPU conversion")?
+    let view = Sys.calloc(4, 4)
+    defer Sys.free(view)
+    std.ffi.MutPtr.from_raw<u32>(view).write_at(0, 1)
+    for i in 0..s.pool.len {
+        // Drawn on by the converter (0x20) and read by a video encoder (0x400), if the card has one
+        s.pool[i] = texture(s.dev, w, h, NV12, 0x420) ?? texture(s.dev, w, h, NV12, 0x20)?
+        let target: u64 = 0
+        hr(Com.get3(slot(s.vdev, 9), s.vdev, s.pool[i], s.enumerator, view, mut target), "set the conversion's output")?
+        s.targets[i] = target
+    }
+    // Input is full-range RGB. Output is BT.709 video range, the usual for HD.
+    let color = std.ffi.MutPtr.from_raw<u32>(view)
+    color.write_at(0, 0x20)
+    let _ = Com.call3(slot(s.vctx, 28), s.vctx, s.processor, 0, view)
+    color.write_at(0, 0x14)
+    let _ = Com.call2(slot(s.vctx, 15), s.vctx, s.processor, view)
+    // No sharpening or other "improvements"
+    let _ = Com.call3(slot(s.vctx, 37), s.vctx, s.processor, 0, 0)
+    s
+}
+
+const NVIDIA: u32 = 0x10DE
+
+/// Have the graphics card do our little work before a game's, which would otherwise hold up every picture. The
+/// screen works without it, so a refusal is only noted.
+fn Screen.go_first(mut s: Screen) needs { Sys, Media, Com, std.Unsafe } {
+    // 5 is the highest. Sunshine reports that NVIDIA's encoder can hang with it, so 4 there.
+    s.first = Media.card_turn(Sys.this_process(), if s.card.maker == NVIDIA { 4 } else { 5 }) >= 0
+    let d = query(s.dev, guid(0x54ec77fa, 0x1377, 0x44e6, 0x8c3288fd5f44c84c), "get the card's priorities") ?? return
+    defer drop(d)
+    // SetGPUThreadPriority goes from -7 to 7
+    if Com.call1(slot(d, 10), d, 7) < 0 { s.first = false }
+}
+
+/// Everything goes back in the opposite order. Harmless on a half-opened screen.
+pub fn Screen.close(s: Screen) needs { Sys, Com, std.Unsafe } {
+    for o in s.targets { drop(o) }
+    for o in s.pool { drop(o) }
+    for o in [s.processor, s.enumerator, s.dup, s.vctx, s.vdev, s.ctx, s.dev] { drop(o) }
+    Sys.free(s.info)
+    Sys.free(s.stream)
+}
+
+/// When a new picture was drawn, when we got it, and when it was converted.
+@derive(Copy)
+pub struct Grab { drawn: u64, got: u64, converted: u64 }
+
+/// Wait up to `ms` for the screen to change, then convert the new picture. `now` is where it is.
+pub fn Screen.grab(mut s: Screen, ms: u64) -> Option<Grab> needs { Sys, Com, std.Unsafe } fails { WinError } {
+    let frame: u64 = 0
+    let r = Com.get2(slot(s.dup, 8), s.dup, ms, s.info, mut frame)
+    if r.to_u32() == TIMEOUT { return .None }
+    hr(r, "wait for a frame")?
+    defer { let _ = Com.call0(slot(s.dup, 14), s.dup) }
+    defer drop(frame)
+    // DXGI_OUTDUPL_FRAME_INFO: the size of a new pointer picture at byte 44, or 0
+    let new_shape = std.ffi.Ptr.from_raw<u32>(s.info).read_at(11)
+    if new_shape > 0 { s.read_shape(new_shape) }
+    let drawn = std.ffi.Ptr.from_raw<i64>(s.info).read()
+    // Only the mouse moved
+    if drawn == 0 { return .None }
+    let got = now()
+    // AccumulatedFrames, at byte 16
+    s.drew += std.ffi.Ptr.from_raw<u32>(s.info).read_at(4).to_u64()
+    let tex = query(frame, guid(0x6f15aaf2, 0xd208, 0x4e89, 0x9ab4489535d34f9c), "get the frame's texture")?
+    defer drop(tex)
+    let desc = Sys.calloc(4, 4)
+    defer Sys.free(desc)
+    std.ffi.MutPtr.from_raw<u32>(desc).write_at(1, 1)
+    let source: u64 = 0
+    hr(Com.get3(slot(s.vdev, 8), s.vdev, tex, s.enumerator, desc, mut source), "read the frame for conversion")?
+    defer drop(source)
+    // D3D11_VIDEO_PROCESSOR_STREAM: enabled at byte 0, this frame's view at byte 32
+    std.ffi.MutPtr.from_raw<u32>(s.stream).write_at(0, 1)
+    std.ffi.MutPtr.from_raw<u64>(s.stream).write_at(4, source)
+    s.turn = (s.turn + 1) % s.pool.len
+    hr(Com.call5(slot(s.vctx, 53), s.vctx, s.processor, s.targets[s.turn], 0, 1, s.stream), "convert a frame")?
+    // Start the graphics card on it now
+    let _ = Com.call0(slot(s.ctx, 111), s.ctx)
+    .Some(Grab { drawn: micros(drawn), got, converted: now() })
+}
+
+/// Only when Windows drew the newest picture, and how many there were since the last look. Leaves the picture alone.
+pub fn Screen.look(s: Screen, ms: u64) -> Option<(u64, u64)> needs { Sys, Com, std.Unsafe } fails { WinError } {
+    let frame: u64 = 0
+    let r = Com.get2(slot(s.dup, 8), s.dup, ms, s.info, mut frame)
+    if r.to_u32() == TIMEOUT { return .None }
+    hr(r, "wait for a frame")?
+    defer { let _ = Com.call0(slot(s.dup, 14), s.dup) }
+    drop(frame)
+    let drawn = std.ffi.Ptr.from_raw<i64>(s.info).read()
+    if drawn == 0 { return .None }
+    .Some((micros(drawn), std.ffi.Ptr.from_raw<u32>(s.info).read_at(4).to_u64()))
+}
+
+fn Screen.read_shape(mut s: Screen, size: u32) needs { Sys, Com, std.Unsafe } {
+    let p = Sys.calloc(size.to_u64(), 1)
+    defer Sys.free(p)
+    // The size it needs, then DXGI_OUTDUPL_POINTER_SHAPE_INFO: kind, width, height, row length, hot spot
+    let about = Sys.calloc(8, 4)
+    defer Sys.free(about)
+    if Com.call4(slot(s.dup, 11), s.dup, size.to_u64(), p, about, about + 4) < 0 { return }
+    let v = [std.ffi.Ptr.from_raw<u32>(about + 4).read_at(i) for i in 0..6u64]
+    let d: Vec<u8> = [std.ffi.Ptr.from_raw<u8>(p).read_at(i) for i in 0..size.to_u64()]
+    let shape = remote.shape_from_windows(v[0], v[1].to_u64(), v[2].to_u64(), v[3].to_u64(), v[4].to_u64(), v[5].to_u64(), d)
+    if shape is .Some(_) { s.shape = shape }
+}
+
+/// The texture with the newest converted picture.
+pub fn Screen.now(s: Screen) -> u64 { s.pool[s.turn] }

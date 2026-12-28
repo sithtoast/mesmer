@@ -1,0 +1,303 @@
+/// `server record`: writes down what Windows tells games about the mouse for a minute, to compare our clicks with
+/// those of another program or a real mouse. Only the mouse, and whether Shift, Control, Alt or the Windows key
+/// is down and how many other keys are, but not which. It changes nothing and saves nothing.
+namespace server
+
+pub extern service Trace {
+    fn register(list: u64, n: u32, size: u32) -> i32 = "RegisterRawInputDevices";
+    fn read(h: u64, what: u32, to: u64, mut size: u32, head: u32) -> u32 = "GetRawInputData";
+    fn devices(list: u64, mut n: u32, size: u32) -> u32 = "GetRawInputDeviceList";
+    fn about(h: u64, what: u32, @ptr mut to: [u16], mut room: u32) -> u32 = "GetRawInputDeviceInfoW";
+    fn front() -> u64 = "GetForegroundWindow";
+    /// `at` is x in the lower half and y in the upper.
+    fn under(at: u64) -> u64 = "WindowFromPoint";
+    fn class(h: u64, @ptr mut to: [u16], room: i32) -> i32 = "GetClassNameW";
+    fn fence(out: u64) -> i32 = "GetClipCursor";
+    /// For the thread of the window in front, if `thread` is 0.
+    fn focus(thread: u32, out: u64) -> i32 = "GetGUIThreadInfo";
+    fn inside(h: u64, out: u64) -> i32 = "GetClientRect";
+    fn dots(h: u64) -> u32 = "GetDpiForWindow";
+}
+
+/// Moves of one kind since the last button.
+@derive(Copy)
+struct Moves { flags: u16, n: u64 }
+
+fn count_move(mut list: Vec<Moves>, flags: u16) {
+    for i in 0..list.len() { if list[i].flags == flags { list[i].n += 1; return } }
+    list.push(Moves { flags, n: 1 })
+}
+
+fn moves_text(list: Vec<Moves>) -> str {
+    if list.len() == 0 { return "no moves" }
+    let parts: Vec<str> = []
+    for m in list {
+        let kind = if m.flags & 1 == 0 { "distances" } else if m.flags & 2 != 0 { "places on all screens" } else { "places on the main screen" }
+        // Beyond those, Windows may say that it left moves apart, or that the mouse changed
+        let rest = m.flags & 0xFFFC
+        parts.push("${m.n} $kind${if rest != 0 { " (flags ${m.flags})" } else { "" }}")
+    }
+    std.text.join(parts, ", ")
+}
+
+test "moves are counted by kind" {
+    let l: Vec<Moves> = []
+    assert moves_text(l) == "no moves"
+    for f in [1u16, 1, 0, 3, 1, 8] { count_move(mut l, f) }
+    assert moves_text(l) == "3 places on the main screen, 1 distances, 1 places on all screens, 1 distances (flags 8)"
+}
+
+/// The button that went down or up in Windows' flags, if any.
+fn edge(flags: u16) -> Option<(str, bool)> {
+    let names = ["left", "right", "middle"]
+    let bit: u16 = 1
+    for name in names {
+        if flags & bit != 0 { return .Some((name.clone(), true)) }
+        if flags & (bit * 2) != 0 { return .Some((name.clone(), false)) }
+        bit = bit * 4
+    }
+    .None
+}
+
+test "buttons in raw input" {
+    assert edge(1) is .Some((n, d)) && n == "left" && d
+    assert edge(8) is .Some((n, d)) && n == "right" && !d
+    assert edge(0x400) is .None
+}
+
+fn class_of(h: u64) -> str needs { Trace } {
+    if h == 0 { return "nothing" }
+    let buf: Vec<u16> = Vec.filled(128, 0u16)
+    let n = Trace.class(h, mut buf, 128)
+    if n <= 0 { return "unknown" }
+    std.utf16.utf16_to_utf8_lossy(buf.view_of()[0..n.to_u64()])
+}
+
+fn box_text(b: Box) -> str { "${b.w}x${b.h} at ${b.x},${b.y}" }
+
+/// A window next to the one in front: the same one, none, or another.
+fn versus(h: u64, front: u64) -> str needs { Trace } { if h == 0 { "none" } else if h == front { "the same" } else { class_of(h) } }
+
+/// Keys that are down, other than those named in `scene`. Only their number, so nothing typed can be read from it.
+fn other_keys() -> u64 needs { Sys } {
+    let n: u64 = 0
+    // 1 to 6 are mouse buttons, 16 to 18 and 160 to 165 are Shift, Control and Alt, 91 and 92 Windows
+    for vk in 7..255i32 { if !(vk >= 16 && vk <= 18) && !(vk >= 160 && vk <= 165) && vk != 91 && vk != 92 && Sys.key_state(vk) < 0 { n += 1 } }
+    n
+}
+
+/// Whether the installed server is this very program.
+fn installed_text() -> str needs { Sys, Media, std.sys.Fs, std.Unsafe } {
+    try {
+        let there = "${home()?}\\server.exe"
+        if !std.sys.Fs.exists(there)? { return "none" }
+        if std.sys.Fs.read(there)? == std.sys.Fs.read(exe_path()?)? { "the same as this one" } else { "ANOTHER VERSION than this one" }
+    } catch { WinError { .. } | std.sys.IoError { .. } => "unknown" }
+}
+
+/// Where the pointer is, and everything that could matter for a click there.
+fn scene(p: u64) -> str needs { Sys, Desk, Trace, std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(p).write_at(0, 24)
+    let _ = Sys.cursor_info(p)
+    let info = std.ffi.Ptr.from_raw<u32>(p)
+    let shows = if info.read_at(1) == 1 { "" } else if info.read_at(1) == 2 { ", which Windows hides for lack of a mouse" } else { ", hidden" }
+    let (x, y) = (info.read_at(4), info.read_at(5))
+    let under = Trace.under(x.to_u64() | (y.to_u64() << 32))
+    let front = Trace.front()
+    let place = if Desk.rect(front, p) != 0 { box_text(read_box(p)) } else { "?" }
+    let fence = if Trace.fence(p) != 0 { box_text(read_box(p)) } else { "?" }
+    let held: Vec<str> = []
+    for (vk, name) in [(16i32, "Shift"), (17, "Control"), (18, "Alt"), (91, "Windows"), (92, "Windows")] { if Sys.key_state(vk) < 0 { held.push(name.clone()) } }
+    let more = other_keys()
+    if more > 0 { held.push("$more other") }
+    let keys = if held.len() > 0 { ", HELD: ${std.text.join(held, " ")}" } else { "" }
+    let inner = if Trace.inside(front, p) != 0 { let b = read_box(p); "${b.w}x${b.h}" } else { "?" }
+    std.ffi.MutPtr.from_raw<u32>(p).write_at(0, 72)
+    let hands = std.ffi.Ptr.from_raw<u64>(p)
+    let focus = if Trace.focus(0, p) != 0 { "Active ${versus(hands.read_at(1), front)}, focus ${versus(hands.read_at(2), front)}, holds the mouse ${versus(hands.read_at(3), front)}" } else { "Focus unknown" }
+    "at ${x.to_i32()},${y.to_i32()}$shows. In front: ${class_of(front)} $place. Under it: ${if under == front { "the same" } else { class_of(under) }}. Kept within $fence$keys. $focus. Inside $inner at ${Trace.dots(front)} dpi, screen ${Desk.measure(0)}x${Desk.measure(1)}"
+}
+
+/// Which controllers games would see.
+fn pads_text() -> str needs { Sys, Modern, Com, std.Unsafe } {
+    let name = copy_ascii("XInputGetState")
+    defer Sys.free(name)
+    let f = Modern.find(Modern.library(wide("xinput1_4.dll")), name)
+    let got = Sys.calloc(2, 8)
+    defer Sys.free(got)
+    let n: u64 = 0
+    if f != 0 { for i in 0..4u64 { if Com.call1(f, i, got) == 0 { n += 1 } } }
+    "$n"
+}
+
+/// What a device is, from Windows' long name for it. Leaves out the part that can hold a serial number.
+fn short_name(name: str) -> str {
+    let parts = std.text.split(name, "#")
+    if parts.len() < 2 { return name.clone() }
+    let front = std.text.split(parts[0], "\\")
+    "${front[front.len() - 1]} ${parts[1]}"
+}
+
+const NAMELESS: str = "one without a name"
+
+/// Unreal doesn't take Remote Desktop's own mouse for a real one, nor one that Windows won't name.
+fn is_real(short: str) -> bool { short != NAMELESS && !std.text.contains(short, "RDP_MOU") }
+
+test "names of mice" {
+    let rdp = short_name("\\\\?\\ROOT#RDP_MOU#0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}")
+    let usb = short_name("\\\\?\\HID#VID_046D&PID_C547&MI_00#8&1234&0&0000#{378de44c}")
+    assert rdp == "ROOT RDP_MOU" && !is_real(rdp)
+    assert usb == "HID VID_046D&PID_C547&MI_00" && is_real(usb)
+}
+
+/// The mice that Windows knows, by name.
+fn mouse_names() -> Vec<str> needs { Sys, Trace, std.Unsafe } {
+    let n: u32 = 0
+    let _ = Trace.devices(0, mut n, 16)
+    let p = Sys.calloc(n.to_u64() + 8, 16)
+    defer Sys.free(p)
+    n += 8
+    let got = Trace.devices(p, mut n, 16)
+    let out: Vec<str> = []
+    if got >= 1000 { return out }
+    for i in 0..got.to_u64() {
+        if std.ffi.Ptr.from_raw<u32>(p + i * 16).read_at(2) != 0 { continue }
+        let buf: Vec<u16> = Vec.filled(512, 0u16)
+        let room: u32 = 512
+        // 0x20000007: the name
+        let len = Trace.about(std.ffi.Ptr.from_raw<u64>(p + i * 16).read(), 0x20000007, mut buf, mut room)
+        if len == 0 || len > 512 { out.push(NAMELESS.clone()); continue }
+        let end: u64 = 0
+        while end < len.to_u64() && buf[end] != 0 { end += 1 }
+        out.push(short_name(std.utf16.utf16_to_utf8_lossy(buf.view_of()[0..end])))
+    }
+    out
+}
+
+/// Things about the mouse and the screen that another remote program might change, each on a line.
+fn state() -> Vec<str> needs { Sys, Desk, Trace, std.Unsafe } {
+    let out: Vec<str> = []
+    let names = mouse_names()
+    let seen: Vec<str> = []
+    for name in names {
+        if seen.contains(name) { continue }
+        seen.push(name.clone())
+        let n: u64 = 0
+        for other in names { if other == name { n += 1 } }
+        out.push("mouse: $name${if n > 1 { " ($n times)" } else { "" }}${if is_real(name) { "" } else { ", which Unreal games ignore" }}")
+    }
+    let real: u64 = 0
+    for name in names { if is_real(name) { real += 1 } }
+    out.push("mice that count for Unreal games: $real")
+    let p = Sys.calloc(16, 8)
+    defer Sys.free(p)
+    std.ffi.MutPtr.from_raw<u32>(p).write_at(0, 24)
+    let _ = Sys.cursor_info(p)
+    out.push("pointer state: ${std.ffi.Ptr.from_raw<u32>(p).read_at(1)}")
+    // MOUSEKEYS, 28 bytes
+    std.ffi.MutPtr.from_raw<u32>(p).write_at(0, 28)
+    if Desk.system(0x36, 28, p, 0) != 0 { out.push("mouse keys: ${code_text(std.ffi.Ptr.from_raw<u32>(p).read_at(1))}") }
+    for (what, name) in [(0x1000u32, "active window tracking"), (0x101C, "sonar"), (0x1020, "vanish"), (0x5E, "trails"), (0x70, "mouse speed"), (0x46, "screen reader"), (0x2018, "touch pictures"), (0x201E, "pen pictures")] {
+        std.ffi.MutPtr.from_raw<u64>(p).write_at(0, 0)
+        if Desk.system(what, 0, p, 0) != 0 { out.push("$name: ${std.ffi.Ptr.from_raw<u32>(p).read()}") }
+    }
+    out.push("screen: ${Desk.measure(0)}x${Desk.measure(1)}, all screens ${Desk.measure(78)}x${Desk.measure(79)}, ${Desk.measure(80)} in use")
+    // Those that follow from the screen's size would only repeat it
+    let known: Vec<i32> = [0, 1, 16, 17, 59, 60, 61, 62, 78, 79, 80]
+    for i in 0..100i32 { let v = Desk.measure(i); if v != 0 && !known.contains(i) { out.push("measure $i: $v") } }
+    for i in [0x1000i32, 0x2000, 0x2001, 0x2003, 0x2004] { out.push("measure $i: ${Desk.measure(i)}") }
+    out
+}
+
+/// `server devices`: which mice this PC has, and what changes for a while, such as when Parsec connects or leaves.
+pub fn watch_devices(seconds: u64) needs { std.sys.Stdio, Sys, Desk, Trace, std.Unsafe } {
+    let _ = Sys.dpi_aware(-4)
+    let before = state()
+    for line in before { if std.text.starts_with(line, "mouse: ") || std.text.starts_with(line, "mice ") || std.text.starts_with(line, "mouse keys") || std.text.starts_with(line, "pointer") { say(line) } }
+    say("--- Watching for $seconds seconds. Now connect or disconnect the other program. ---")
+    let start = now()
+    while now() < start + seconds * 1000000 {
+        Sys.sleep(250)
+        let after = state()
+        let t = (now() - start) / 1000000
+        for line in before { if !after.contains(line) { say("$t s  gone  $line") } }
+        for line in after { if !before.contains(line) { say("$t s  NEW   $line") } }
+        before = after
+    }
+    say("--- End ---")
+}
+
+/// How many mice Windows knows, real or not.
+fn mice() -> u64 needs { Sys, Trace, std.Unsafe } {
+    let n: u32 = 0
+    let _ = Trace.devices(0, mut n, 16)
+    let p = Sys.calloc(n.to_u64() + 8, 16)
+    defer Sys.free(p)
+    n += 8
+    let got = Trace.devices(p, mut n, 16)
+    let found: u64 = 0
+    if got < 1000 { for i in 0..got.to_u64() { if std.ffi.Ptr.from_raw<u32>(p + i * 16).read_at(2) == 0 { found += 1 } } }
+    found
+}
+
+pub fn trace_mouse(name: str, seconds: u64) needs { std.sys.Stdio, std.sys.Fs, Sys, Media, Clip, Ole, Desk, Modern, Com, Trace, std.Unsafe } fails { WinError } {
+    let _ = Sys.dpi_aware(-4)
+    // -3: a window that only gets messages
+    let window = Clip.window(0, wide("STATIC"), 0, 0, 0, 0, 0, 0, -3, 0, 0, 0)
+    if window == 0 { fail WinError { step: "open a window", code: Sys.last_error() } }
+    defer { let _ = Clip.close_window(window) }
+    let p = Sys.calloc(16, 8)
+    defer Sys.free(p)
+    // RAWINPUTDEVICE: generic, mouse, also when another window is in front
+    std.ffi.MutPtr.from_raw<u16>(p).write_at(0, 1)
+    std.ffi.MutPtr.from_raw<u16>(p).write_at(1, 2)
+    std.ffi.MutPtr.from_raw<u32>(p).write_at(1, 0x100)
+    std.ffi.MutPtr.from_raw<u64>(p).write_at(1, window)
+    if Trace.register(p, 1, 16) == 0 { fail WinError { step: "listen to the mouse", code: Sys.last_error() } }
+    say("--- Mouse record \"$name\", for $seconds seconds. Go to the game and click a few times, slowly. ---")
+    say("Main screen ${Desk.measure(0)}x${Desk.measure(1)}, all screens ${Desk.measure(78)}x${Desk.measure(79)} at ${Desk.measure(76)},${Desk.measure(77)}, ${Desk.measure(80)} in use. Mice: ${mice()}, Windows says ${if Desk.measure(19) != 0 { "there is one" } else { "there is NONE" }}. Controllers: ${pads_text()}. Installed server: ${installed_text()}")
+    let m = Sys.calloc(6, 8)
+    defer Sys.free(m)
+    let start = now()
+    let (moves, all): (Vec<Moves>, Vec<Moves>) = ([], [])
+    let (moved, pressed, clicks): (u64, u64, u64) = (0, 0, 0)
+    // When a button last changed, and the first move after that
+    let (edged, first): (u64, u64) = (0, 0)
+    while now() < start + seconds * 1000000 {
+        while Ole.next(m, 0, 0, 0, 1) != 0 {
+            // WM_INPUT
+            if std.ffi.Ptr.from_raw<u32>(m).read_at(2) == 0xFF {
+                let size: u32 = 64
+                let got = Trace.read(std.ffi.Ptr.from_raw<u64>(m).read_at(3), 0x10000003, p, mut size, 24)
+                if got >= 48 && got <= 64 && std.ffi.Ptr.from_raw<u32>(p).read() == 0 {
+                    let t = now()
+                    let device = std.ffi.Ptr.from_raw<u64>(p).read_at(1)
+                    let half = std.ffi.Ptr.from_raw<u16>(p)
+                    let (flags, buttons) = (half.read_at(12), half.read_at(14))
+                    let whole = std.ffi.Ptr.from_raw<i32>(p)
+                    let (x, y, extra) = (whole.read_at(9), whole.read_at(10), std.ffi.Ptr.from_raw<u32>(p).read_at(11))
+                    let is_move = x != 0 || y != 0 || flags & 1 != 0
+                    if edge(buttons) is .Some((which, down)) {
+                        let ago = if moved == 0 { "" } else { ", the last ${ms(gap(moved, t).to_u64())} ms ago" }
+                        let from = if device == 0 { "a program" } else { "a device" }
+                        let with = if is_move { ", TOGETHER WITH A MOVE (flags $flags, $x,$y)" } else { "" }
+                        let mark = if extra != 0 { ", marked ${code_text(extra)}" } else { "" }
+                        let after = if first != 0 && edged != 0 { ", the first ${ms(gap(edged, first).to_u64())} ms after the last button" } else { "" }
+                        if down {
+                            clicks += 1
+                            pressed = t
+                            say("${ms(t - start)} $which DOWN from $from$mark$with, ${scene(p)}. Before: ${moves_text(moves)}$ago$after")
+                        } else { say("${ms(t - start)} $which up after ${ms(gap(pressed, t).to_u64())} ms from $from$with. Meanwhile: ${moves_text(moves)}") }
+                        moves = []
+                        edged = t
+                        first = 0
+                    } else if is_move { count_move(mut moves, flags); count_move(mut all, flags); moved = t; if first == 0 { first = t } }
+                }
+            }
+            let _ = Ole.handle(m)
+        }
+        // Until something arrives, because sleeping can take 16 ms. 0x4FF: anything
+        let _ = Ole.wait(0, 0, 0, 20, 0x4FF)
+    }
+    say("--- End of \"$name\": $clicks clicks. All moves: ${moves_text(all)} ---")
+}

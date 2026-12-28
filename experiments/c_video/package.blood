@@ -1,0 +1,78 @@
+/// Experiment C: hardware H.264 decode and Metal display on macOS, with no C or Objective-C sources.
+Package {
+    name: "c_video"
+    version: "0.1.0"
+    entry: "c_video.main"
+    toolchain: "0.0.22"
+    ffi: Ffi {
+        symbols: [
+            "CF*", "kCF*", "CV*", "kCV*", "CM*", "VT*", "kVT*", "CA*",
+            "MTLCreateSystemDefaultDevice",
+            "objc_autoreleasePool*",
+            "CAMetalLayer",
+            "GPUEndTime",
+            "GPUStartTime",
+            "NSApplication",
+            "NSString",
+            "NSWindow",
+            "alloc",
+            "blitCommandEncoder",
+            "center",
+            "close",
+            "commandBuffer",
+            "commit",
+            "contentView",
+            "contents",
+            "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:",
+            "copyFromTexture:toTexture:",
+            "endEncoding",
+            "finishLaunching",
+            "initWithContentRect:styleMask:backing:defer:",
+            "layer",
+            "newBufferWithLength:options:",
+            "newCommandQueue",
+            "nextDrawable",
+            "nextEventMatchingMask:untilDate:inMode:dequeue:",
+            "orderFrontRegardless",
+            "presentDrawable:",
+            "presentedTime",
+            "sendEvent:",
+            "setActivationPolicy:",
+            "setDevice:",
+            "setDrawableSize:",
+            "setFramebufferOnly:",
+            "setLayer:",
+            "setMaximumDrawableCount:",
+            "setPixelFormat:",
+            "setTitle:",
+            "setWantsLayer:",
+            "sharedApplication",
+            "status",
+            "stringWithUTF8String:",
+            "texture",
+            "waitUntilCompleted",
+            "CATransaction",
+            "CIContext",
+            "CIImage",
+            "NSNull",
+            "activateIgnoringOtherApps:",
+            "contextWithMTLCommandQueue:options:",
+            "flush",
+            "imageWithCVPixelBuffer:options:",
+            "null",
+            "occlusionState",
+            "render:toMTLTexture:commandBuffer:bounds:colorSpace:",
+            "windowNumber",
+            "kCI*",
+            "CG*",
+            "setDisplaySyncEnabled:",
+            "setLevel:",
+            "setCollectionBehavior:",
+            "calloc", "free", "usleep",
+            "c_video_on_encoded", "c_video_on_decoded",
+        ]
+        macos: Link {
+            frameworks: ["CoreFoundation", "CoreVideo", "CoreMedia", "VideoToolbox", "QuartzCore", "Metal", "AppKit", "CoreImage", "CoreGraphics"]
+        }
+    }
+}

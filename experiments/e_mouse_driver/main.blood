@@ -1,0 +1,176 @@
+/// A mouse that never moves, for games that want to see one attached. Windows runs it in a process of its own,
+/// outside the kernel, below its own `mshidumdf.sys`. Written against version 2.15 of Microsoft's driver
+/// framework, whose functions sit in a table that Windows hands over.
+namespace mouse
+
+pub extern service Win {
+    fn calloc(n: u64, size: u64) -> u64 = "calloc";
+    fn set_note(@ptr name: [u16], @ptr value: [u16]) -> i32 = "SetEnvironmentVariableW";
+    fn get_note(@ptr name: [u16], @ptr mut to: [u16], room: u32) -> u32 = "GetEnvironmentVariableW";
+    @c_symbol("blood_mouse_add") fn add_fn() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("blood_mouse_io") fn io_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64, u32) -> ()>;
+}
+
+/// The framework's functions, by address.
+pub extern service Fx {
+    @indirect fn call2(f: u64, a: u64, b: u64) -> i32;
+    @indirect fn call3(f: u64, a: u64, b: u64, c: u64) -> i32;
+    @indirect fn call4(f: u64, a: u64, b: u64, c: u64, d: u64) -> i32;
+    @indirect fn call5(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i32;
+    @indirect fn call6(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u64) -> i32;
+    @indirect fn finish(f: u64, g: u64, request: u64, status: i32, size: u64) -> ();
+}
+
+// Places in the framework's table
+const DEVICE_CREATE: u64 = 25
+const DRIVER_CREATE: u64 = 57
+const SET_FILTER: u64 = 67
+const QUEUE_CREATE: u64 = 85
+const COMPLETE: u64 = 164
+const OUTPUT_BUFFER: u64 = 169
+const FORWARD: u64 = 174
+const FUNCTIONS: u32 = 257
+
+const NO_MEMORY: i32 = -1073741801
+const NOT_IMPLEMENTED: i32 = -1073741822
+const REVISION_MISMATCH: i32 = -1073741735
+
+/// Where the framework's functions and its data about us are, and the queue where reads wait.
+@derive(Copy)
+struct Base { table: u64, globals: u64, waiting: u64 }
+
+fn wide(s: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(s) }
+
+fn get(p: u64, at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read_at(at) }
+fn put(p: u64, at: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write_at(at, v) }
+fn put4(p: u64, at: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p).write_at(at, v) }
+
+/// Blood has no variables that outlive a call, so these are kept with the process.
+fn Base.keep(b: Base) needs { Win } { let _ = Win.set_note(wide("BLOOD_MOUSE"), wide("${b.table} ${b.globals} ${b.waiting}")) }
+
+fn base() -> Base needs { Win } {
+    let buf: Vec<u16> = Vec.filled(100, 0u16)
+    let n = Win.get_note(wide("BLOOD_MOUSE"), mut buf, 100)
+    let parts = std.text.split(std.utf16.utf16_to_utf8_lossy(buf.view_of()[0..std.num.min(n.to_u64(), 99)]), " ")
+    if parts.len() != 3 { return Base { table: 0, globals: 0, waiting: 0 } }
+    Base { table: std.num.parse_u64(parts[0]) ?? 0, globals: std.num.parse_u64(parts[1]) ?? 0, waiting: std.num.parse_u64(parts[2]) ?? 0 }
+}
+
+/// What the mouse is: three buttons, two directions and a wheel, with 4 bytes for each report.
+const REPORTS: [u8; 52] = [
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00,
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x03,
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x03, 0x81, 0x06,
+    0xC0, 0xC0,
+]
+
+/// HID 1.0, one description of `REPORTS`' size.
+fn about() -> [u8; 9] { [9, 0x21, 0x00, 0x01, 0, 1, 0x22, 52, 0] }
+
+/// Maker, product and version, in 32 bytes.
+fn identity() -> Vec<u8> {
+    let v: Vec<u8> = Vec.filled(32, 0u8)
+    v[0] = 32
+    v[4] = 0x0D
+    v[5] = 0xB1
+    v[6] = 1
+    v[8] = 1
+    v
+}
+
+test "what Windows gets to read" {
+    assert about()[7].to_u64() == REPORTS.len() && identity().len() == 32
+}
+
+/// Windows starts here. `loader` has the function that connects us to the framework.
+@export("FxDriverEntryUm")
+pub fn entry(loader: u64, context: u64, driver: u64, path: u64) -> i32 {
+    provide { std.Unsafe, Win } { provide { Fx } { start(loader, context, driver, path) } }
+}
+
+fn start(loader: u64, context: u64, driver: u64, path: u64) -> i32 needs { std.Unsafe, Win, Fx } {
+    if loader == 0 || std.ffi.Ptr.from_raw<u32>(loader).read() < 0x38 { return REVISION_MISMATCH }
+    // These stay for as long as the process
+    let (info, slots, name, config) = (Win.calloc(1, 64), Win.calloc(2, 8), Win.calloc(16, 2), Win.calloc(1, 64))
+    if info == 0 || slots == 0 || name == 0 || config == 0 { return NO_MEMORY }
+    let letters = wide("WUDFx02000")
+    for i in 0..letters.len() { std.ffi.MutPtr.from_raw<u16>(name).write_at(i, letters[i]) }
+    put4(info, 0, 48)
+    put(info, 1, name)
+    // Version 2.15.0
+    put4(info, 4, 2)
+    put4(info, 5, 15)
+    put4(info, 7, FUNCTIONS)
+    put(info, 4, slots)
+    let bound = Fx.call3(get(loader, 1), context, info, slots + 8)
+    if bound < 0 { return bound }
+    let b = Base { table: get(slots, 0), globals: get(slots, 1), waiting: 0 }
+    b.keep()
+    put4(config, 0, 32)
+    put(config, 1, Win.add_fn().raw())
+    Fx.call6(get(b.table, DRIVER_CREATE), b.globals, driver, path, 0, config, 0)
+}
+
+/// A queue. `kind` 2 hands requests over as they come, 3 keeps them.
+fn make_queue(b: Base, device: u64, kind: u32, io: u64) -> (i32, u64) needs { std.Unsafe, Win, Fx } {
+    let (c, out) = (Win.calloc(1, 96), Win.calloc(1, 8))
+    if c == 0 || out == 0 { return (NO_MEMORY, 0) }
+    put4(c, 0, 96)
+    put4(c, 1, kind)
+    // Waiting reads have nothing to do with power
+    put4(c, 2, if kind == 3 { 0 } else { 2 })
+    if kind == 2 {
+        std.ffi.MutPtr.from_raw<u8>(c).write_at(13, 1)
+        put4(c, 20, 0xFFFFFFFF)
+    }
+    put(c, 5, io)
+    let r = Fx.call5(get(b.table, QUEUE_CREATE), b.globals, device, c, 0, out)
+    (r, get(out, 0))
+}
+
+/// Windows has found our device.
+@c_fn("blood_mouse_add")
+pub fn add(_driver: u64, init: u64) -> i32 {
+    provide { std.Unsafe, Win } { provide { Fx } {
+        let b = base()
+        if b.table == 0 { return NO_MEMORY }
+        let _ = Fx.call2(get(b.table, SET_FILTER), b.globals, init)
+        let (first, device) = (Win.calloc(1, 8), Win.calloc(1, 8))
+        if first == 0 || device == 0 { return NO_MEMORY }
+        put(first, 0, init)
+        let made = Fx.call4(get(b.table, DEVICE_CREATE), b.globals, first, 0, device)
+        if made < 0 { return made }
+        let (kept, waiting) = make_queue(b, get(device, 0), 3, 0)
+        if kept < 0 { return kept }
+        b.waiting = waiting
+        b.keep()
+        let (r, _) = make_queue(b, get(device, 0), 2, Win.io_fn().raw())
+        r
+    } }
+}
+
+fn answer(b: Base, request: u64, data: [u8]) needs { std.Unsafe, Win, Fx } {
+    let out = Win.calloc(2, 8)
+    if out == 0 { Fx.finish(get(b.table, COMPLETE), b.globals, request, NO_MEMORY, 0); return }
+    let r = Fx.call5(get(b.table, OUTPUT_BUFFER), b.globals, request, data.len, out, out + 8)
+    if r >= 0 { for i in 0..data.len { std.ffi.MutPtr.from_raw<u8>(get(out, 0)).write_at(i, data[i]) } }
+    Fx.finish(get(b.table, COMPLETE), b.globals, request, r, if r >= 0 { data.len } else { 0 })
+}
+
+/// Windows asks something. A read would get the next movement, and there never is one, so it waits.
+@c_fn("blood_mouse_io")
+pub fn io(_queue: u64, request: u64, _out: u64, _in: u64, code: u32) {
+    provide { std.Unsafe, Win } { provide { Fx } {
+        let b = base()
+        if b.table == 0 { return }
+        if code == 0xB0003 { answer(b, request, about()); return }
+        if code == 0xB0007 { answer(b, request, REPORTS); return }
+        if code == 0xB0027 { answer(b, request, identity()); return }
+        if code == 0xB000B {
+            let r = Fx.call3(get(b.table, FORWARD), b.globals, request, b.waiting)
+            if r < 0 { Fx.finish(get(b.table, COMPLETE), b.globals, request, r, 0) }
+            return
+        }
+        Fx.finish(get(b.table, COMPLETE), b.globals, request, NOT_IMPLEMENTED, 0)
+    } }
+}

@@ -1,0 +1,188 @@
+/// A mouse of our own that never moves. Some games, such as Fortnite, ignore the pointer on a PC without a mouse.
+/// The driver for it is optional, see driver.blood. Windows takes the mouse away when this program ends, however it ends.
+namespace server
+
+pub extern service Dev {
+    fn create(@ptr maker: [u16], @ptr parent: [u16], about: u64, n: u32, properties: u64, done: std.ffi.CFn<fn(u64, i32, u64, u64) -> ()>, context: u64, mut out: u64) -> i32 = "SwDeviceCreate";
+    fn close(h: u64) = "SwDeviceClose";
+    @c_symbol("remote_mouse_made") fn made_fn() -> std.ffi.CFn<fn(u64, i32, u64, u64) -> ()>;
+    /// The kind of processor of a process, or 0 if it's the same as the PC's own.
+    fn machine(process: u64, mut its: u16, mut own: u16) -> i32 = "IsWow64Process2";
+    fn utc(@ptr mut t: [u16]) = "GetSystemTime";
+    // Certificates that this PC trusts
+    fn store(kind: u64, encoding: u32, provider: u64, flags: u32, @ptr name: [u16]) -> u64 = "CertOpenStore";
+    fn close_store(s: u64, flags: u32) -> i32 = "CertCloseStore";
+    fn trust(s: u64, encoding: u32, @ptr cert: [u8], n: u32, how: u32, out: u64) -> i32 = "CertAddEncodedCertificateToStore";
+    fn next_cert(s: u64, last: u64) -> u64 = "CertEnumCertificatesInStore";
+    fn free_cert(c: u64) -> i32 = "CertFreeCertificateContext";
+    fn cert_name(c: u64, kind: u32, flags: u32, more: u64, @ptr mut to: [u16], room: u32) -> u32 = "CertGetNameStringW";
+    fn forget(c: u64) -> i32 = "CertDeleteCertificateFromStore";
+    // A key that only exists in memory
+    fn algorithm(mut out: u64, @ptr name: [u16], maker: u64, flags: u32) -> i32 = "BCryptOpenAlgorithmProvider";
+    fn close_algorithm(a: u64, flags: u32) -> i32 = "BCryptCloseAlgorithmProvider";
+    fn new_key(a: u64, mut out: u64, bits: u32, flags: u32) -> i32 = "BCryptGenerateKeyPair";
+    fn finish_key(k: u64, flags: u32) -> i32 = "BCryptFinalizeKeyPair";
+    fn public(k: u64, with: u64, @ptr kind: [u16], @ptr mut to: [u8], room: u32, mut n: u32, flags: u32) -> i32 = "BCryptExportKey";
+    fn sign(k: u64, padding: u64, @ptr hash: [u8], n: u32, @ptr mut to: [u8], room: u32, mut got: u32, flags: u32) -> i32 = "BCryptSignHash";
+    fn destroy_key(k: u64) -> i32 = "BCryptDestroyKey";
+    // Drivers and devices
+    fn add_driver(@ptr inf: [u16], media: u64, kind: u32, style: u32, @ptr mut to: [u16], room: u32, needed: u64, part: u64) -> i32 = "SetupCopyOEMInfW";
+    fn remove_driver(@ptr name: [u16], flags: u32, reserved: u64) -> i32 = "SetupUninstallOEMInfW";
+    fn devices(kind: u64, @ptr maker: [u16], window: u64, flags: u32) -> u64 = "SetupDiGetClassDevsW";
+    fn device(set: u64, i: u32, out: u64) -> i32 = "SetupDiEnumDeviceInfo";
+    fn device_name(set: u64, device: u64, @ptr mut to: [u16], room: u32, needed: u64) -> i32 = "SetupDiGetDeviceInstanceIdW";
+    fn end_devices(set: u64) -> i32 = "SetupDiDestroyDeviceInfoList";
+    fn remove_device(window: u64, set: u64, device: u64, flags: u32, mut restart: i32) -> i32 = "DiUninstallDevice";
+}
+
+/// Is there while the driver is installed, next to the installed program. Only administrators can change it.
+pub fn mouse_note(folder: str) -> str { "$folder\\mouse.txt" }
+
+/// Whether a mouse's short name is ours.
+pub fn is_ours(short: str) -> bool { std.text.contains(std.text.ascii_lower_str(short), "bloodremote") }
+
+test "our own mouse" {
+    let ours = short_name("\\\\?\\HID#BloodRemote#1&20c762f3&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}")
+    assert is_ours(ours) && is_real(ours) && !is_ours("HID VID_046D&PID_C547&MI_00")
+}
+
+/// Windows calls this from another thread once the device is there. `room` gets 1 and the result.
+@c_fn("remote_mouse_made")
+pub fn made(_h: u64, result: i32, room: u64, _name: u64) {
+    provide { std.Unsafe } {
+        std.ffi.MutPtr.from_raw<i32>(room).write_at(1, result)
+        std.ffi.MutPtr.from_raw<i32>(room).write_at(0, 1)
+    }
+}
+
+/// The mouse, while it's there. Windows looks at `about` and writes to `room`, so they stay until the end.
+pub struct Still { h: u64, about: u64, room: u64, told: bool
+    /// When we last looked, and how often in a row it should have been the other way.
+    looked: u64, turns: u64, failed: bool
+    /// Whether the viewer wants it, whether the driver is there, and what we last said about that.
+    wanted: bool, installed: bool, said: u8
+}
+
+pub fn Still.new() -> Still { Still { h: 0, about: 0, room: 0, told: true, looked: 0, turns: 0, failed: false, wanted: true, installed: false, said: 255 } }
+
+/// Ask Windows for the mouse. It appears a moment later.
+pub fn Still.show(mut m: Still) needs { Sys, Dev, std.Unsafe } fails { WinError } {
+    if m.h != 0 { return }
+    if m.about == 0 {
+        // SW_DEVICE_CREATE_INFO: its size, a name, the driver's name with two zeros, and more. 11: it can go at any
+        // time, installs quietly, and needs a driver.
+        m.about = Sys.calloc(9, 8)
+        m.room = Sys.calloc(2, 4)
+        let p = std.ffi.MutPtr.from_raw<u64>(m.about)
+        p.write_at(0, 72)
+        p.write_at(1, copy_wide("1"))
+        p.write_at(2, copy_wide("BloodRemoteMouse"))
+        std.ffi.MutPtr.from_raw<u32>(m.about).write_at(10, 11)
+        p.write_at(6, copy_wide("Blood Remote mouse (never moves)"))
+    }
+    std.ffi.MutPtr.from_raw<u64>(m.room).write(0)
+    m.told = false
+    let h: u64 = 0
+    hr(Dev.create(wide("BloodRemote"), wide("HTREE\\ROOT\\0"), m.about, 0, 0, Dev.made_fn(), m.room, mut h), "add our own mouse")?
+    m.h = h
+}
+
+/// The viewer's switch. It acts at once, and also has another go after a failure.
+pub fn Still.want(mut m: Still, yes: bool) {
+    if yes == m.wanted { return }
+    m.wanted = yes
+    m.looked = 0
+    m.turns = if yes { 1 } else { 0 }
+    m.failed = false
+}
+
+/// Take it away.
+pub fn Still.hide(mut m: Still) needs { Dev } {
+    if m.h != 0 { Dev.close(m.h) }
+    m.h = 0
+    m.turns = 0
+    m.failed = false
+}
+
+/// What Windows made of it, once. Before that, nothing.
+fn Still.result(mut m: Still) -> Option<i32> needs { std.Unsafe } {
+    let p = std.ffi.Ptr.from_raw<i32>(m.room)
+    if m.h == 0 || m.told || p.read_at(0) == 0 { return .None }
+    m.told = true
+    .Some(p.read_at(1))
+}
+
+/// What should change: true to show it, false to hide it. Only after the same answer twice, so that a mouse
+/// which is just starting up doesn't make ours come and go.
+fn Still.decide(mut m: Still, installed: bool, others: u64) -> Option<bool> {
+    let want = installed && m.wanted && others == 0
+    if want == (m.h != 0) { m.turns = 0; return .None }
+    // Nothing to wait for when the driver is being removed or the viewer turned it off
+    if !installed || !m.wanted { m.turns = 0; return .Some(false) }
+    m.turns += 1
+    if m.turns < 2 { return .None }
+    m.turns = 0
+    .Some(want)
+}
+
+test "our mouse comes when there is no other" {
+    let m = Still.new()
+    assert m.decide(false, 0) is .None && m.decide(true, 1) is .None
+    assert m.decide(true, 0) is .None
+    assert m.decide(true, 0) is .Some(on) && on
+    m.h = 5
+    assert m.decide(true, 0) is .None
+    assert m.decide(true, 1) is .None && m.decide(true, 0) is .None && m.decide(true, 1) is .None
+    assert m.decide(true, 1) is .Some(on) && !on
+    assert m.decide(false, 0) is .Some(on) && !on
+}
+
+test "the viewer's switch acts at once" {
+    let m = Still.new()
+    m.h = 5
+    m.want(false)
+    assert m.decide(true, 0) is .Some(on) && !on
+    m.h = 0
+    assert m.decide(true, 0) is .None && m.decide(true, 0) is .None
+    m.want(true)
+    assert m.decide(true, 0) is .Some(on) && on
+    m.want(false)
+    m.want(true)
+    assert m.decide(true, 1) is .None
+}
+
+/// How things are, if that changed since last time.
+pub fn Still.news(mut m: Still) -> Option<u8> {
+    let is = if !m.installed { remote.MOUSE_NONE } else if m.h != 0 && !m.failed { remote.MOUSE_SHOWN } else { remote.MOUSE_READY }
+    if is == m.said { return .None }
+    m.said = is
+    .Some(is)
+}
+
+test "the viewer hears about changes once" {
+    let m = Still.new()
+    assert m.news() is .Some(a) && a == remote.MOUSE_NONE && m.news() is .None
+    m.installed = true
+    assert m.news() is .Some(b) && b == remote.MOUSE_READY
+    m.h = 5
+    assert m.news() is .Some(c) && c == remote.MOUSE_SHOWN && m.news() is .None
+}
+
+/// While a viewer is connected: show our mouse if the driver is installed and no other mouse counts. Looks once a second.
+pub fn Still.step(mut m: Still) needs { Sys, Dev, Trace, std.sys.Fs, std.Unsafe } {
+    if now() < m.looked + 1000000 { return }
+    m.looked = now()
+    if m.result() is .Some(r) && r < 0 { log("Windows couldn't add our own mouse (code ${code_text(r.to_u32())})"); m.failed = true }
+    let installed = try { std.sys.Fs.exists(mouse_note(folder_of(exe_path()?)))? } catch { WinError { .. } | std.sys.IoError { .. } => false }
+    m.installed = installed
+    if m.failed && installed { return }
+    if !installed && m.h == 0 { return }
+    let others: u64 = 0
+    for name in mouse_names() { if is_real(name) && !is_ours(name) { others += 1 } }
+    if m.decide(installed, others) is .Some(on) {
+        if !on { m.hide(); log("Our own mouse is gone again"); return }
+        try { m.show()?; log("This PC has no mouse, so games see our own, which never moves") } catch {
+            WinError { step, code } => { log("Could not $step (code ${code_text(code)})"); m.failed = true }
+        }
+    }
+}

@@ -1,0 +1,162 @@
+/// Turns the viewer's events into Windows input, and makes sure that nothing stays pressed.
+namespace server
+
+/// A move to a place, measured across all screens. Remote programs that games work with do it this way.
+const MOVE: u32 = 0xC001
+
+/// A place across the main screen as one across all screens. `main` and `all` are sizes in pixels, `left` is
+/// where all screens begin. Windows rounds down, so this rounds up.
+fn across_all(place: u16, main: i64, left: i64, all: i64) -> u16 {
+    if main <= 0 || all <= 0 || (main == all && left == 0) { return place }
+    let pixel = place.to_i64() * main / 65536 - left
+    std.num.clamp((pixel * 65536 + all - 1) / all, 0, 65535).to_u16()
+}
+
+test "a place across all screens" {
+    assert across_all(1234, 1920, 0, 1920) == 1234 && across_all(1234, 0, 0, 0) == 1234
+    // A second screen of the same size, to the right and to the left
+    assert across_all(32768, 1920, 0, 3840) == 16384 && across_all(32768, 1920, -1920, 3840) == 49152
+    for x in [0i64, 1, 777, 1919] {
+        let place = ((x * 65536 + 1919) / 1920).to_u16()
+        assert across_all(place, 1920, -1280, 5760).to_i64() * 5760 / 65536 == x + 1280
+    }
+}
+
+fn move_there(at: u64, x: u16, y: u16) needs { Sys, std.Unsafe } {
+    mouse(at, across_all(x, Sys.metric(0).to_i64(), Sys.metric(76).to_i64(), Sys.metric(78).to_i64()), across_all(y, Sys.metric(1).to_i64(), Sys.metric(77).to_i64(), Sys.metric(79).to_i64()), 0, MOVE)
+}
+
+/// One INPUT record for the mouse. Places go from 0 to 65535 across the main screen, as Windows wants them.
+fn mouse(at: u64, x: u16, y: u16, data: u32, flags: u32) needs { std.Unsafe } {
+    let p = std.ffi.MutPtr.from_raw<u32>(at)
+    p.write_at(0, 0)
+    p.write_at(2, x.to_u32())
+    p.write_at(3, y.to_u32())
+    p.write_at(4, data)
+    p.write_at(5, flags)
+}
+
+/// One INPUT record for a key, by its place on the keyboard. The PC's own layout decides what it types.
+fn keyboard(at: u64, scan: u16, down: bool) needs { std.Unsafe } {
+    let up: u32 = if down { 0 } else { 2 }
+    let p = std.ffi.MutPtr.from_raw<u32>(at)
+    p.write_at(0, 1)
+    if scan == 0xE11D {
+        // Pause has no ordinary scan code, so it goes by name
+        p.write_at(2, 0x13)
+        p.write_at(3, up)
+        return
+    }
+    // The scan code is the upper half. 8 says so, 1 marks the extended keys.
+    p.write_at(2, (scan & 0xFF).to_u32() << 16)
+    p.write_at(3, 8 | up | (if scan >> 8 == 0xE0 { 1 } else { 0 }))
+}
+
+fn button_flags(button: u16, down: bool) -> (u32, u32) {
+    let first: [u32; 5] = [2, 8, 0x20, 0x80, 0x80]
+    let i = button.to_u64()
+    (if i == 3 { 1 } else if i == 4 { 2 } else { 0 }, if down { first[i] } else { first[i] * 2 })
+}
+
+/// Whether a place from 0 to 65535 is where the pointer already is, give or take `off` pixels.
+fn same_spot(place: u16, pixel: i64, size: i64, off: i64) -> bool {
+    let d = place.to_i64() * size / 65536 - pixel
+    size > 0 && d >= -off && d <= off
+}
+
+test "a click where the pointer already is" {
+    assert same_spot(32768, 960, 1920, 0) && same_spot(32768, 961, 1920, 1) && !same_spot(32768, 961, 1920, 0) && !same_spot(32768, 962, 1920, 1)
+    assert same_spot(65535, 1919, 1920, 0) && same_spot(0, 0, 1200, 0) && !same_spot(0, 5, 1200, 1) && !same_spot(0, 0, 0, 1)
+}
+
+/// Whether the pointer is at a place already. Small moves still count when nothing is clicked, so `off` is 0 then.
+fn is_there(x: u16, y: u16, off: i64) -> bool needs { Sys, std.Unsafe } {
+    let info = Sys.calloc(3, 8)
+    defer Sys.free(info)
+    std.ffi.MutPtr.from_raw<u32>(info).write_at(0, 24)
+    if Sys.cursor_info(info) == 0 { return false }
+    let at = std.ffi.Ptr.from_raw<i32>(info)
+    same_spot(x, at.read_at(4).to_i64(), Sys.metric(0).to_i64(), off) && same_spot(y, at.read_at(5).to_i64(), Sys.metric(1).to_i64(), off)
+}
+
+/// Do one event. `place` moves the pointer to where it happened first, unless it's there already. False if
+/// Windows refused, as it does when another desktop has taken over.
+/// A press always gets a move right before it, as Parsec does it. Letting go doesn't, because a game may take a
+/// move with the button down for a drag.
+pub fn act(e: remote.Event, place: bool) -> bool needs { Sys, std.Unsafe } {
+    let list = Sys.calloc(2, 40)
+    defer Sys.free(list)
+    let n: u32 = 0
+    if place && e.kind != remote.KEY && ((e.kind == remote.BUTTON && e.down) || !is_there(e.x, e.y, if e.kind == 0 { 0 } else { 1 })) {
+        move_there(list, e.x, e.y)
+        n = 1
+    }
+    let at = list + n.to_u64() * 40
+    if e.kind == remote.SHIFT {
+        // 1: by a distance
+        mouse(at, 0, 0, 0, 1)
+        let p = std.ffi.MutPtr.from_raw<i32>(at)
+        p.write_at(2, remote.from_bits(e.x).to_i32())
+        p.write_at(3, remote.from_bits(e.y).to_i32())
+        n += 1
+    }
+    if e.kind == remote.KEY { keyboard(at, e.code, e.down); n += 1 }
+    if e.kind == remote.BUTTON && e.code < 5 {
+        let (data, flags) = button_flags(e.code, e.down)
+        mouse(at, 0, 0, data, flags)
+        n += 1
+    }
+    if e.kind == remote.WHEEL {
+        // A signed number in 32 bits
+        let turn = if e.code >= 0x8000 { e.code.to_u32() | 0xFFFF0000 } else { e.code.to_u32() }
+        mouse(at, 0, 0, turn, if e.down { 0x1000 } else { 0x800 })
+        n += 1
+    }
+    n == 0 || Sys.send_input(n, list, 40) == n
+}
+
+test "buttons have their own flags" {
+    assert button_flags(0, true) == (0, 2) && button_flags(0, false) == (0, 4)
+    assert button_flags(1, false) == (0, 0x10) && button_flags(2, true) == (0, 0x20)
+    assert button_flags(4, true) == (2, 0x80) && button_flags(3, false) == (1, 0x100)
+}
+
+/// Release every key and button that Windows thinks is down. Harmless if none is.
+pub fn release_all() needs { Sys, std.Unsafe } {
+    let list = Sys.calloc(1, 40)
+    defer Sys.free(list)
+    for vk in 1..255i32 {
+        if Sys.key_state(vk) >= 0 { continue }
+        // 1 to 6 are mouse buttons, except 3
+        let button: u16 = if vk == 1 { 0 } else if vk == 2 { 1 } else if vk == 4 { 2 } else if vk == 5 { 3 } else if vk == 6 { 4 } else { 9 }
+        if button < 5 {
+            let (data, flags) = button_flags(button, false)
+            mouse(list, 0, 0, data, flags)
+        } else {
+            let p = std.ffi.MutPtr.from_raw<u32>(list)
+            p.write_at(0, 1)
+            p.write_at(2, vk.to_u32())
+            p.write_at(3, 2)
+            p.write_at(4, 0)
+            p.write_at(5, 0)
+        }
+        let _ = Sys.send_input(1, list, 40)
+    }
+}
+
+/// Whether the pointer shows. An app can hide it, for example during a film.
+pub fn pointer_shows() -> bool needs { Sys, std.Unsafe } {
+    let info = Sys.calloc(3, 8)
+    defer Sys.free(info)
+    std.ffi.MutPtr.from_raw<u32>(info).write_at(0, 24)
+    // 2 means hidden for lack of a mouse. The viewer has one, so that counts as showing.
+    Sys.cursor_info(info) == 0 || std.ffi.Ptr.from_raw<u32>(info).read_at(1) != 0
+}
+
+/// Move the mouse by nothing, which counts as someone being there.
+pub fn nudge() needs { Sys, std.Unsafe } {
+    let list = Sys.calloc(1, 40)
+    defer Sys.free(list)
+    mouse(list, 0, 0, 0, 1)
+    let _ = Sys.send_input(1, list, 40)
+}

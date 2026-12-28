@@ -1,0 +1,150 @@
+/// Pairing: the two computers swap public keys, and both show a code made from everything they swapped.
+/// If someone in between changed anything, the codes differ. The Mac commits to its random number before
+/// it sees the PC's, so nobody can search for numbers that happen to give a matching code: a wrong
+/// computer gets one try in a million, and only while someone is pairing.
+namespace remote
+
+/// PC to Mac: my key. Mac to PC: my key, name, and a commitment. PC to Mac: my number. Mac to PC: my number.
+pub const PAIR_ASK: u8 = 4
+pub const PAIR_KEY: u8 = 5
+pub const PAIR_NUMBER: u8 = 6
+pub const PAIR_ANSWER: u8 = 7
+const MAX_NAME: u64 = 100
+
+fn digest(label: str, parts: Vec<Vec<u8>>) -> [u8; 32] {
+    let b = std.bytes.Bytes.with_capacity(256)
+    for p in [std.bytes.of_str(VERSION), std.bytes.of_str(label)] { b.push_u32_le(p.len().to_u32()); b.push_bytes(p) }
+    // Lengths keep the parts apart
+    for p in parts { b.push_u32_le(p.len().to_u32()); b.push_bytes(p) }
+    std.crypto.sha256(b.view_of())
+}
+
+fn message(kind: u8, parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(200)
+    b.push_byte(kind)
+    for p in parts { b.push_bytes(p) }
+    b.into_vec()
+}
+
+fn code(pc: [u8; 32], mac: [u8; 32], pc_number: [u8; 32], mac_number: [u8; 32], name: str) -> str {
+    let d = digest("code", [pc.to_vec(), mac.to_vec(), pc_number.to_vec(), mac_number.to_vec(), std.bytes.of_str(name)])
+    let n = std.bytes.load_u64_le(d, 0) % 1000000
+    let digits = "${1000000 + n}"
+    "${digits[1..4]} ${digits[4..7]}"
+}
+
+/// A finished swap: the other side's key, the Mac's name, and the code to compare.
+pub struct Match { key: [u8; 32], name: str, code: str }
+
+/// The PC's side.
+pub struct PairPc { me: [u8; 32], number: [u8; 32], mac: Option<([u8; 32], [u8; 32], str)> }
+
+pub fn PairPc.new(secret: [u8; 32], number: [u8; 32]) -> PairPc { PairPc { me: std.crypto.x25519_public(secret), number, mac: .None } }
+
+/// What to send now. Repeat it until something new arrives.
+pub fn PairPc.message(p: PairPc) -> Vec<u8> {
+    if p.mac is .None { message(PAIR_ASK, [p.me.to_vec()]) } else { message(PAIR_NUMBER, [p.number.to_vec()]) }
+}
+
+pub fn PairPc.hear(mut p: PairPc, m: [u8]) -> Option<Match> {
+    if m.len > 65 && m[0] == PAIR_KEY && m.len <= 65 + MAX_NAME && p.mac is .None {
+        let .Some(name) = plain_name(m[65..m.len]) else { return .None }
+        p.mac = .Some((arr32(m[1..33]), arr32(m[33..65]), name))
+    }
+    if m.len == 33 && m[0] == PAIR_ANSWER && p.mac is .Some((key, promise, name)) {
+        let number = arr32(m[1..33])
+        if digest("promise", [p.me.to_vec(), key.to_vec(), number.to_vec(), std.bytes.of_str(name)]) != promise { return .None }
+        return .Some(Match { key, name: name.clone(), code: code(p.me, key, p.number, number, name) })
+    }
+    .None
+}
+
+/// The Mac's side. It deals with one PC only, the first that asks.
+pub struct PairMac { me: [u8; 32], number: [u8; 32], name: str, pc: Option<[u8; 32]>, pc_number: Option<[u8; 32]> }
+
+pub fn PairMac.new(secret: [u8; 32], number: [u8; 32], name: str) -> PairMac {
+    PairMac { me: std.crypto.x25519_public(secret), number, name: name.clone(), pc: .None, pc_number: .None }
+}
+
+/// The answer to a message, if it deserves one.
+pub fn PairMac.answer(mut p: PairMac, m: [u8]) -> Option<Vec<u8>> {
+    if m.len != 33 { return .None }
+    let body = arr32(m[1..33])
+    if m[0] == PAIR_ASK {
+        if p.pc is .None { p.pc = .Some(body) }
+        if p.pc != Option.Some(body) { return .None }
+        let name = std.bytes.of_str(p.name)
+        let promise = digest("promise", [body.to_vec(), p.me.to_vec(), p.number.to_vec(), name.clone()])
+        return .Some(message(PAIR_KEY, [p.me.to_vec(), promise.to_vec(), name]))
+    }
+    if m[0] == PAIR_NUMBER && p.pc is .Some(_) {
+        // Only the first number counts. Ours is no secret after that.
+        if p.pc_number is .None { p.pc_number = .Some(body) }
+        if p.pc_number != Option.Some(body) { return .None }
+        return .Some(message(PAIR_ANSWER, [p.number.to_vec()]))
+    }
+    .None
+}
+
+pub fn PairMac.done(p: PairMac) -> Option<Match> {
+    if p.pc is .Some(pc) && p.pc_number is .Some(n) { return .Some(Match { key: pc, name: p.name.clone(), code: code(pc, p.me, n, p.number, p.name) }) }
+    .None
+}
+
+/// A network name: letters, digits, dots and dashes only, since it ends up in files and on screens.
+pub fn plain_name(b: [u8]) -> Option<str> {
+    if b.len == 0 || b.len > MAX_NAME { return .None }
+    let s = ""
+    for c in b {
+        let fine = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46
+        if !fine { return .None }
+        s.push_byte(c)
+    }
+    .Some(s)
+}
+
+fn swap(mut pc: PairPc, mut mac: PairMac) -> Option<Match> {
+    let .Some(key) = mac.answer(pc.message()) else { return .None }
+    let _ = pc.hear(key)
+    let .Some(number) = mac.answer(pc.message()) else { return .None }
+    pc.hear(number)
+}
+
+test "both sides end up with the same code and each other's key" {
+    let (a, b) = (std.crypto.sha256([1]), std.crypto.sha256([2]))
+    let pc = PairPc.new(a, std.crypto.sha256([3]))
+    let mac = PairMac.new(b, std.crypto.sha256([4]), "my-mac.local")
+    let left = swap(mut pc, mut mac)
+    let right = mac.done()
+    assert left is .Some(l) && right is .Some(r) && l.code == r.code && l.code.len() == 7
+    if left is .Some(l) && right is .Some(r) {
+        assert l.key == std.crypto.x25519_public(b) && r.key == std.crypto.x25519_public(a) && l.name == "my-mac.local"
+    }
+    // Another PC can't cut in, nor can the number be changed afterwards
+    assert mac.answer(PairPc.new(std.crypto.sha256([9]), std.crypto.sha256([3])).message()) is .None
+    assert mac.answer(message(PAIR_NUMBER, [std.crypto.sha256([8]).to_vec()])) is .None
+}
+
+test "someone in between shows up as different codes, or as nothing" {
+    let pc = PairPc.new(std.crypto.sha256([1]), std.crypto.sha256([3]))
+    let mac = PairMac.new(std.crypto.sha256([2]), std.crypto.sha256([4]), "m.local")
+    let evil_mac = PairMac.new(std.crypto.sha256([66]), std.crypto.sha256([67]), "m.local")
+    let evil_pc = PairPc.new(std.crypto.sha256([66]), std.crypto.sha256([68]))
+    let left = swap(mut pc, mut evil_mac)
+    let _ = swap(mut evil_pc, mut mac)
+    assert left is .Some(l) && mac.done() is .Some(r) && l.code != r.code
+    // A number other than the promised one is refused
+    let pc2 = PairPc.new(std.crypto.sha256([1]), std.crypto.sha256([3]))
+    let mac2 = PairMac.new(std.crypto.sha256([2]), std.crypto.sha256([4]), "m.local")
+    if mac2.answer(pc2.message()) is .Some(k) { let _ = pc2.hear(k) }
+    assert pc2.hear(message(PAIR_ANSWER, [std.crypto.sha256([5]).to_vec()])) is .None
+}
+
+test "strange names and sizes are refused" {
+    assert plain_name(std.bytes.of_str("a b")) is .None && plain_name([]) is .None && plain_name([10]) is .None
+    let mac = PairMac.new(std.crypto.sha256([2]), std.crypto.sha256([4]), "m.local")
+    assert mac.answer([]) is .None && mac.answer([PAIR_ASK, 1]) is .None
+    assert mac.answer(message(PAIR_NUMBER, [std.crypto.sha256([8]).to_vec()])) is .None && mac.done() is .None
+    let pc = PairPc.new(std.crypto.sha256([1]), std.crypto.sha256([3]))
+    assert pc.hear([]) is .None && pc.hear(message(PAIR_ANSWER, [std.crypto.sha256([5]).to_vec()])) is .None
+}

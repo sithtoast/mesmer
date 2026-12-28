@@ -1,0 +1,341 @@
+/// The PC's sound on its way to the Mac: uncompressed stereo, in small pieces. Each message also has a copy of
+/// an earlier piece, so losing one or two in a row can't be heard.
+namespace remote
+
+/// PC to viewer: a piece of sound.
+pub const MSG_SOUND: u8 = 24
+/// Viewer to PC: whether to send sound, and whether to silence the PC's own speakers.
+pub const MSG_HEAR: u8 = 25
+
+pub const SOUND_RATE: u64 = 48000
+/// Moments of sound in a piece. 120 are 2.5 milliseconds.
+pub const PIECE_FRAMES: u64 = 120
+/// Two channels of 16 bits.
+pub const PIECE_BYTES: u64 = 480
+/// How far back the copy is from. The PC's sound comes in groups of four pieces.
+const BACK: u64 = 2
+
+@derive(Copy, Eq)
+pub struct Hear { on: bool, quiet: bool }
+
+pub fn Hear.pack(h: Hear) -> Vec<u8> { [MSG_HEAR, if h.on { 1 } else { 0 }, if h.quiet { 1 } else { 0 }] }
+
+pub fn unpack_hear(m: [u8]) -> Option<Hear> {
+    if m.len != 3 || m[0] != MSG_HEAR { return .None }
+    .Some(Hear { on: m[1] == 1, quiet: m[2] == 1 })
+}
+
+/// The PC's side.
+pub struct SoundOut { seq: u32, old: Vec<Vec<u8>> }
+
+pub fn SoundOut.new() -> SoundOut { SoundOut { seq: 0, old: [] } }
+
+/// The message for the next piece. `first` means that it was silent before. `copy` is whether there's room for a copy.
+pub fn SoundOut.pack(mut s: SoundOut, piece: [u8], first: bool, copy: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(6 + 2 * PIECE_BYTES)
+    b.push_byte(MSG_SOUND)
+    b.push_u32_le(s.seq)
+    b.push_byte(if first { 1 } else { 0 })
+    b.push_bytes(piece)
+    if copy && s.old.len() >= BACK { b.push_bytes(s.old[0]) }
+    s.seq += 1
+    s.old.push(piece.to_vec())
+    if s.old.len() > BACK { s.old = s.old[1..s.old.len()].to_vec() }
+    b.into_vec()
+}
+
+/// A piece in its place. Without `data` it was lost.
+pub struct SoundPiece { data: Option<Vec<u8>>, first: bool }
+
+/// The Mac's side: puts pieces in order. `held` are those that came too early, and `since` is from when.
+pub struct SoundJoin { started: bool, next: u32, newest: u32, held: Vec<(u32, bool, Vec<u8>)>, since: u64, lost: u64, saved: u64, came: u64 }
+
+pub fn SoundJoin.new() -> SoundJoin { SoundJoin { started: false, next: 0, newest: 0, held: [], since: 0, lost: 0, saved: 0, came: 0 } }
+
+fn SoundJoin.hold(mut j: SoundJoin, seq: u32, first: bool, data: [u8]) -> bool {
+    if seq < j.next { return false }
+    for (have, _, _) in j.held { if have == seq { return false } }
+    j.held.push((seq, first, data.to_vec()))
+    true
+}
+
+/// Take a message, and return the pieces that can be played now.
+pub fn SoundJoin.take(mut j: SoundJoin, m: [u8], now: u64) -> Vec<SoundPiece> {
+    if m[0] != MSG_SOUND || (m.len != 6 + PIECE_BYTES && m.len != 6 + 2 * PIECE_BYTES) { return [] }
+    let seq = std.bytes.load_u32_le(m, 1)
+    // The first one ever, or after a break in the connection
+    if !j.started || seq > j.next + 80 { j.started = true; j.next = seq; j.newest = seq; j.held = [] }
+    j.came += 1
+    let fresh = j.hold(seq, m[5] == 1, m[6..6 + PIECE_BYTES])
+    j.newest = std.num.max(j.newest, seq)
+    if m.len > 6 + PIECE_BYTES && seq.to_u64() >= BACK && j.hold(seq - BACK.to_u32(), false, m[6 + PIECE_BYTES..m.len]) { j.saved += 1 }
+    if fresh && j.since == 0 { j.since = now }
+    j.ready(now)
+}
+
+/// The pieces that can be played now. Call often, because a piece at the end may never come.
+pub fn SoundJoin.ready(mut j: SoundJoin, now: u64) -> Vec<SoundPiece> {
+    let out: Vec<SoundPiece> = []
+    while j.held.len() > 0 {
+        let at: Option<u64> = .None
+        for i in 0..j.held.len() { let (seq, _, _) = j.held[i]; if seq == j.next { at = .Some(i) } }
+        if at is .Some(i) {
+            let (_, first, data) = j.held.remove(i) ?? break
+            out.push(SoundPiece { data: .Some(data), first })
+            j.next += 1
+            j.since = now
+            continue
+        }
+        // Its copy should have come by now too. One more, in case two messages swapped places.
+        if j.newest.to_u64() <= j.next.to_u64() + BACK && now < j.since + 30000 { break }
+        out.push(SoundPiece { data: .None, first: false })
+        j.lost += 1
+        j.next += 1
+    }
+    if j.held.len() == 0 { j.since = 0 }
+    out
+}
+
+/// Decides how much sound to keep in reserve, and how fast to play to get there. The PC's and the Mac's sound
+/// clocks differ slightly, and sound arrives unevenly. Amounts are in moments of sound, times in microseconds.
+///
+/// `worst` is the longest wait for sound lately, and `before` that of the time before. `extra` is for when that
+/// wasn't enough.
+pub struct Tuner { last: u64, worst: u64, before: u64, since: u64, extra: u64, sum: f64, count: u64, step: f64 }
+
+/// Sound comes in groups of this many, 10 milliseconds apart.
+const GROUP: u64 = 480
+/// What to have left even after the longest wait.
+const SPARE: u64 = 240
+/// How long a wait counts.
+const REMEMBER: u64 = 20000000
+
+/// Starts careful, and gets quicker once the network has shown what it can do.
+pub fn Tuner.new() -> Tuner { Tuner { last: 0, worst: 0, before: 25000, since: 0, extra: 0, sum: 0.0, count: 0, step: 1.0 } }
+
+/// How much should be left when the next group arrives on time.
+pub fn Tuner.reserve(t: Tuner) -> u64 {
+    let wait = std.num.max(t.worst, t.before) * 48 / 1000
+    std.num.min((if wait > GROUP { wait - GROUP } else { 0 }) + SPARE + t.extra, 4800)
+}
+
+/// How much to have before starting.
+pub fn Tuner.start(t: Tuner) -> u64 { t.reserve() + GROUP + 120 }
+
+/// Sound has arrived.
+pub fn Tuner.arrived(mut t: Tuner, now: u64) {
+    if t.last > 0 && now > t.last && now < t.last + 300000 { t.worst = std.num.max(t.worst, now - t.last) }
+    t.last = now
+    if t.since == 0 { t.since = now }
+    if now > t.since + REMEMBER {
+        t.since = now
+        t.before = t.worst
+        t.worst = 0
+        t.extra = t.extra / 2
+    }
+}
+
+/// It ran out, so keep more from now on.
+pub fn Tuner.ran_out(mut t: Tuner) { t.extra = std.num.min(t.extra + SPARE, 1920); t.fresh() }
+
+/// Sound begins again, so what was measured just before doesn't count.
+pub fn Tuner.fresh(mut t: Tuner) { t.last = 0; t.sum = 0.0; t.count = 0; t.step = 1.0 }
+
+/// `level` is what's left before the next piece is added. Returns how much to take for each moment played.
+pub fn Tuner.piece(mut t: Tuner, level: u64) -> f64 {
+    t.sum += level.to_f64()
+    t.count += 1
+    // Every second. The four pieces of a group see 0 to 360 more than was left.
+    if t.count >= 400 {
+        let usual = t.sum / t.count.to_f64() - 180.0
+        // Make up for it in about 4 seconds. Up to 0.4 percent can't be heard.
+        t.step = 1.0 + std.num.clamp((usual - t.reserve().to_f64()) / 192000.0, 0.0 - 0.004, 0.004)
+        t.sum = 0.0
+        t.count = 0
+    }
+    t.step
+}
+
+/// Turns pieces into what the Mac plays, at a slightly different speed, and hides gaps. `h` are the last four
+/// moments of each channel, and `at` is where between the middle two we are.
+pub struct Stretch { h: [f64; 8], at: f64, last: Vec<u8>, gone: u64, join: bool, fix: (f64, f64) }
+
+pub fn Stretch.new() -> Stretch { Stretch { h: [0.0; 8], at: 0.0, last: Vec.zeroed_u8(PIECE_BYTES), gone: 0, join: false, fix: (0.0, 0.0) } }
+
+fn sample(b: [u8], i: u64) -> f64 {
+    let v = std.bytes.load_u16_le(b, i * 2).to_i64()
+    (if v >= 32768 { v - 65536 } else { v }).to_f64() / 32768.0
+}
+
+/// The curve through four points, between the middle two.
+fn curve(a: f64, b: f64, c: f64, d: f64, t: f64) -> f64 {
+    let c1 = (c - a) * 0.5
+    let c2 = a - b * 2.5 + c * 2.0 - d * 0.5
+    let c3 = (d - a) * 0.5 + (b - c) * 1.5
+    ((c3 * t + c2) * t + c1) * t + b
+}
+
+/// Something was left out, so make the next piece join smoothly.
+pub fn Stretch.skipped(mut s: Stretch) { s.join = true }
+
+/// What to play for a piece, left and right in turn. `step` is from the tuner.
+pub fn Stretch.piece(mut s: Stretch, p: SoundPiece, step: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if p.first { s.h = [0.0; 8]; s.gone = 0; s.join = false; s.at = 0.0 }
+    let (fade, less): (f64, f64) = if p.data is .None { (std.num.max(1.0 - s.gone.to_f64() * 0.25, 0.0), 0.25 / PIECE_FRAMES.to_f64()) } else { (1.0, 0.0) }
+    let (jl, jr): (f64, f64) = (0.0, 0.0)
+    if p.data is .Some(d) {
+        // Start from where the sound just was, and get back to the real one within a millisecond or so
+        if s.gone > 0 || s.join { jl = s.h[6] - sample(d, 0); jr = s.h[7] - sample(d, 1) }
+        s.last = d.clone()
+        s.gone = 0
+        s.join = false
+    }
+    let lost = p.data is .None
+    // A lost piece is the one before it played backwards, which starts where that one ended
+    if lost { s.gone += 1 }
+    for i in 0..PIECE_FRAMES {
+        let from = if lost && s.gone % 2 == 1 { PIECE_FRAMES - 1 - i } else { i }
+        let gain = std.num.max(fade - less * i.to_f64(), 0.0)
+        let ease = if i < 64 { 1.0 - i.to_f64() / 64.0 } else { 0.0 }
+        let l = sample(s.last, from * 2) * gain + jl * ease
+        let r = sample(s.last, from * 2 + 1) * gain + jr * ease
+        for j in 0..6u64 { s.h[j] = s.h[j + 2] }
+        s.h[6] = l
+        s.h[7] = r
+        while s.at < 1.0 {
+            for c in 0..2u64 { out.push(curve(s.h[c], s.h[2 + c], s.h[4 + c], s.h[6 + c], s.at)) }
+            s.at += step
+        }
+        s.at -= 1.0
+    }
+    out
+}
+
+/// A quiet tone, as pieces.
+fn tone(n: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for k in 0..n {
+        let b = std.bytes.Bytes.with_capacity(PIECE_BYTES)
+        for i in 0..PIECE_FRAMES {
+            let v = (std.f64.sin((k * PIECE_FRAMES + i).to_f64() * 0.0576) * 8000.0).to_i64()
+            let u = (if v < 0 { v + 65536 } else { v }).to_u16()
+            b.push_u16_le(u)
+            b.push_u16_le(u)
+        }
+        out.push(b.into_vec())
+    }
+    out
+}
+
+test "wishes about sound survive packing" {
+    for h in [Hear { on: true, quiet: false }, Hear { on: false, quiet: true }] { assert unpack_hear(h.pack()) is .Some(g) && g == h }
+    assert unpack_hear([MSG_HEAR, 1]) is .None
+}
+
+test "lost sound comes back from the copies" {
+    let t = tone(40)
+    let (o, j) = (SoundOut.new(), SoundJoin.new())
+    let got: Vec<Vec<u8>> = []
+    for i in 0..40u64 {
+        let m = o.pack(t[i], i == 0, true)
+        // Two in a row, and one alone
+        if i == 10 || i == 11 || i == 20 { continue }
+        for p in j.take(m, i * 2500) { if p.data is .Some(d) { got.push(d.clone()) } else { assert false } }
+    }
+    assert got == t && j.saved == 3 && j.lost == 0
+    // Three in a row are too many for one of them. Then sound goes on.
+    let (o2, j2) = (SoundOut.new(), SoundJoin.new())
+    let (played, gaps): (u64, u64) = (0, 0)
+    for i in 0..40u64 {
+        let m = o2.pack(t[i], false, true)
+        if i >= 10 && i < 13 { continue }
+        for p in j2.take(m, i * 2500) { played += 1; if p.data is .None { gaps += 1 } }
+    }
+    assert played == 40 && gaps == 1 && j2.lost == 1
+}
+
+test "swapped, doubled and late sound" {
+    let t = tone(8)
+    let o = SoundOut.new()
+    let all = [o.pack(p, false, false) for p in t]
+    let j = SoundJoin.new()
+    let got: Vec<Vec<u8>> = []
+    for i in [0u64, 2, 1, 1, 3, 5, 4, 0, 6] { for p in j.take(all[i], 1000) { if p.data is .Some(d) { got.push(d.clone()) } } }
+    assert got == t[0..7].to_vec()
+    // One before the last never comes, and nothing comes after
+    let k = SoundJoin.new()
+    assert k.take(all[0], 1000).len() == 1 && k.take(all[2], 2000).len() == 0 && k.ready(20000).len() == 0
+    assert k.ready(40000).len() == 2 && k.ready(50000).len() == 0
+    assert k.take([MSG_SOUND, 1, 2], 0).len() == 0
+}
+
+/// The largest jump between neighbors on the left.
+fn roughest(all: Vec<f64>) -> f64 {
+    let worst: f64 = 0.0
+    let i: u64 = 2
+    while i < all.len() { worst = std.num.max(worst, std.f64.abs(all[i] - all[i - 2])); i += 2 }
+    worst
+}
+
+test "a gap doesn't click, and speed changes what comes out" {
+    let t = tone(200)
+    let s = Stretch.new()
+    let all: Vec<f64> = []
+    for i in 0..200u64 {
+        // One lost, and later six in a row
+        let lost = i == 50 || (i >= 100 && i < 106)
+        for v in s.piece(SoundPiece { data: if lost { .None } else { .Some(t[i].clone()) }, first: i == 0 }, 1.0) { all.push(v) }
+    }
+    assert all.len() == 200 * PIECE_FRAMES * 2
+    // The tone itself moves by up to 0.014
+    assert roughest(all) < 0.022
+    let f = Stretch.new()
+    let n: u64 = 0
+    for p in t { n += f.piece(SoundPiece { data: .Some(p.clone()), first: false }, 1.004).len() / 2 }
+    assert n > 23890 && n < 23920
+}
+
+/// Play for `seconds` with clocks that differ by `drift`, on a network that delays each group by up to `jitter`
+/// moments. Returns how often it ran out in the last half, and the average level then.
+fn rehearse(seconds: u64, drift: f64, jitter: u64) -> (u64, u64) {
+    let t = Tuner.new()
+    let (level, dice, out, sum, seen): (f64, u64, u64, f64, u64) = (0.0, 5, 0, 0.0, 0)
+    let playing = false
+    let due: Vec<u64> = []
+    let made: f64 = 0.0
+    for tick in 0..seconds * 1000 {
+        let now = tick * 48
+        // The PC makes a group every 480 of its own moments
+        made += 48.0 * drift
+        if made >= 480.0 {
+            made -= 480.0
+            dice = (dice * 1103515245 + 12345) % 2147483648
+            let last = if due.len() > 0 { due[due.len() - 1] } else { 0 }
+            due.push(std.num.max(last, now + dice / 65536 % (jitter + 1)))
+        }
+        while due.len() > 0 && due[0] <= now {
+            let _ = due.remove(0) ?? break
+            t.arrived(tick * 1000 + 1)
+            for _ in 0..4u64 { let s = t.piece(level.to_u64()); level += 120.0 / s }
+        }
+        if !playing && level >= t.start().to_f64() { playing = true }
+        // The Mac takes 256 at a time
+        if playing && now / 256 != (now + 48) / 256 {
+            if level < 256.0 { playing = false; level = 0.0; t.ran_out(); if tick > seconds * 500 { out += 1 } } else { level -= 256.0 }
+        }
+        if tick > seconds * 500 { sum += level; seen += 1 }
+    }
+    (out, (sum / seen.to_f64()).to_u64())
+}
+
+test "sound neither runs out nor piles up" {
+    // Clocks that are 0.02 percent apart, either way
+    for drift in [0.9998f64, 1.0002f64, 1.0f64] {
+        let (out, level) = rehearse(120, drift, 0)
+        assert out == 0 && level < 1000
+        // A network that wobbles by up to 10 milliseconds
+        let (out2, level2) = rehearse(180, drift, 480)
+        assert out2 <= 1 && level2 < 1500
+    }
+}

@@ -1,0 +1,5 @@
+/// A mouse driver, and a stand-in for Windows to test it with.
+Workspace {
+    members: [".", "trial", "hold"]
+    toolchain: "0.0.22"
+}

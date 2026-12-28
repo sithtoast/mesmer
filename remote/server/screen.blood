@@ -1,0 +1,416 @@
+/// The part that sees the screen and presses keys. It runs as SYSTEM, because Windows allows nothing less
+/// on the sign-in page, and never touches the network.
+namespace server
+
+/// H.264 encoders in graphics cards tend to stop at 4096 pixels.
+pub const WIDEST: u32 = 4096
+
+@derive(Copy)
+pub struct Options { max_w: u32, max_h: u32, bitrate: u32, soft: bool }
+
+/// `desk` is the desktop we're on: "Default", or "Winlogon" for the sign-in page and admin prompts.
+struct Seat { pipe: Pipe, live: bool, need_key: bool, desk: str, desk_h: u64, checked: u64, shows: bool, screen_w: u32, pointed: bool, jumped: bool, win: bool
+    /// What the viewer asked for, whether the resolution is borrowed, when the viewer left, and if on purpose.
+    wish: remote.Wish, borrowed: bool, left_at: u64, closed: bool, clip: Clipboard, paster: Paster, sound: Sound, hear: remote.Hear, pad: Padder, still: Still
+    /// The share of the bitrate that the network can take, in thousandths. Whether the encoder refused to
+    /// change, and the resolution we last switched to.
+    share_now: u64, pause_until: u64, stiff: bool, using: (u32, u32)
+    /// What the viewer wants done with the windows, the zoom in use, whether the windows part knows how things
+    /// were, and the last request to gather them, if there has been one from this viewer.
+    view: remote.View, zoomed: u16, kept: bool, asked: bool, refused: u64, retry_at: u64, keeper: Keeper, gathered: Option<u8>
+}
+
+/// How often to send a picture again after motion stops.
+const REPEATS: u64 = 6
+
+/// How often to ask for a resolution that Windows refuses.
+const TRIES: u64 = 10
+
+const NO_WISH: remote.Wish = remote.Wish { w: 0, h: 0, share: false }
+
+/// The desktop that has the keyboard now, and its name. 0 while Windows is busy switching.
+fn input_desktop() -> (u64, str) needs { Sys } {
+    // 0x10000000: every right
+    let d = Sys.input_desktop(0, 0, 0x10000000)
+    if d == 0 { return (0, "") }
+    let buf: Vec<u16> = Vec.filled(64, 0u16)
+    if Sys.desktop_info(d, 2, mut buf, 128, 0) == 0 { let _ = Sys.close_desktop(d); return (0, "") }
+    let n: u64 = 0
+    while n < 64 && buf[n] != 0 { n += 1 }
+    (d, std.utf16.utf16_to_utf8_lossy(buf.view_of()[0..n]))
+}
+
+/// Move to the desktop that has the keyboard. True if that's a different one than before.
+fn Seat.follow(mut s: Seat) -> bool needs { Sys } fails { WinError } {
+    let (d, name) = input_desktop()
+    if d == 0 { return false }
+    if name == s.desk { let _ = Sys.close_desktop(d); return false }
+    if Sys.join_desktop(d) == 0 {
+        let code = Sys.last_error()
+        let _ = Sys.close_desktop(d)
+        fail WinError { step: "move to the $name desktop", code }
+    }
+    if s.desk_h != 0 { let _ = Sys.close_desktop(s.desk_h) }
+    s.desk_h = d
+    s.desk = name
+    true
+}
+
+/// Whether another desktop has taken over. Looks 20 times a second.
+fn Seat.moved(mut s: Seat) -> bool needs { Sys } {
+    if now() < s.checked + 50000 { return false }
+    s.checked = now()
+    let (d, name) = input_desktop()
+    if d == 0 { return false }
+    let _ = Sys.close_desktop(d)
+    name != s.desk
+}
+
+/// Windows ignores Windows+L from a program, so ask it to lock instead. True if that's what `e` was.
+fn Seat.locks(mut s: Seat, e: remote.Event) -> bool needs { Sys, std.sys.Fs, std.Unsafe } {
+    if e.kind != remote.KEY { return false }
+    if e.code == 0xE05B || e.code == 0xE05C { s.win = e.down }
+    // 0x26 is L
+    if !s.win || !e.down || e.code != 0x26 { return false }
+    s.win = false
+    // The Windows key would stay down behind the lock screen
+    release_all()
+    if Sys.lock() == 0 { log("Windows refused to lock (code ${code_text(Sys.last_error())})") }
+    true
+}
+
+/// Do what the viewer asks.
+fn Seat.listen(mut s: Seat) needs { Sys, Rights, Clip, std.sys.Fs, std.Unsafe } fails { WinError } {
+    for n in s.pipe.take() {
+        if n.kind == N_LIVE && n.body.len() == 1 {
+            s.live = n.body[0] == 1
+            s.closed = n.body[0] == 0
+            s.left_at = now()
+            // Until it says otherwise
+            if s.closed { s.pad.stop() } else if !s.live { s.pad.rest() }
+            if s.closed { s.wish = NO_WISH } else { s.wish.share = false }
+            // A new viewer starts with nothing of the last one's
+            let _ = s.clip.step(CLIP_OFF)
+            s.paster.stop()
+            s.hear = remote.Hear { on: false, quiet: false }
+            s.sound.stop()
+            // An older viewer has no switch for it
+            s.still.want(true)
+            s.need_key = true
+            s.share_now = 1000
+            s.pause_until = 0
+            s.gathered = .None
+            s.asked = false
+            s.refused = 0
+            s.retry_at = 0
+            s.pointed = false
+            s.win = false
+            release_all()
+            // While someone is watching, keep the PC and its screen on
+            let _ = Sys.keep_awake(if s.live { 0x80000003 } else { 0x80000000 })
+            // A mouse move of nothing wakes a sleeping screen
+            if s.live { nudge() }
+        }
+        if n.kind == N_NEED_KEY { s.need_key = true }
+        if n.kind == N_PAD && s.live { s.pad.tell(n.body) }
+        if n.kind == N_PAD_TEST && s.live { start_pad_test() }
+        if n.kind == N_MOUSE && n.body.len() == 1 { s.still.want(n.body[0] == 1) }
+        if n.kind == N_WISH && remote.unpack_wish(n.body) is .Some(w) {
+            // Another resolution means starting over
+            if w.w != s.wish.w || w.h != s.wish.h { s.jumped = true; s.refused = 0; s.retry_at = 0 }
+            s.wish = w
+            s.asked = true
+        }
+        if n.kind == N_VIEW && remote.unpack_view(n.body) is .Some(v) {
+            let on = v.fit && !s.view.fit
+            s.view = v
+            if s.gathered is .Some(g) && g != v.gather { s.keeper.tell(N_GATHER, []) }
+            s.gathered = .Some(v.gather)
+            // Turned on along the way
+            if on && s.kept { s.keeper.tell(N_FIT, []) }
+        }
+        if n.kind == N_HEAR && remote.unpack_hear(n.body) is .Some(h) { s.hear = h }
+        if n.kind == N_CLIP && s.live && s.wish.share { s.clip.put(n.body.clone()) }
+        if n.kind == N_OFFERED && s.live && s.wish.share { s.paster.put(n.body.clone()) }
+        if n.kind == N_READ { s.clip.ask(n.body) }
+        if n.kind == N_GOT || n.kind == N_NOGOT { s.paster.pass(n) }
+        if n.kind == N_SHARE && n.body.len() == 4 {
+            s.share_now = std.num.clamp(std.bytes.load_u16_le(n.body, 0).to_u64(), 10, 1000)
+            s.pause_until = now() + std.num.min(std.bytes.load_u16_le(n.body, 2).to_u64(), 200) * 1000
+        }
+        if n.kind == N_LOG { log(std.text.from_utf8_lossy(n.body)) }
+        if n.kind == N_EVENT && unpack_event(n.body) is .Some((e, place)) {
+            if s.locks(e) { continue }
+            // The sign-in page or an admin prompt may have come up a moment ago
+            if !act(e, place) && s.follow()? { s.jumped = true; let _ = act(e, place) }
+        }
+    }
+}
+
+fn Seat.point(mut s: Seat, mut screen: Screen) needs { Sys, std.Unsafe } {
+    if screen.shape is .Some(p) { s.pipe.send(N_SHAPE, p.pack()) }
+    screen.shape = .None
+    let shows = pointer_shows()
+    if s.pointed && shows == s.shows && s.screen_w == screen.from_w { return }
+    s.pointed = true
+    s.shows = shows
+    s.screen_w = screen.from_w
+    let b = std.bytes.Bytes.with_capacity(3)
+    b.push_byte(if shows { 1 } else { 0 })
+    b.push_u16_le(screen.from_w.to_u16())
+    s.pipe.send(N_POINTER, b.view_of())
+}
+
+/// Keep the clipboard, the sound and our own mouse going. Copied text is passed along, but never while the PC is locked or asks for permission.
+fn Seat.share(mut s: Seat) needs { Sys, Rights, Clip, Dev, Trace, std.sys.Fs, std.Unsafe } {
+    s.sound.step(s.hear)
+    s.still.step()
+    if s.still.news() is .Some(is) { s.pipe.send(N_MOUSE, [is]) }
+    let mode = if !s.live || !s.wish.share { CLIP_OFF } else if s.desk == "Default" { CLIP_ON } else { CLIP_WAIT }
+    if s.clip.step(mode) is .Some(t) { s.pipe.send(N_COPIED, t) }
+    for n in s.clip.news { s.pipe.send(n.kind, n.body) }
+    s.clip.news = []
+    for n in s.paster.step(mode) { if n.kind == N_GET || n.kind == N_QUIT { s.pipe.send(n.kind, n.body) } }
+}
+
+/// Before anything changes, have the windows part write down where windows are. Waits for that, but not for long.
+fn Seat.remember(mut s: Seat) needs { Sys, Rights, std.sys.Fs, std.Unsafe } {
+    if s.kept { return }
+    s.keeper.tell(N_KEEP, [])
+    s.kept = true
+    let until = now() + 1500000
+    while now() < until && s.keeper.process != 0 { if s.keeper.hear() { return }; Sys.sleep(5) }
+}
+
+/// Use the resolution that the viewer asked for, or the PC's own.
+fn Seat.resize(mut s: Seat) needs { Sys, Rights, std.sys.Fs, std.Unsafe } {
+    if s.wish.w == 0 || s.wish.h == 0 {
+        if s.borrowed {
+            own_mode()
+            s.borrowed = false
+            s.using = (0, 0)
+            // This puts back the zoom as well, so the one the viewer wants is set again below
+            if s.kept { s.keeper.tell(N_BACK, []); s.kept = false; s.zoomed = 0 }
+        }
+        s.zoom()
+        return
+    }
+    if now() < s.retry_at { s.zoom(); return }
+    s.remember()
+    try {
+        // Windows may not like the refresh rate, so every other time it can choose
+        let m = borrow_mode(s.wish.w.to_u32(), s.wish.h.to_u32(), s.refused % 2 == 1)?
+        s.borrowed = true
+        if s.refused > 0 { log("  that worked on try ${s.refused + 1}") }
+        s.refused = 0
+        s.retry_at = 0
+        if s.using != (m.w, m.h) {
+            let other = if m.w == s.wish.w.to_u32() && m.h == s.wish.h.to_u32() { "" } else { ", the closest to ${s.wish.w}x${s.wish.h}" }
+            log("Using ${m.w}x${m.h} while the viewer is connected$other")
+            s.using = (m.w, m.h)
+            // Windows forgets the zoom when the resolution changes
+            s.zoomed = 0
+            if s.view.fit { s.keeper.tell(N_FIT, []) }
+        }
+    } catch {
+        WinError { step, code } => {
+            s.refused += 1
+            log("Could not $step (code ${code_text(code)}), try ${s.refused} of $TRIES")
+            // Windows can refuse for a moment, such as while a screen wakes up. Quickly at first, then every 2 seconds.
+            s.retry_at = now() + (if s.refused < 4 { 300000 } else { 2000000 })
+            if s.refused >= TRIES {
+                log("Keeping the resolution")
+                s.refused = 0
+                s.retry_at = 0
+                s.wish = remote.Wish { w: 0, h: 0, share: s.wish.share }
+            }
+        }
+    }
+    s.zoom()
+}
+
+/// Use the zoom that the viewer asked for.
+fn Seat.zoom(mut s: Seat) needs { Sys, Rights, std.sys.Fs, std.Unsafe } {
+    // The viewer asks for a resolution at the same time, and that has to come first
+    if !s.asked || s.view.zoom == s.zoomed { return }
+    s.remember()
+    s.zoomed = s.view.zoom
+    s.tell_zoom(s.zoomed)
+    log(if s.zoomed == 0 { "Using the PC's own zoom again" } else { "Zoom ${s.zoomed}% while the viewer is connected" })
+    if s.view.fit { s.keeper.tell(N_FIT, []) }
+}
+
+fn Seat.tell_zoom(mut s: Seat, percent: u16) needs { Sys, Rights, std.sys.Fs, std.Unsafe } {
+    let b = std.bytes.Bytes.with_capacity(2)
+    b.push_u16_le(percent)
+    s.keeper.tell(N_ZOOM, b.view_of())
+}
+
+/// Everything as it was before the viewer came.
+fn Seat.give_back(mut s: Seat) needs { Sys, Rights, std.sys.Fs, std.Unsafe } {
+    if s.borrowed { own_mode() }
+    s.borrowed = false
+    s.using = (0, 0)
+    s.zoomed = 0
+    if s.kept { s.keeper.tell(N_BACK, []) }
+    s.kept = false
+}
+
+/// Stream until the viewer leaves, another desktop takes over, or something breaks.
+fn Seat.stream(mut s: Seat, mut o: Options, mut told: str) needs { Sys, Rights, Clip, Dev, Trace, std.sys.Fs, Media, Com, std.Unsafe } fails { WinError } {
+    // A resolution that was asked for is worth sending in full
+    let screen = open_screen(o.max_w, if s.borrowed { 2304 } else { o.max_h })?
+    defer screen.close()
+    let notes: Vec<str> = []
+    let share = s.share_now
+    let enc = open_encoder(screen, part_of(o.bitrate, share), o.soft, mut notes)?
+    defer enc.close()
+    if enc.too_big && screen.w > 1920 {
+        o.max_w = if screen.w > 3840 { 3840 } else if screen.w > 2560 { 2560 } else { 1920 }
+        log("The graphics card won't encode ${screen.w}x${screen.h}, so trying ${o.max_w} wide")
+        return
+    }
+    let about = "Screen ${screen.from_w}x${screen.from_h}, sending ${screen.w}x${screen.h} at up to ${o.bitrate / 1000000} Mbps, planned for ${screen.fps} frames per second, with ${enc.name}, from ${screen.card.name}"
+    if about != told {
+        log(about)
+        for n in notes { log("  $n") }
+        if !screen.first { log("  Windows won't let us go before games on the graphics card") }
+        for r in enc.refused { log("  this encoder has no setting for: $r") }
+        told = about
+    }
+    s.need_key = true
+    // Switching desktops can leave keys down that nobody holds
+    release_all()
+    let have = false
+    let last = Grab { drawn: 0, got: 0, converted: 0 }
+    // After motion stops, a few repeats sharpen the still picture
+    let repeats: u64 = 0
+    let sent_at: u64 = 0
+    let (counted, sent): (u64, u64) = (now(), 0)
+    loop {
+        s.listen()?
+        s.share()
+        let _ = s.keeper.hear()
+        if !s.live || s.pipe.broken || s.jumped || s.moved() { return }
+        if s.retry_at != 0 && now() >= s.retry_at { return }
+        s.zoom()
+        if s.share_now != share {
+            share = s.share_now
+            if !enc.speed(part_of(o.bitrate, share)) && !s.stiff { s.stiff = true; log("  this encoder can't change its bitrate while it runs") }
+        }
+        // Let the network's queue empty. Windows adds up what changes meanwhile.
+        if now() < s.pause_until { Sys.sleep(1); continue }
+        // Short waits, because keys and clicks shouldn't have to
+        let new = screen.grab(2)?
+        s.point(mut screen)
+        if now() >= counted + 1000000 {
+            s.pipe.send(N_PACE, remote.pack_pace(screen.drew, sent))
+            counted = now()
+            screen.drew = 0
+            sent = 0
+        }
+        if new is .Some(g) { last = g; have = true; repeats = REPEATS }
+        if !have { continue }
+        let t = now()
+        if new is .None {
+            // The first repeat waits longer. A game that is a little late shouldn't find the encoder busy.
+            if !s.need_key && (repeats == 0 || t < sent_at + (if repeats == REPEATS { 50000 } else { 16000 })) { continue }
+            repeats = std.num.max(repeats, 1) - 1
+            last = Grab { drawn: t, got: t, converted: t }
+        }
+        let key = s.need_key
+        s.need_key = false
+        let frames: Vec<Encoded> = []
+        try {
+            while !enc.free(mut frames)? { s.listen()?; enc.rest() }
+            enc.give(screen, last, key)?
+            while !enc.done(mut frames)? { s.listen()?; enc.rest() }
+        } catch {
+            WinError { step, code } => {
+                // A card encoder that never made a frame won't do better next time, except with a smaller one
+                if enc.hard && enc.made == 0 { if screen.w > 3840 { o.max_w = 3840 } else { o.soft = true } }
+                fail WinError { step, code }
+            }
+        }
+        let done = now()
+        sent_at = done
+        for f in frames {
+            let g = f.grab
+            let info = remote.FrameInfo {
+                id: 0, key: remote.has_settings(f.data), w: screen.w.to_u16(), h: screen.h.to_u16(), at: g.drawn,
+                capture: gap(g.drawn, g.got), convert: gap(g.got, g.converted), encode: gap(g.converted, done),
+            }
+            s.pipe.send(N_FRAME, pack_frame(info, f.data))
+            sent += 1
+        }
+    }
+}
+
+fn part_of(bitrate: u32, share: u64) -> u32 { (bitrate.to_u64() * share / 1000).to_u32() }
+
+fn gap(from: u64, to: u64) -> u32 { if to > from { (to - from).to_u32() } else { 0 } }
+
+/// Runs until the network part is gone. `name` is the pipe's.
+pub fn run_screen(name: str, mut o: Options) needs { Sys, Rights, std.sys.Fs, Media, Com, Clip, Dev, Trace, std.Unsafe } fails { WinError } {
+    // Read and write. The last flags let whoever is at the other end learn nothing of our rights.
+    let h = NO_HANDLE
+    for _ in 0..50 {
+        h = Sys.create_file(wide(name), 0xC0000000, 0, 0, 3, 0x00100000, 0)
+        if h != NO_HANDLE { break }
+        Sys.sleep(100)
+    }
+    if h == NO_HANDLE { fail WinError { step: "reach the network part", code: Sys.last_error() } }
+    let sounds = Sys.create_file(wide("$name-sound"), 0x40000000, 0, 0, 3, 0x00100000, 0)
+    if sounds == NO_HANDLE { log("No sound: could not reach the network part (code ${code_text(Sys.last_error())})") }
+    start_windows()?
+    let s = Seat { pipe: Pipe.new(h), live: false, need_key: true, desk: "", desk_h: 0, checked: 0, shows: true, screen_w: 0, pointed: false, jumped: false, win: false,
+        wish: NO_WISH, borrowed: false, left_at: 0, closed: true, clip: Clipboard.new(), paster: Paster.new(), sound: Sound.new(sounds), hear: remote.Hear { on: false, quiet: false }, pad: Padder.new(), still: Still.new(), share_now: 1000, pause_until: 0, stiff: false, using: (0, 0),
+        view: remote.View { zoom: 0, fit: false, gather: 0 }, zoomed: 0, kept: false, asked: false, refused: 0, retry_at: 0, keeper: Keeper.new(), gathered: .None }
+    defer release_all()
+    defer s.give_back()
+    defer s.sound.stop()
+    defer s.pad.stop()
+    defer s.still.hide()
+    let full = std.bytes.Bytes.with_capacity(4)
+    full.push_u32_le(o.bitrate)
+    s.pipe.send(N_FULL, full.view_of())
+    // The zoom from before a power cut or crash
+    if zoom_left_over() { s.tell_zoom(0) }
+    let problem = ""
+    let told = ""
+    while !s.pipe.broken {
+        let _ = s.follow()?
+        s.listen()?
+        // Without a viewer, leave the screen and the graphics card alone
+        if !s.live {
+            // After a lost connection the viewer may soon be back
+            if s.closed || now() > s.left_at + 10000000 { s.give_back(); s.pad.stop(); s.still.hide() }
+            let _ = s.keeper.hear()
+            s.sound.step(s.hear)
+            Sys.sleep(20)
+            continue
+        }
+        s.jumped = false
+        s.resize()
+        try { s.stream(mut o, mut told)?; problem = "" } catch {
+            // Windows takes the screen away whenever it switches desktops or resolution. Just start again.
+            WinError { code: 0x887a0026, .. } => Sys.sleep(5)
+            WinError { step, code } => {
+                let p = "Paused on the ${s.desk} desktop: $step (code ${code_text(code)})"
+                // The screen gets described again once it works, so the log shows that it went on
+                if p != problem { log(p); told = "" }
+                problem = p
+                for _ in 0..10 { s.listen()?; s.sound.step(s.hear); Sys.sleep(10) }
+            }
+        }
+    }
+    // 109 is the network part having gone first
+    if s.pipe.why != 0 { log("The screen part lost the network part (reason ${s.pipe.why})") }
+}
+
+pub fn start_windows() needs { Sys, Media } fails { WinError } {
+    // Real pixels, not ones scaled for old programs
+    let _ = Sys.dpi_aware(-4)
+    hr(Media.com_start(0, 0), "start COM")?
+    hr(Media.start(0x20070, 1), "start Windows' media system")?
+}

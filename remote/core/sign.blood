@@ -1,0 +1,218 @@
+/// Makes what Windows wants to see next to a driver: a certificate, and a signed list of the driver's files,
+/// called a catalog. Laid out exactly as Windows' own tools do it. The secret key isn't handled here: whoever
+/// calls this signs the parts in between.
+namespace remote
+
+/// One value in the notation that certificates use: a kind, a length, and the contents.
+fn der(kind: u8, parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let n: u64 = 0
+    for p in parts { n += p.len() }
+    let b = std.bytes.Bytes.with_capacity(n + 5)
+    b.push_byte(kind)
+    if n < 128 { b.push_byte(n.to_u8()) } else if n < 256 { b.push_byte(0x81); b.push_byte(n.to_u8()) } else { b.push_byte(0x82); b.push_byte((n >> 8).to_u8()); b.push_byte((n & 255).to_u8()) }
+    for p in parts { b.push_bytes(p) }
+    b.into_vec()
+}
+
+fn list(parts: Vec<Vec<u8>>) -> Vec<u8> { der(0x30, parts) }
+fn set(parts: Vec<Vec<u8>>) -> Vec<u8> { der(0x31, parts) }
+fn octets(b: [u8]) -> Vec<u8> { der(4, [b.to_vec()]) }
+fn small(n: u8) -> Vec<u8> { der(2, [[n]]) }
+fn nothing() -> Vec<u8> { [5, 0] }
+
+/// A whole number from its bytes, the largest first. A zero in front keeps it from looking negative.
+fn whole(b: [u8]) -> Vec<u8> { if b.len > 0 && b[0] >= 128 { der(2, [[0], b.to_vec()]) } else { der(2, [b.to_vec()]) } }
+
+/// Names of things, as numbers.
+fn named(s: str) -> Vec<u8> {
+    let n: Vec<u64> = []
+    for p in std.text.split(s, ".") { n.push(std.num.parse_u64(p) ?? 0) }
+    let out: Vec<u8> = [(n[0] * 40 + n[1]).to_u8()]
+    for i in 2..n.len() {
+        let v = n[i]
+        let part: Vec<u8> = [(v & 127).to_u8()]
+        while v >= 128 { v = v >> 7; part.push((v & 127).to_u8() | 128) }
+        for j in 0..part.len() { out.push(part[part.len() - 1 - j]) }
+    }
+    der(6, [out])
+}
+
+const SHA256: str = "2.16.840.1.101.3.4.2.1"
+const RSA: str = "1.2.840.113549.1.1.1"
+const RSA_SHA256: str = "1.2.840.113549.1.1.11"
+const CODE_SIGNING: str = "1.3.6.1.5.5.7.3.3"
+/// Microsoft's own begin with this.
+const MS: str = "1.3.6.1.4.1.311"
+
+fn way(name: str) -> Vec<u8> { list([named(name), nothing()]) }
+
+/// Text with two bytes a letter: the first one first, or last.
+fn doubled(s: str, last: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() { if last { out.push(s.byte(i)); out.push(0) } else { out.push(0); out.push(s.byte(i)) } }
+    out
+}
+
+/// Who a certificate is for. `serial` is a random number that tells it from others of the same name.
+pub struct Signer { name: str, serial: Vec<u8> }
+
+fn Signer.who(s: Signer) -> Vec<u8> { list([set([list([named("2.5.4.3"), der(12, [std.bytes.of_str(s.name)])])])]) }
+
+/// The part of a certificate that gets signed. `n` and `e` are the public key, and the days are like
+/// "261227000000Z". It's good for signing programs and drivers, and can't vouch for other certificates.
+pub fn Signer.claim(s: Signer, n: [u8], e: [u8], from: str, to: str) -> Vec<u8> {
+    let key = list([whole(n), whole(e)])
+    let extra: Vec<Vec<u8>> = [
+        list([named("2.5.29.15"), [1, 1, 255], octets([3, 2, 7, 128])]),
+        list([named("2.5.29.37"), octets(list([named(CODE_SIGNING)]))]),
+        list([named("2.5.29.19"), [1, 1, 255], octets([0x30, 0])]),
+        list([named("2.5.29.14"), octets(octets(std.crypto.sha1(key)))]),
+    ]
+    list([
+        der(0xA0, [small(2)]), whole(s.serial), way(RSA_SHA256), s.who(),
+        list([der(23, [std.bytes.of_str(from)]), der(23, [std.bytes.of_str(to)])]),
+        s.who(), list([way(RSA), der(3, [[0], key])]), der(0xA3, [list(extra)]),
+    ])
+}
+
+/// The finished certificate.
+pub fn certificate(claim: [u8], signature: [u8]) -> Vec<u8> { list([claim.to_vec(), way(RSA_SHA256), der(3, [[0], signature.to_vec()])]) }
+
+/// A file in the catalog. `program` is for programs and libraries, whose hashes leave some places out.
+pub struct Member { name: str, sha1: Vec<u8>, sha256: Vec<u8>, program: bool }
+
+/// The hashes of a file, as Windows takes them.
+pub fn member(name: str, data: [u8]) -> Member fails { BadPacket } {
+    let program = data.len > 2 && data[0] == 77 && data[1] == 90
+    let d = if program { without_marks(data)? } else { data.to_vec() }
+    Member { name: name.clone(), sha1: std.crypto.sha1(d).to_vec(), sha256: std.crypto.sha256(d).to_vec(), program }
+}
+
+/// A 64-bit program without its checksum and without the place that says where a signature is. Signing changes those.
+fn without_marks(d: [u8]) -> Vec<u8> fails { BadPacket } {
+    if d.len < 64 || d.len % 8 != 0 { fail BadPacket {} }
+    let at = std.bytes.load_u32_le(d, 60).to_u64() + 24
+    if at + 152 > d.len || std.bytes.load_u16_le(d, at) != 0x20B { fail BadPacket {} }
+    // Already signed
+    if std.bytes.load_u64_le(d, at + 144) != 0 { fail BadPacket {} }
+    let b = std.bytes.Bytes.with_capacity(d.len)
+    b.push_bytes(d[0..at + 64])
+    b.push_bytes(d[at + 68..at + 144])
+    b.push_bytes(d[at + 152..d.len])
+    b.into_vec()
+}
+
+fn Member.entry(m: Member, hash: [u8]) -> Vec<u8> {
+    let kind: Vec<u8> = if m.program { [0x80, 0] } else { [0x82, 0] }
+    let facts: Vec<Vec<u8>> = [
+        list([named("$MS.12.2.3"), set([kind])]),
+        list([named("$MS.12.2.1"), set([list([der(30, [doubled("FilePath", false)]), der(2, [[0x10, 1, 0, 1]]), octets(doubled("${m.name}\0", true))])])]),
+    ]
+    if hash.len == 32 {
+        let what = if m.program { list([named("$MS.2.1.15"), [0x30, 10, 3, 2, 5, 0xA0, 0xA0, 4, 0xA2, 2, 0x80, 0]]) } else { list([named("$MS.2.1.25"), [0xA2, 2, 0x80, 0]]) }
+        facts.push(list([named("$MS.2.1.4"), set([list([what, list([way(SHA256), octets(hash)])])])]))
+    }
+    list([octets(hash), set(facts)])
+}
+
+fn before(a: [u8], b: [u8]) -> bool {
+    for i in 0..std.num.min(a.len, b.len) { if a[i] != b[i] { return a[i] < b[i] } }
+    a.len < b.len
+}
+
+/// The list of files, without its kind and length. `id` is any random number of 16 bytes.
+pub fn catalog_list(files: Vec<Member>, id: [u8], time: str) -> Vec<u8> {
+    // In the order of their hashes, short and long ones mixed, because Windows searches the list that way
+    let sorted: Vec<(Vec<u8>, Vec<u8>)> = []
+    for f in files {
+        for h in [f.sha1.clone(), f.sha256.clone()] {
+            let at: u64 = 0
+            while at < sorted.len() && before(sorted[at].0, h) { at += 1 }
+            sorted.insert(at, (h.clone(), f.entry(h))) ?? ()
+        }
+    }
+    let entries: Vec<Vec<u8>> = []
+    for (_, e) in sorted { entries.push(e.clone()) }
+    let b = std.bytes.Bytes.with_capacity(1000)
+    for p in [list([named("$MS.12.1.1")]), octets(id), der(23, [std.bytes.of_str(time)]), way("$MS.12.1.3"), list(entries)] { b.push_bytes(p) }
+    b.into_vec()
+}
+
+/// What is signed in a catalog: facts about the list, with its hash.
+fn facts_about(files: [u8]) -> Vec<Vec<u8>> {
+    [
+        list([named("1.2.840.113549.1.9.3"), set([named("$MS.10.1")])]),
+        list([named("$MS.2.1.12"), set([list([[0xA0, 2, 0x80, 0], [0xA1, 2, 0x80, 0]])])]),
+        list([named("$MS.2.1.11"), set([list([named("$MS.2.1.21")])])]),
+        list([named("1.2.840.113549.1.9.4"), set([octets(std.crypto.sha256(files))])]),
+    ]
+}
+
+/// The bytes to sign for a list of files.
+pub fn catalog_claim(files: [u8]) -> Vec<u8> { set(facts_about(files)) }
+
+/// The finished catalog.
+pub fn catalog(s: Signer, files: [u8], cert: [u8], signature: [u8]) -> Vec<u8> {
+    let signed = list([small(1), list([s.who(), whole(s.serial)]), way(SHA256), der(0xA0, facts_about(files)), way(RSA), octets(signature)])
+    list([named("1.2.840.113549.1.7.2"), der(0xA0, [list([
+        small(1), set([way(SHA256)]),
+        list([named("$MS.10.1"), der(0xA0, [list([files.to_vec()])])]),
+        der(0xA0, [cert.to_vec()]), set([signed]),
+    ])])])
+}
+
+test "values in certificates" {
+    assert named("1.2.840.113549.1.1.1") == [6, 9, 0x2A, 0x86, 0x48, 0x86, 0xF7, 13, 1, 1, 1]
+    assert whole([0x80]) == [2, 2, 0, 0x80] && whole([0x7F]) == [2, 1, 0x7F]
+    let long = octets(Vec.filled(300, 7u8))
+    assert long.len() == 304 && long[1] == 0x82 && long[2] == 1 && long[3] == 44
+    assert octets(Vec.filled(200, 7u8))[1] == 0x81
+}
+
+// Windows' New-FileCatalog and Set-AuthenticodeSignature made one like this. Its key and signatures are replaced
+// with made-up ones here, and the hash is of the whole file after that.
+test "the same catalog as Windows makes" {
+    try {
+        let files: Vec<Member> = [
+            Member { name: "BloodMouse.inf", sha1: unhex("939E182901F14A96F3D9FAD7EA8823A6F6B80873")?, sha256: unhex("FFF8BF21513D5F6B39ED162EA4FAE838C56DD21C92F78B0C23E8C2B276D131BD")?, program: false },
+            Member { name: "BloodMouse.dll", sha1: unhex("2414B36E747220356AEEB76A5C8B1EE2D5A8C5CE")?, sha256: unhex("9A0EB3D9F4B5733A4AFD014E539E6BFF4E785FAB25B25A086650A0552B3FF46B")?, program: true },
+        ]
+        let l = catalog_list(files, unhex("C6C9F0DE43B5B24DAD40DB58B12BDD60")?, "261227191202Z")
+        assert hex(std.crypto.sha256(l)) == "b83d354b55433a26eff47e20bd8f16188c36ecc86f5e6a37a0548fc932d38c02"
+        let s = Signer { name: "Blood Remote reference", serial: unhex("663E24CF76A5059346A73412F0B7FCC0")? }
+        let claim = s.claim(Vec.filled(256, 0xC1u8), [1, 0, 1], "261227190202Z", "271227192202Z")
+        let cert = certificate(claim, Vec.filled(256, 0xC2u8))
+        let whole_file = catalog(s, l, cert, Vec.filled(256, 0xC3u8))
+        assert whole_file.len() == 2113
+        assert hex(std.crypto.sha256(whole_file)) == "257686e32d3031e2d5dea93c1475554337776d8613cd16f275e786d60de73dd9"
+    } catch { BadPacket {} => assert false }
+}
+
+// Another one that Windows made, where a long hash comes before a short one
+test "the files in a catalog are in Windows' order" {
+    try {
+        let files: Vec<Member> = [
+            Member { name: "BloodMouse.dll", sha1: unhex("78EBBC2B3D8B4C5EC83E6C84FB66EC57A0EC04D4")?, sha256: unhex("B10722089BD344024B316AC0419D915B08B588F65F286EBB04064E8AA7620AFA")?, program: true },
+            Member { name: "BloodMouse.inf", sha1: unhex("FB6F3FA2C91B3CE76189C19258CAD5448AB55DDC")?, sha256: unhex("B9AAA409159B78202F974432B2DEDADA480F375B9C7F859283DCF5E51317A650")?, program: false },
+        ]
+        let l = catalog_list(files, unhex("99E9577B0D04E544BA00D5DD28A7C00F")?, "261227191835Z")
+        assert hex(std.crypto.sha256(l)) == "e275456817277b3e2f25182c10cde3f1de33b2235b905c65a5ee1bc0a55abb5c"
+    } catch { BadPacket {} => assert false }
+}
+
+test "a program's hash leaves out what signing changes" {
+    try {
+        let d: Vec<u8> = Vec.filled(512, 1u8)
+        for (i, v) in [(0u64, 77u8), (1, 90), (60, 64), (61, 0), (62, 0), (63, 0), (88, 0x0B), (89, 2)] { d[i] = v }
+        for i in 232..240u64 { d[i] = 0 }
+        let a = member("x.dll", d)?
+        assert a.program
+        d[152] = 9
+        assert member("x.dll", d)?.sha256 == a.sha256
+        d[156] = 9
+        assert member("x.dll", d)?.sha256 != a.sha256
+        assert !member("x.inf", [65, 66])?.program
+        d[232] = 1
+        assert (try { let _ = member("x.dll", d)?; false } catch { BadPacket {} => true })
+    } catch { BadPacket {} => assert false }
+}

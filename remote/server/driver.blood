@@ -1,0 +1,316 @@
+/// `server mouse on` and `off`: installs and removes the driver for our own mouse, see still.blood. The driver isn't
+/// signed by Microsoft, so Windows has to be told to trust a certificate. That certificate is made here, and its
+/// secret key only ever exists in this program's memory: it signs one list of files and is gone. If any step
+/// fails, everything is undone.
+namespace server
+
+/// The certificate's name, and how we find it again.
+const CERT: str = "Blood Remote mouse driver"
+
+/// Windows' own instructions for installing the driver. NTARCH becomes the kind of processor.
+const INF: str = r#"; A mouse that never moves, for Blood Remote. The driver runs outside the kernel, in a process of its own.
+[Version]
+Signature = "$WINDOWS NT$"
+Class = HIDClass
+ClassGuid = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider = %Maker%
+DriverVer = 12/27/2026,0.1.0.0
+CatalogFile = BloodMouse.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+BloodMouse.dll = 1
+
+[Manufacturer]
+%Maker% = Mouse, NTARCH.10.0...22000
+
+[Mouse.NTARCH.10.0...22000]
+%Name% = BloodMouse, BloodRemoteMouse
+
+[BloodMouse.NT]
+CopyFiles = Files
+Include = MsHidUmdf.inf, WUDFRD.inf
+Needs = MsHidUmdf.NT, WUDFRD_LowerFilter.NT
+
+[BloodMouse.NT.hw]
+Include = MsHidUmdf.inf, WUDFRD.inf
+Needs = MsHidUmdf.NT.hw, WUDFRD_LowerFilter.NT.hw
+
+[BloodMouse.NT.Services]
+Include = MsHidUmdf.inf, WUDFRD.inf
+Needs = MsHidUmdf.NT.Services, WUDFRD_LowerFilter.NT.Services
+
+[BloodMouse.NT.Filters]
+Include = WUDFRD.inf
+Needs = WUDFRD_LowerFilter.NT.Filters
+
+[BloodMouse.NT.Wdf]
+UmdfService = BloodMouse, BloodMouse_Install
+UmdfServiceOrder = BloodMouse
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+UmdfFileObjectPolicy = AllowNullAndUnknownFileObjects
+UmdfMethodNeitherAction = Copy
+UmdfFsContextUsePolicy = CanUseFsContext2
+UmdfHostProcessSharing = ProcessSharingDisabled
+
+[BloodMouse_Install]
+UmdfLibraryVersion = 2.15.0
+ServiceBinary = "%13%\BloodMouse.dll"
+
+[Files]
+BloodMouse.dll
+
+[Strings]
+Maker = "Blood Remote"
+Disk = "Blood Remote mouse"
+Name = "Blood Remote mouse (never moves)"
+"#
+
+fn inf_for(arch: str) -> str { std.text.replace(std.text.replace(INF, "NTARCH", "NT$arch"), "\n", "\r\n") }
+
+/// Whether one of Windows' copies of such instructions is ours.
+fn is_our_inf(text: [u8]) -> bool {
+    let t = std.text.from_utf8_lossy(text)
+    std.text.contains(t, "BloodRemoteMouse") && std.text.contains(t, "Maker = \"Blood Remote\"")
+}
+
+test "the driver's instructions" {
+    let t = inf_for("amd64")
+    assert std.text.contains(t, "[Mouse.NTamd64.10.0...22000]\r\n") && !std.text.contains(t, "NTARCH")
+    assert std.text.contains(t, "Signature = \"$$WINDOWS NT$$\"\r\n")
+    assert is_our_inf(std.bytes.of_str(t)) && !is_our_inf(std.bytes.of_str("[Version]\r\nProvider = \"Someone\""))
+}
+
+/// Good from the end of last year on, for ten years.
+fn days(year: u16) -> (str, str) { ("${two((year - 1) % 100)}1231000000Z", "${two((year + 9) % 100)}1231000000Z") }
+
+test "how long the certificate is good" { let (a, b) = days(2026); assert a == "251231000000Z" && b == "351231000000Z" }
+
+/// The files that Windows wants to see: the certificate, and the signed catalog for `files`.
+fn sign_files(files: Vec<remote.Member>) -> (Vec<u8>, Vec<u8>) needs { std.sys.Random, Sys, Dev, std.Unsafe } fails { WinError } {
+    let step = "make a certificate"
+    let a: u64 = 0
+    hr(Dev.algorithm(mut a, wide("RSA"), 0, 0), step)?
+    defer { let _ = Dev.close_algorithm(a, 0) }
+    let key: u64 = 0
+    hr(Dev.new_key(a, mut key, 2048, 0), step)?
+    // This also wipes it
+    defer { let _ = Dev.destroy_key(key) }
+    hr(Dev.finish_key(key, 0), step)?
+    // Six numbers, and then the short and the long part of the public key
+    let public: Vec<u8> = Vec.filled(600, 0u8)
+    let n: u32 = 0
+    hr(Dev.public(key, 0, wide("RSAPUBLICBLOB"), mut public, 600, mut n, 0), step)?
+    let short = std.bytes.load_u32_le(public, 8).to_u64()
+    let long = std.bytes.load_u32_le(public, 12).to_u64()
+    if long != 256 || 24 + short + long != n.to_u64() { fail WinError { step, code: 0 } }
+    let numbers = std.sys.Random.bytes(32) ?? fail WinError { step: "get random numbers", code: 0 }
+    let serial = numbers[0..16].to_vec()
+    // Never zero in front, nor negative
+    serial[0] = (serial[0] & 63) | 64
+    let s = remote.Signer { name: CERT.clone(), serial }
+    let t: Vec<u16> = Vec.filled(8, 0u16)
+    Dev.utc(mut t)
+    let (from, to) = days(t[0])
+    let claim = s.claim(public[24 + short..24 + short + long], public[24..24 + short], from, to)
+    let cert = remote.certificate(claim, sign_with(key, claim)?)
+    let list = remote.catalog_list(files, numbers[16..32], "${two(t[0] % 100)}${two(t[1])}${two(t[3])}${two(t[4])}${two(t[5])}${two(t[6])}Z")
+    let catalog = remote.catalog(s, list, cert, sign_with(key, remote.catalog_claim(list))?)
+    (cert, catalog)
+}
+
+fn sign_with(key: u64, data: [u8]) -> Vec<u8> needs { Sys, Dev, std.Unsafe } fails { WinError } {
+    let name = copy_wide("SHA256")
+    defer Sys.free(name)
+    let how = Sys.calloc(1, 8)
+    defer Sys.free(how)
+    std.ffi.MutPtr.from_raw<u64>(how).write(name)
+    let out: Vec<u8> = Vec.filled(256, 0u8)
+    let n: u32 = 0
+    // 2: the kind of padding that certificates use
+    hr(Dev.sign(key, how, std.crypto.sha256(data), 32, mut out, 256, mut n, 2), "sign the driver")?
+    if n != 256 { fail WinError { step: "sign the driver", code: 0 } }
+    out
+}
+
+/// One of this PC's lists of certificates.
+fn cert_store(name: str) -> u64 needs { Sys, Dev } fails { WinError } {
+    // 10: by name. 0x20000: the whole PC's
+    let s = Dev.store(10, 0, 0, 0x20000, wide(name))
+    if s == 0 { fail WinError { step: "open the PC's certificates", code: Sys.last_error() } }
+    s
+}
+
+fn trust(cert: [u8]) needs { Sys, Dev } fails { WinError } {
+    for name in ["Root", "TrustedPublisher"] {
+        let s = cert_store(name)?
+        defer { let _ = Dev.close_store(s, 0) }
+        // 1: only if it's new
+        yes(Dev.trust(s, 0x10001, cert, cert.len.to_u32(), 1, 0), "have Windows trust the certificate")?
+    }
+}
+
+/// How many certificates of ours there are, after removing them if asked. Only ones that we made for ourselves.
+fn our_certs(remove: bool) -> u64 needs { Sys, Dev } {
+    let left: u64 = 0
+    for name in ["Root", "TrustedPublisher", "CA", "My"] {
+        let s = cert_store(name) ?? { left += 1; continue }
+        defer { let _ = Dev.close_store(s, 0) }
+        let c = Dev.next_cert(s, 0)
+        // Removing one ends the walk through the list, so start over. That can't go on forever.
+        let removed: u64 = 0
+        while c != 0 {
+            // 4: the plain name. 1: whoever vouches for it
+            if cert_name(c, 0) != CERT || cert_name(c, 1) != CERT { c = Dev.next_cert(s, c); continue }
+            if !remove || removed >= 20 { left += 1; c = Dev.next_cert(s, c); continue }
+            removed += 1
+            // This frees it too
+            if Dev.forget(c) == 0 { left += 1; break }
+            c = Dev.next_cert(s, 0)
+        }
+    }
+    left
+}
+
+fn cert_name(c: u64, whose: u32) -> str needs { Dev } {
+    let buf: Vec<u16> = Vec.filled(200, 0u16)
+    let n = Dev.cert_name(c, 4, whose, 0, mut buf, 200).to_u64()
+    if n <= 1 { "" } else { std.utf16.utf16_to_utf8_lossy(buf.view_of()[0..n - 1]) }
+}
+
+/// How many devices of ours there are now, or that Windows remembers, after removing them if asked. The mouse goes
+/// before what it hangs on.
+fn our_devices(remembered: bool, remove: bool) -> u64 needs { Sys, Dev, std.Unsafe } {
+    let left: u64 = 0
+    let d = Sys.calloc(4, 8)
+    defer Sys.free(d)
+    for maker in ["HID", "SWD"] {
+        // 4: of every kind. 2: only those that are there
+        let set = Dev.devices(0, wide(maker), 0, if remembered { 4 } else { 6 })
+        if set == NO_HANDLE { continue }
+        defer { let _ = Dev.end_devices(set) }
+        let i: u32 = 0
+        loop {
+            std.ffi.MutPtr.from_raw<u32>(d).write(32)
+            if Dev.device(set, i, d) == 0 { break }
+            i += 1
+            let buf: Vec<u16> = Vec.filled(400, 0u16)
+            if Dev.device_name(set, d, mut buf, 400, 0) == 0 { continue }
+            let end: u64 = 0
+            while end < 400 && buf[end] != 0 { end += 1 }
+            let name = std.text.ascii_lower_str(std.utf16.utf16_to_utf8_lossy(buf.view_of()[0..end]))
+            if !std.text.starts_with(name, "${std.text.ascii_lower_str(maker)}\\bloodremote\\") { continue }
+            let restart: i32 = 0
+            if !remove || Dev.remove_device(0, set, d, 0, mut restart) == 0 { left += 1 }
+        }
+    }
+    left
+}
+
+/// The names under which Windows keeps our driver, such as oem12.inf.
+fn our_drivers() -> Vec<str> needs { std.sys.Fs, Sys } {
+    let out: Vec<str> = []
+    let buf: Vec<u16> = Vec.filled(300, 0u16)
+    let n = Sys.windows_folder(mut buf, 300).to_u64()
+    if n == 0 || n >= 300 { return out }
+    let folder = std.utf16.utf16_to_utf8_lossy(buf.view_of()[0..n])
+    for i in 0..2000u64 {
+        let file = "$folder\\INF\\oem$i.inf"
+        if !(std.sys.Fs.exists(file) ?? false) { continue }
+        if is_our_inf(std.sys.Fs.read(file) ?? []) { out.push("oem$i.inf") }
+    }
+    out
+}
+
+/// Take away everything that `mouse on` added, or the test before it. Says what's left, if anything.
+fn undo() -> str needs { std.sys.Fs, Sys, Media, Dev, std.Unsafe } fails { WinError } {
+    let folder = home()?
+    std.sys.Fs.remove(mouse_note(folder)) ?? ()
+    // The server looks for that note once a second
+    for _ in 0..50 { if our_devices(false, false) == 0 { break }; Sys.sleep(100) }
+    let _ = our_devices(true, true)
+    // 1: even if Windows still remembers a device with it
+    for d in our_drivers() { let _ = Dev.remove_driver(wide(d), 1, 0) }
+    let _ = our_certs(true)
+    for f in PARTS { std.sys.Fs.remove("$folder\\mouse\\$f") ?? () }
+    let (devices, drivers, certs) = (our_devices(true, false), our_drivers().len(), our_certs(false))
+    if devices + drivers + certs == 0 { "" } else { "$devices devices, $drivers drivers and $certs certificates" }
+}
+
+const PARTS: [str; 3] = ["BloodMouse.dll", "BloodMouse.inf", "BloodMouse.cat"]
+
+fn build(folder: str, dll: Vec<u8>, arch: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, Sys, Dev, std.Unsafe } fails { WinError, std.sys.IoError, remote.BadPacket } {
+    let inf = std.bytes.of_str(inf_for(arch))
+    // In Program Files, so that no ordinary program can swap the files before they're installed
+    let _ = Sys.make_folder(wide("$folder\\mouse"), 0)
+    let files: Vec<remote.Member> = [remote.member(PARTS[0], dll)?, remote.member(PARTS[1], inf)?]
+    let (cert, catalog) = sign_files(files)?
+    say("Signed. The certificate's secret key is gone.")
+    std.sys.Fs.write("$folder\\mouse\\${PARTS[0]}", dll)?
+    std.sys.Fs.write("$folder\\mouse\\${PARTS[1]}", inf)?
+    std.sys.Fs.write("$folder\\mouse\\${PARTS[2]}", catalog)?
+    trust(cert)?
+    let name: Vec<u16> = Vec.filled(300, 0u16)
+    // 1: the files are in the same folder
+    yes(Dev.add_driver(wide("$folder\\mouse\\${PARTS[1]}"), 0, 1, 0, mut name, 300, 0, 0), "install the driver")?
+}
+
+/// Show the mouse for a moment, to see whether games would count it.
+fn try_mouse() needs { Sys, Dev, Trace, std.Unsafe } fails { WinError } {
+    let m = Still.new()
+    m.show()?
+    defer m.hide()
+    for _ in 0..60 {
+        for name in mouse_names() { if is_ours(name) { return } }
+        if m.result() is .Some(r) { hr(r, "add the mouse")? }
+        Sys.sleep(250)
+    }
+    fail WinError { step: "see the mouse. The driver needs Windows 11", code: 0 }
+}
+
+/// Install the driver, after checking that it works here.
+pub fn mouse_on() needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, Sys, Svc, Media, Dev, Trace, std.Unsafe } fails { WinError, std.sys.IoError, remote.BadPacket } {
+    // Only to check for an administrator
+    let _ = Svc.close(manager()?)
+    if installed_text() != "the same as this one" { say("First run  server.exe install  with this version."); return }
+    let (its, own): (u16, u16) = (0, 0)
+    yes(Dev.machine(Sys.this_process(), mut its, mut own), "ask for the kind of processor")?
+    let arm = own == 0xAA64
+    let file = "${folder_of(exe_path()?)}\\${if arm { "mouse-arm64.dll" } else { "mouse.dll" }}"
+    if !std.sys.Fs.exists(file)? { say("$file is missing. ${if arm { "There's no driver for Windows on ARM." } else { "Keep it next to server.exe." }}"); return }
+    let dll = std.sys.Fs.read(file)?
+    let old = undo()?
+    if old != "" { say("From an earlier try, Windows still has $old of ours. Restart the PC and try again."); return }
+    let folder = home()?
+    try {
+        build(folder, dll, if arm { "arm64" } else { "amd64" })?
+        say("Windows accepted the driver.")
+        try_mouse()?
+        std.sys.write_text(mouse_note(folder), "The driver for Blood Remote's own mouse is installed. To remove it: server.exe mouse off\n")?
+        for f in PARTS { std.sys.Fs.remove("$folder\\mouse\\$f") ?? () }
+        say("It works. While you're connected and the PC has no other mouse, games see this one.")
+        say("Windows now trusts the certificate \"$CERT\". To undo all of it:  server.exe mouse off")
+    } catch {
+        WinError { step, code } => { say("It didn't work: could not $step (code ${code_text(code)})."); undone()? }
+        std.sys.IoError { path, .. } => { say("It didn't work: a problem with $path."); undone()? }
+        remote.BadPacket {} => { say("It didn't work: $file isn't what it should be."); undone()? }
+    }
+}
+
+fn undone() needs { std.sys.Stdio, std.sys.Fs, Sys, Media, Dev, std.Unsafe } fails { WinError } {
+    let left = undo()?
+    say(if left == "" { "Everything of it is removed again: the driver and its certificate." } else { "NOT everything is gone: $left are left. Restart the PC and run  server.exe mouse off" })
+}
+
+/// Remove the driver and its certificate.
+pub fn mouse_off() needs { std.sys.Stdio, std.sys.Fs, Sys, Svc, Media, Dev, std.Unsafe } fails { WinError } {
+    let _ = Svc.close(manager()?)
+    let left = undo()?
+    say(if left == "" { "Done. The driver and its certificate are gone from this PC." } else { "NOT everything is gone: $left are left. Restart the PC and run this again." })
+}

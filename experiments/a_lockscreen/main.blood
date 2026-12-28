@@ -1,0 +1,127 @@
+namespace a_lockscreen
+
+const REG: str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\PasswordLess\Device"
+
+/// Prints lines and keeps `result.txt` up to date. Never given the PIN.
+struct Log { file: str, text: str }
+
+fn Log.say(mut l: Log, line: str) needs { std.sys.Stdio, std.sys.Fs } {
+    std.sys.Stdio.eprintln(line)
+    l.text.push(line)
+    l.text.push("\r\n")
+    try { std.sys.write_text(l.file, l.text)? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("(could not save ${l.file})")
+    }
+}
+
+fn describe(e: WinError) -> str { "${e.step} (Windows code ${e.code})" }
+
+/// "only allow Windows Hello sign-in" in Settings. 2 means on.
+fn hello_only() -> Option<bool> needs { Token } {
+    let v: u32 = 0
+    let len: u32 = 4
+    // 0x10: only accept a 32-bit number
+    if Token.reg_u32(0xFFFFFFFF80000002u64, wide(REG), wide("DevicePasswordLessBuildVersion"), 0x10, 0, mut v, mut len) != 0 { return .None }
+    .Some(v == 2)
+}
+
+/// Capture the lock screen to a file. True if the picture has something in it.
+fn picture(mut l: Log, folder: str, file: str) -> bool needs { std.sys.Stdio, std.sys.Fs, Kernel, Graphics, Com, std.Unsafe } {
+    for attempt in 1..=3 {
+        try {
+            let p = capture()?
+            std.sys.Fs.write("$folder\\$file", p.bmp())?
+            let note = if p.masked { ", with protected content hidden" } else { "" }
+            l.say("  saved $file, ${p.w}x${p.h}${note}${if p.blank() { ", but it is BLACK" } else { "" }}")
+            return !p.blank()
+        } catch {
+            WinError { step, code } => l.say("  capture try $attempt failed: $step (Windows code $code)")
+            std.sys.IoError { .. } => l.say("  could not save $file")
+        }
+        Kernel.sleep(500)
+    }
+    false
+}
+
+fn wait_locked(want: bool, tenths: u64) -> bool needs { Kernel, std.Unsafe } {
+    for _ in 0..tenths {
+        if locked() == Option.Some(want) { return true }
+        Kernel.sleep(100)
+    }
+    false
+}
+
+/// The test itself. Runs as SYSTEM in a window on the user's desktop.
+fn helper(mut l: Log, folder: str) needs { std.sys.Stdio, std.sys.Fs, Kernel, Desk, Token, Graphics, Com, std.Unsafe } fails { WinError } {
+    let hello = hello_only()
+    let hello_text = match hello { .Some(true) => "ON", .Some(false) => "OFF", .None => "not found" }
+    l.say("Hello-only sign-in setting: $hello_text")
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("This will lock the PC, take two pictures of the lock screen, and type your PIN once.")
+    std.sys.Stdio.eprintln("Save your work, and cover the camera so face sign-in can't unlock it first.")
+    std.sys.Stdio.eprintln("When the sign-in page appears, you have 20 seconds. If it isn't asking for your PIN,")
+    std.sys.Stdio.eprintln("click Sign-in options and choose the PIN. Don't type anything. Then leave the PC alone.")
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("Type your Windows Hello PIN and press Enter. It won't show. Just Enter cancels:")
+    let keys = ask_pin()?
+    if keys.is_empty() { l.say("CANCELLED"); return }
+
+    std.sys.Stdio.eprintln("Locking in 3 seconds...")
+    Kernel.sleep(3000)
+    if Desk.lock() == 0 { l.say("Could not lock by itself. Press Windows+L now.") }
+    if !wait_locked(true, 300) { l.say("STOPPED: the PC did not lock. Nothing was typed."); return }
+    Kernel.sleep(2500)
+    let saw_lock = picture(mut l, folder, "1-lock-screen.bmp")
+
+    if !lift_clock()? { l.say("STOPPED: the sign-in page did not appear. Nothing was typed."); return }
+    join_lock_screen()?
+    l.say("Joined the sign-in page. Waiting 20 seconds for the PIN option to be chosen")
+    Kernel.sleep(20000)
+    // Clears a stray space, and does nothing in an empty box
+    let still = press(Key { vk: 0x08, shift: false })?
+    let saw_pin = picture(mut l, folder, "2-pin-page.bmp")
+    // One key at a time, checking the lock screen each time, then forget it.
+    for i in 0..keys.len() {
+        still = still && press(keys[i])?
+        keys[i] = Key { vk: 0, shift: false }
+    }
+    if !still { l.say("INCONCLUSIVE: the PC unlocked, or the sign-in page closed, before the whole PIN was typed."); return }
+    l.say("Typed the PIN once")
+
+    // Windows often accepts a PIN without Enter, so only press it if the PC is still locked.
+    let opened = wait_locked(false, 20)
+    if !opened { let _ = press(Key { vk: 0x0D, shift: false })? }
+    opened = opened || wait_locked(false, 100)
+    if !opened { let _ = picture(mut l, folder, "3-after-pin.bmp") }
+
+    l.say("")
+    l.say("Capture lock screen:  ${if saw_lock && saw_pin { "PASS if pictures 1 and 2 show it" } else { "FAIL" }}")
+    l.say("Unlock with the PIN:  ${if opened { "PASS" } else { "FAIL (sign in yourself; the test won't try again)" }}")
+    l.say("Hello-only was on:    ${if hello == Option.Some(true) { "yes" } else { "NO, so this doesn't prove the goal yet" }}")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe, Kernel, Service, Token, Desk, Graphics, Callbacks } { provide { Com } {
+        let args = std.os.args()
+        let mode = if args.len() > 0 { args[0].clone() } else { "" }
+        try {
+            if mode == "service" { serve()?; return 0 }
+            if mode == "helper" {
+                let folder = folder_of(exe_path()?)
+                let l = Log { file: "$folder\\result.txt", text: "" }
+                try { helper(mut l, folder)? } catch { e => l.say("STOPPED: ${describe(e)}") }
+                std.sys.Stdio.eprintln("")
+                std.sys.Stdio.eprintln("Results are in ${l.file}. Press Enter to close.")
+                let _ = ask_pin() ?? []
+                return 0
+            }
+            let st = launch()?
+            if st.exit != 0 || st.step != 0 {
+                std.sys.Stdio.eprintln("The test window did not open: step ${st.step}, Windows code ${st.exit}")
+                return 1
+            }
+            std.sys.Stdio.eprintln("The test window is open. Continue there.")
+            0
+        } catch { e => { std.sys.Stdio.eprintln("Failed: ${describe(e)}"); 1 } }
+    } }
+}

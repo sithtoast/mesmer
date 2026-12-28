@@ -1,0 +1,148 @@
+/// Our secret key and the paired PC's key, kept in one file that's of no use by itself. It's encrypted to
+/// a key inside the Mac's Secure Enclave, which only decrypts it after Touch ID or the Mac's password.
+/// So another program that copies the file can't connect to the PC with it.
+namespace viewer
+
+pub extern service Vault {
+    fn rules(alloc: u64, protection: u64, flags: u64, mut err: u64) -> u64 = "SecAccessControlCreateWithFlags";
+    fn new_key(attrs: u64, mut err: u64) -> u64 = "SecKeyCreateRandomKey";
+    fn attributes(key: u64) -> u64 = "SecKeyCopyAttributes";
+    fn public(key: u64) -> u64 = "SecKeyCopyPublicKey";
+    fn load_key(data: u64, attrs: u64, mut err: u64) -> u64 = "SecKeyCreateWithData";
+    fn encrypt(key: u64, how: u64, data: u64, mut err: u64) -> u64 = "SecKeyCreateEncryptedData";
+    fn decrypt(key: u64, how: u64, data: u64, mut err: u64) -> u64 = "SecKeyCreateDecryptedData";
+    fn data(alloc: u64, @ptr bytes: [u8], n: i64) -> u64 = "CFDataCreate";
+    fn data_at(d: u64) -> u64 = "CFDataGetBytePtr";
+    fn data_len(d: u64) -> i64 = "CFDataGetLength";
+    fn text(alloc: u64, s: u64, encoding: u32) -> u64 = "CFStringCreateWithCString";
+    fn text_out(s: u64, to: u64, n: i64, encoding: u32) -> u8 = "CFStringGetCString";
+    fn find(dict: u64, key: u64) -> u64 = "CFDictionaryGetValue";
+    fn error_code(e: u64) -> i64 = "CFErrorGetCode";
+    fn mac_name(store: u64) -> u64 = "SCDynamicStoreCopyLocalHostName";
+    @c_symbol("kSecAttrAccessibleWhenUnlockedThisDeviceOnly") fn k_unlocked() -> std.ffi.Ptr<u64>;
+    @c_symbol("kSecAttrKeyType") fn k_type() -> std.ffi.Ptr<u64>;
+    @c_symbol("kSecAttrKeyTypeECSECPrimeRandom") fn k_curve() -> std.ffi.Ptr<u64>;
+    @c_symbol("kSecAttrKeySizeInBits") fn k_size() -> std.ffi.Ptr<u64>;
+    @c_symbol("kSecAttrTokenID") fn k_where() -> std.ffi.Ptr<u64>;
+    @c_symbol("kSecAttrTokenIDSecureEnclave") fn k_enclave() -> std.ffi.Ptr<u64>;
+    @c_symbol("kSecPrivateKeyAttrs") fn k_private() -> std.ffi.Ptr<u64>;
+    @c_symbol("kSecAttrIsPermanent") fn k_permanent() -> std.ffi.Ptr<u64>;
+    @c_symbol("kSecAttrAccessControl") fn k_rules() -> std.ffi.Ptr<u64>;
+    @c_symbol("kSecAttrKeyClass") fn k_class() -> std.ffi.Ptr<u64>;
+    @c_symbol("kSecAttrKeyClassPrivate") fn k_class_private() -> std.ffi.Ptr<u64>;
+    @c_symbol("kSecKeyAlgorithmECIESEncryptionCofactorX963SHA256AESGCM") fn k_how() -> std.ffi.Ptr<u64>;
+}
+
+pub struct Secrets { me: [u8; 32], pc: [u8; 32] }
+
+const UTF8: u32 = 0x08000100
+
+fn file() -> str needs { std.sys.Env } fails { std.NotFound } { "${std.sys.home_dir() ?? fail std.NotFound {}}/.blood-remote/paired" }
+
+pub fn is_paired() -> bool needs { std.sys.Env, std.sys.Fs } fails { std.NotFound, std.sys.IoError } { std.sys.Fs.exists(file()?)? }
+
+fn check(o: u64, err: u64, step: str) -> u64 needs { Vault } fails { AppleError } {
+    if o == 0 { fail AppleError { step: step.clone(), status: if err != 0 { Vault.error_code(err).to_i32() } else { 0 } } }
+    o
+}
+
+fn bytes_of(d: u64) -> Vec<u8> needs { Vault, std.Unsafe } {
+    let p = std.ffi.Ptr.from_raw<u8>(Vault.data_at(d))
+    [p.read_at(i) for i in 0..Vault.data_len(d).to_u64()]
+}
+
+/// The attribute under which macOS hands out an enclave key in its wrapped form, for storing. It has no
+/// documented name.
+fn wrapped_name() -> u64 needs { Sys, Vault, std.Unsafe } {
+    let c = to_c(std.bytes.of_str("toid"))
+    defer Sys.free(c)
+    Vault.text(0, c, UTF8)
+}
+
+/// Store the keys, locked. Needs no Touch ID, only opening does.
+pub fn save(s: Secrets) needs { std.sys.Env, std.sys.Fs, Sys, Cf, Vault, std.Unsafe } fails { AppleError, std.NotFound, std.sys.IoError } {
+    let err: u64 = 0
+    // 1: someone has to be there, with Touch ID or the password. 1 << 30: for using a private key.
+    let rules = check(Vault.rules(0, Vault.k_unlocked().read(), 0x40000001, mut err), err, "make rules for the key")?
+    defer Cf.release(rules)
+    let private = new_dict()
+    defer Cf.release(private)
+    Cf.dict_set(private, Vault.k_permanent().read(), Cf.no().read())
+    Cf.dict_set(private, Vault.k_rules().read(), rules)
+    let bits: i32 = 256
+    let size = Cf.number(0, 3, mut bits)
+    defer Cf.release(size)
+    let attrs = new_dict()
+    defer Cf.release(attrs)
+    Cf.dict_set(attrs, Vault.k_type().read(), Vault.k_curve().read())
+    Cf.dict_set(attrs, Vault.k_size().read(), size)
+    Cf.dict_set(attrs, Vault.k_where().read(), Vault.k_enclave().read())
+    Cf.dict_set(attrs, Vault.k_private().read(), private)
+    let key = check(Vault.new_key(attrs, mut err), err, "make a key in the Secure Enclave")?
+    defer Cf.release(key)
+    let about = check(Vault.attributes(key), 0, "describe the enclave key")?
+    defer Cf.release(about)
+    let name = wrapped_name()
+    defer Cf.release(name)
+    let wrapped = check(Vault.find(about, name), 0, "store the enclave key")?
+    let public = check(Vault.public(key), 0, "read the enclave's public key")?
+    defer Cf.release(public)
+    let both = std.bytes.Bytes.with_capacity(64)
+    both.push_bytes(s.me)
+    both.push_bytes(s.pc)
+    let plain = Vault.data(0, both.view_of(), 64)
+    defer Cf.release(plain)
+    let locked = check(Vault.encrypt(public, Vault.k_how().read(), plain, mut err), err, "lock the keys")?
+    defer Cf.release(locked)
+    let path = file()?
+    let dir = path[0..path.len() - 7].clone()
+    // Only this user may look inside
+    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+    std.sys.write_text(path, "${remote.hex(bytes_of(wrapped))}\n${remote.hex(bytes_of(locked))}\n")?
+}
+
+/// Unlock the keys. macOS asks for Touch ID or the password, and this waits for it.
+pub fn unlock() -> Secrets needs { std.sys.Env, std.sys.Fs, Sys, Cf, Vault, std.Unsafe } fails { AppleError, std.NotFound, std.sys.IoError, std.Malformed, remote.BadPacket } {
+    let lines = std.text.split(std.sys.Fs.read_text(file()?)?, "\n")
+    if lines.len() < 2 { fail remote.BadPacket {} }
+    let (w, l) = (remote.unhex(lines[0])?, remote.unhex(lines[1])?)
+    let wrapped = Vault.data(0, w, w.len().to_i64())
+    defer Cf.release(wrapped)
+    let locked = Vault.data(0, l, l.len().to_i64())
+    defer Cf.release(locked)
+    let attrs = new_dict()
+    defer Cf.release(attrs)
+    let name = wrapped_name()
+    defer Cf.release(name)
+    Cf.dict_set(attrs, Vault.k_type().read(), Vault.k_curve().read())
+    Cf.dict_set(attrs, Vault.k_class().read(), Vault.k_class_private().read())
+    Cf.dict_set(attrs, Vault.k_where().read(), Vault.k_enclave().read())
+    Cf.dict_set(attrs, name, wrapped)
+    let none = Vault.data(0, [], 0)
+    defer Cf.release(none)
+    let err: u64 = 0
+    let key = check(Vault.load_key(none, attrs, mut err), err, "load the enclave key")?
+    defer Cf.release(key)
+    let plain = check(Vault.decrypt(key, Vault.k_how().read(), locked, mut err), err, "unlock the keys")?
+    defer Cf.release(plain)
+    let b = bytes_of(plain)
+    if b.len() != 64 { fail remote.BadPacket {} }
+    Secrets { me: remote.arr32(b.view_of()[0..32]), pc: remote.arr32(b.view_of()[32..64]) }
+}
+
+/// This Mac's name on the local network, so the PC can find it if its address changes.
+pub fn mac_name() -> str needs { Sys, Cf, Vault, std.Unsafe } {
+    let s = Vault.mac_name(0)
+    if s == 0 { return "mac.local" }
+    defer Cf.release(s)
+    let to = Sys.calloc(256, 1)
+    defer Sys.free(to)
+    if Vault.text_out(s, to, 256, UTF8) == 0 { return "mac.local" }
+    let b: Vec<u8> = []
+    for i in 0..90u64 {
+        let c = std.ffi.Ptr.from_raw<u8>(to).read_at(i)
+        if c == 0 { break }
+        b.push(c)
+    }
+    match remote.plain_name(b) { .Some(n) => "$n.local", .None => "mac.local" }
+}

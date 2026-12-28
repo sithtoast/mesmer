@@ -1,0 +1,193 @@
+/// Shows a game controller to the PC's programs. Windows has a virtual Xbox controller of its own, meant for
+/// testing, so no driver is needed. A small program holds it: Windows takes the controller away when that ends,
+/// however it ends, so nothing can stay pressed.
+namespace server
+
+/// Windows' newer functions. Names cross as Windows' own kind of text.
+pub extern service Modern {
+    fn begin(kind: u32) -> i32 = "RoInitialize";
+    fn text(@ptr s: [u16], n: u32, mut out: u64) -> i32 = "WindowsCreateString";
+    fn make(name: u64, mut out: u64) -> i32 = "RoActivateInstance";
+    fn factory(name: u64, @ptr id: [u8], mut out: u64) -> i32 = "RoGetActivationFactory";
+    fn library(@ptr name: [u16]) -> u64 = "LoadLibraryW";
+    fn find(library: u64, name: u64) -> u64 = "GetProcAddress";
+}
+
+/// The virtual controller, and the form that its state goes in.
+struct Holder { pads: u64, form: u64 }
+
+fn modern_text(s: str) -> u64 needs { Modern } fails { WinError } {
+    let w = wide(s)
+    let out: u64 = 0
+    // Without the zero at the end
+    hr(Modern.text(w, (w.len() - 1).to_u32(), mut out), "name a part of Windows")?
+    out
+}
+
+fn open_holder() -> Holder needs { Modern, Com, std.Unsafe } fails { WinError } {
+    hr(Modern.begin(1), "start Windows' newer functions")?
+    let maker: u64 = 0
+    hr(Modern.factory(modern_text("Windows.UI.Input.Preview.Injection.InputInjector")?, guid(0xdeae6943u32, 0x7402u16, 0x4141u16, 0xa5c60c01aa57b16au64), mut maker), "find Windows' virtual controller")?
+    defer drop(maker)
+    let injector: u64 = 0
+    hr(Com.get0(slot(maker, 6), maker, mut injector), "open Windows' virtual controller")?
+    if injector == 0 { fail WinError { step: "open Windows' virtual controller", code: 5 } }
+    defer drop(injector)
+    let pads = query(injector, guid(0x8e7a905du32, 0x1453u16, 0x43a7u16, 0x9bcb06d6d7b305f7u64), "use Windows' virtual controller")?
+    errdefer drop(pads)
+    let thing: u64 = 0
+    hr(Modern.make(modern_text("Windows.UI.Input.Preview.Injection.InjectedInputGamepadInfo")?, mut thing), "describe a controller")?
+    defer drop(thing)
+    let form = query(thing, guid(0x20ae9a3fu32, 0xdf11u16, 0x4572u16, 0xa9abd75b8a5e48adu64), "describe a controller")?
+    errdefer drop(form)
+    hr(Com.call0(slot(pads, 6), pads), "show a controller to the PC")?
+    Holder { pads, form }
+}
+
+fn Holder.set(h: Holder, p: remote.Pad) needs { Com, std.Unsafe } fails { WinError } {
+    let step = "press the controller's buttons"
+    hr(Com.call1(slot(h.form, 7), h.form, p.buttons.to_u64()), step)?
+    // Left x, left y, left trigger, right x, right y, right trigger
+    let values = [p.stick(0), p.stick(1), p.trigger(0), p.stick(2), p.stick(3), p.trigger(1)]
+    for i in 0..6u64 { hr(Com.put(slot(h.form, 9 + i * 2), h.form, values[i]), step)? }
+    hr(Com.call1(slot(h.pads, 7), h.pads, h.form), step)?
+}
+
+fn Holder.close(h: Holder) needs { Com, std.Unsafe } {
+    let _ = Com.call0(slot(h.pads, 8), h.pads)
+    for o in [h.form, h.pads] { drop(o) }
+}
+
+/// The small program. Runs until the screen part closes the pipe.
+pub fn run_pad(reader: u64, writer: u64) needs { Sys, Modern, Com, std.Unsafe } {
+    let (from, to) = (Pipe.new(reader), Pipe.new(writer))
+    try {
+        let h = open_holder()?
+        defer h.close()
+        while !from.broken {
+            for n in from.wait() { if n.kind == N_PAD && remote.unpack_pad(n.body) is .Some(p) { h.set(p)? } }
+        }
+    } catch { WinError { step, code } => to.send(N_LOG, std.bytes.of_str("No controller: could not $step (code ${code_text(code)})")) }
+}
+
+/// The screen part's side. `starts` counts how often the program was started for this controller.
+pub struct Padder { process: u64, to: Pipe, from: Pipe, starts: u64 }
+
+pub fn Padder.new() -> Padder { Padder { process: 0, to: Pipe.new(0), from: Pipe.new(0), starts: 0 } }
+
+/// Pass on what the viewer's controller does. No body means there's none.
+pub fn Padder.tell(mut k: Padder, body: [u8]) needs { Sys, Rights, std.sys.Fs, std.Unsafe } {
+    if body.len == 0 { k.stop(); return }
+    k.hear()
+    if k.process != 0 && (k.to.broken || Sys.wait(k.process, 0) == 0) { k.close() }
+    if k.process == 0 {
+        // If it keeps failing, wait for the controller to be connected again
+        if k.starts >= 3 { return }
+        k.starts += 1
+        try {
+            // Windows refuses this to ordinary programs
+            let own = own_token(Sys.console_session())?
+            defer { let _ = Sys.close(own) }
+            let (p, to, from) = start_helper(own, "pad", 65536, "start the controller part")?
+            k.process = p
+            k.to = Pipe.new(to)
+            k.from = Pipe.new(from)
+            if k.starts == 1 { log("A controller is connected to the Mac") }
+        } catch { WinError { step, code } => { log("No controller: could not $step (code ${code_text(code)})"); return } }
+    }
+    k.to.send(N_PAD, body)
+}
+
+/// Let go of everything, but keep the controller.
+pub fn Padder.rest(mut k: Padder) needs { Sys } { if k.process != 0 { k.to.send(N_PAD, remote.AT_REST.pack()) } }
+
+fn Padder.hear(mut k: Padder) needs { Sys, std.sys.Fs } {
+    if k.process == 0 { return }
+    for n in k.from.take() { if n.kind == N_LOG { log(std.text.from_utf8_lossy(n.body)) } }
+}
+
+fn Padder.close(mut k: Padder) needs { Sys, std.sys.Fs } {
+    k.hear()
+    // The program ends by itself without its pipes
+    for h in [k.to.h, k.from.h, k.process] { let _ = Sys.close(h) }
+    k.process = 0
+}
+
+/// Take the controller away.
+pub fn Padder.stop(mut k: Padder) needs { Sys, std.sys.Fs } {
+    if k.process != 0 { k.close() }
+    k.starts = 0
+}
+
+/// The PC has been asked to try out a controller, with a made-up one. That runs by itself and shows the result.
+pub fn start_pad_test() needs { Sys, Rights, std.sys.Fs, std.Unsafe } {
+    try {
+        let own = own_token(Sys.console_session())?
+        defer { let _ = Sys.close(own) }
+        let (p, to, from) = start_helper(own, "padtest", 4096, "start the controller test")?
+        for h in [p, to, from] { let _ = Sys.close(h) }
+    } catch { WinError { step, code } => log("Could not $step (code ${code_text(code)})") }
+}
+
+/// Whether games on this PC would see a controller. Windows gives buttons only to the program in front, so this
+/// opens a small window, and that's also where it says how it went.
+pub fn try_pad() needs { std.sys.Fs, Sys, Modern, Com, Clip, Ole, std.Unsafe } {
+    let words = copy_wide("Testing a controller. If this window isn't in front, click it.")
+    // 8: above others. 0x10CF0201: an ordinary visible window with its text in the middle.
+    let window = Clip.window(8, wide("STATIC"), words, 0x10CF0201, 200, 200, 900, 220, 0, 0, 0, 0)
+    let m = Sys.calloc(6, 8)
+    defer { Sys.free(words); Sys.free(m); let _ = Clip.close_window(window) }
+    let result = try { press_and_look(m)? } catch { WinError { step, code } => "Controllers won't work here: could not $step (code ${code_text(code)})." }
+    log("Controller test: $result")
+    let said = copy_wide("$result This closes by itself.")
+    defer Sys.free(said)
+    let _ = Ole.retitle(window, said)
+    let until = now() + 8000000
+    while now() < until { while Ole.next(m, 0, 0, 0, 1) != 0 { let _ = Ole.handle(m) }; Sys.sleep(10) }
+}
+
+/// Press buttons for a few seconds and see what XInput makes of it, the part of Windows that most games ask.
+/// `m` has room for one of Windows' messages.
+fn press_and_look(m: u64) -> str needs { Sys, Modern, Com, Ole, std.Unsafe } fails { WinError } {
+    let h = open_holder()?
+    defer h.close()
+    let name = copy_ascii("XInputGetState")
+    defer Sys.free(name)
+    let look = Modern.find(Modern.library(wide("xinput1_4.dll")), name)
+    if look == 0 { fail WinError { step: "find what games use to look for controllers", code: Sys.last_error() } }
+    // A number, then buttons, triggers and sticks
+    let got = Sys.calloc(2, 8)
+    defer Sys.free(got)
+    let (seen, good, late): (bool, u64, u64) = (false, 0, 0)
+    // Up to 15 seconds, for someone to click the window. 5 presses are proof enough.
+    for turn in 0..60u64 {
+        let down = turn % 2 == 1
+        let p = remote.AT_REST
+        if down { p.buttons = remote.PAD_A | remote.PAD_UP; p.sticks[0] = remote.stick(0.5); p.triggers[1] = remote.trigger(1.0) }
+        h.set(p)?
+        let at = now()
+        let fine = false
+        while now() < at + 250000 {
+            while Ole.next(m, 0, 0, 0, 1) != 0 { let _ = Ole.handle(m) }
+            for i in 0..4u64 {
+                if Com.call1(look, i, got) != 0 { continue }
+                seen = true
+                let r = std.ffi.Ptr.from_raw<u16>(got)
+                // XInput's own numbers: 0x1000 is A and 1 is up
+                let (buttons, x, trigger) = (r.read_at(2), r.read_at(4), std.ffi.Ptr.from_raw<u8>(got).read_at(7))
+                if down && buttons == 0x1001 && x > 16000 && x < 16800 && trigger == 255 && !fine { fine = true; late = std.num.max(late, now() - at) }
+            }
+            Sys.sleep(1)
+        }
+        if fine { good += 1 }
+        if good == 5 { return "Controllers work on this PC. Every press arrived within ${late / 1000 + 1} ms." }
+    }
+    if !seen { return "Controllers won't work here: games don't see Windows' virtual controller." }
+    "Games see a controller, but no presses arrived. Was this window in front? Click it next time."
+}
+
+fn copy_ascii(s: str) -> u64 needs { Sys, std.Unsafe } {
+    let p = std.ffi.MutPtr.from_raw<u8>(Sys.calloc(s.len() + 1, 1))
+    for i in 0..s.len() { p.write_at(i, s.byte(i)) }
+    p.raw()
+}

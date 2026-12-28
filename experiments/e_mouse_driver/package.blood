@@ -1,0 +1,9 @@
+/// A user-mode driver for a mouse that never moves.
+Package {
+    name: "mouse"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["@indirect", "FxDriverEntryUm", "calloc", "SetEnvironmentVariableW", "GetEnvironmentVariableW", "blood_mouse_add", "blood_mouse_io"]
+        windows: Link { libs: ["kernel32"] }
+    }
+}

@@ -1,0 +1,577 @@
+/// Splitting encoded frames into packets and putting them back together. When the network loses packets,
+/// spare pieces can replace missing ones. Otherwise those are asked for again. If they take too long, the viewer asks for a fresh complete picture instead.
+namespace remote
+
+pub const MSG_VIDEO: u8 = 1
+pub const MSG_PING: u8 = 2
+pub const MSG_PONG: u8 = 3
+/// The viewer can't continue and needs a complete picture.
+pub const MSG_NEED_KEY: u8 = 4
+/// The viewer misses pieces of a frame: its number, then the pieces' numbers, or none for all of them.
+pub const MSG_AGAIN: u8 = 5
+/// A spare piece: a group of a frame's pieces combined, so that it can replace any one of them.
+pub const MSG_SPARE: u8 = 17
+/// How many of the newest frames the PC keeps for that, and how many pieces fit in one request.
+const KEEP: u32 = 32
+const MAX_AGAIN: u64 = 500
+
+/// Video bytes per packet, so that a whole packet fits common network limits, VPNs included.
+const CHUNK: u64 = 1100
+const HEAD: u64 = 34
+/// A spare piece also says how many groups there are, and how many bytes the frame has.
+const SPARE_HEAD: u64 = 40
+const MAX_CHUNKS: u64 = 8192
+
+/// What the PC says about a frame. Times are in microseconds: `at` on the PC's clock, the rest durations.
+@derive(Copy)
+pub struct FrameInfo { id: u32, key: bool, w: u16, h: u16, at: u64, capture: u32, convert: u32, encode: u32 }
+
+pub struct Frame { info: FrameInfo, data: Vec<u8> }
+
+/// All messages for one frame, in order.
+pub fn split_frame(f: FrameInfo, data: [u8]) -> Vec<Vec<u8>> {
+    let count = (data.len + CHUNK - 1) / CHUNK
+    let out: Vec<Vec<u8>> = Vec.with_capacity(count)
+    for i in 0..count {
+        let from = i * CHUNK
+        let to = std.num.min(from + CHUNK, data.len)
+        let b = std.bytes.Bytes.with_capacity(HEAD + to - from)
+        push_head(mut b, MSG_VIDEO, f, i, count)
+        b.push_bytes(data[from..to])
+        out.push(b.into_vec())
+    }
+    out
+}
+
+fn push_head(mut b: std.bytes.Bytes, kind: u8, f: FrameInfo, index: u64, count: u64) {
+    b.push_byte(kind)
+    b.push_byte(if f.key { 1 } else { 0 })
+    b.push_u32_le(f.id)
+    b.push_u16_le(index.to_u16())
+    b.push_u16_le(count.to_u16())
+    b.push_u16_le(f.w)
+    b.push_u16_le(f.h)
+    b.push_u64_le(f.at)
+    b.push_u32_le(f.capture)
+    b.push_u32_le(f.convert)
+    b.push_u32_le(f.encode)
+}
+
+/// One spare piece for every `per` pieces of a frame. Neighbors go in different groups, because networks
+/// often lose a few packets in a row.
+pub fn spare_pieces(f: FrameInfo, data: [u8], per: u64) -> Vec<Vec<u8>> {
+    if per == 0 || data.len == 0 { return [] }
+    let count = (data.len + CHUNK - 1) / CHUNK
+    let groups = (count + per - 1) / per
+    let out: Vec<Vec<u8>> = Vec.with_capacity(groups)
+    for g in 0..groups {
+        let mix: Vec<u8> = Vec.zeroed_u8(std.num.min(data.len, CHUNK))
+        let i = g
+        while i < count {
+            blend(mut mix, data[i * CHUNK..std.num.min((i + 1) * CHUNK, data.len)])
+            i += groups
+        }
+        let b = std.bytes.Bytes.with_capacity(SPARE_HEAD + mix.len())
+        push_head(mut b, MSG_SPARE, f, g, count)
+        b.push_u16_le(groups.to_u16())
+        b.push_u32_le(data.len.to_u32())
+        b.push_bytes(mix)
+        out.push(b.into_vec())
+    }
+    out
+}
+
+/// Combine by exclusive or, which undoes itself: all pieces but one, and the mix, give the missing one.
+fn blend(mut mix: Vec<u8>, piece: [u8]) { for i in 0..std.num.min(mix.len(), piece.len) { mix[i] = mix[i] ^ piece[i] } }
+
+struct Slot {
+    info: FrameInfo, count: u64, have: u64, got: Vec<bool>, size: u64, data: Vec<u8>
+    /// Spare pieces by group, and the frame's size, which comes with them.
+    spares: Vec<Option<Vec<u8>>>, whole: u64
+    /// One past the last piece that has arrived, and when the newest one did.
+    top: u64, last: u64
+}
+
+/// Fill gaps with spare pieces. Returns how many.
+fn Slot.heal(mut s: Slot) -> u64 {
+    let healed: u64 = 0
+    let groups = s.spares.len()
+    for g in 0..groups {
+        let .Some(spare) = s.spares[g] else { continue }
+        let (gap, gaps): (u64, u64) = (0, 0)
+        let i = g
+        while i < s.count { if !s.got[i] { gap = i; gaps += 1 }; i += groups }
+        if gaps != 1 { continue }
+        let mix = spare.clone()
+        i = g
+        while i < s.count { if i != gap { blend(mut mix, s.data.view_of()[i * CHUNK..(i + 1) * CHUNK]) }; i += groups }
+        let n = if gap + 1 == s.count { s.whole - gap * CHUNK } else { CHUNK }
+        s.data.copy_from_slice(gap * CHUNK, mix, 0, n)
+        s.got[gap] = true
+        s.have += 1
+        s.size += n
+        healed += 1
+    }
+    healed
+}
+
+/// Joins pieces into frames. All times are microseconds on any steady clock.
+pub struct Assembler {
+    slots: Vec<Slot>, next: u32, need_key: bool
+    /// Frames given up, and frames finished only because missing pieces were sent again.
+    lost: u64, saved: u64
+    /// Pieces that a spare one replaced, and how long a question and its answer take on this network.
+    healed: u64, trip: u64
+    /// Since when a missing piece has held things up, and when we last asked for it. 0 is for never.
+    stuck: u64, asked: u64, asked_for: Vec<u32>
+}
+
+pub fn Assembler.new() -> Assembler { Assembler { slots: [], next: 0, need_key: true, lost: 0, saved: 0, healed: 0, trip: 0, stuck: 0, asked: 0, asked_for: [] } }
+
+/// Add one video message. Returns a frame when it is complete and can be shown now.
+pub fn Assembler.add(mut a: Assembler, m: [u8], now: u64) -> Option<Frame> {
+    if m.len > SPARE_HEAD && m[0] == MSG_SPARE { return a.add_spare(m, now) }
+    if m.len <= HEAD || m.len > HEAD + CHUNK || m[0] != MSG_VIDEO { return .None }
+    let index = std.bytes.load_u16_le(m, 6).to_u64()
+    let count = std.bytes.load_u16_le(m, 8).to_u64()
+    let last = index + 1 == count
+    if index >= count || count > MAX_CHUNKS || (!last && m.len != HEAD + CHUNK) { return .None }
+    let .Some(at) = a.slot(m, now) else { return .None }
+    if a.slots[at].got[index] { return .None }
+    a.slots[at].got[index] = true
+    a.slots[at].have += 1
+    a.slots[at].top = std.num.max(a.slots[at].top, index + 1)
+    a.slots[at].last = now
+    a.slots[at].size += m.len - HEAD
+    a.slots[at].data.copy_from_slice(index * CHUNK, m, HEAD, m.len - HEAD)
+    a.healed += a.slots[at].heal()
+    a.ready()
+}
+
+fn Assembler.add_spare(mut a: Assembler, m: [u8], now: u64) -> Option<Frame> {
+    let g = std.bytes.load_u16_le(m, 6).to_u64()
+    let count = std.bytes.load_u16_le(m, 8).to_u64()
+    let groups = std.bytes.load_u16_le(m, 34).to_u64()
+    let whole = std.bytes.load_u32_le(m, 36).to_u64()
+    if count == 0 || count > MAX_CHUNKS || groups > count || g >= groups { return .None }
+    if whole <= (count - 1) * CHUNK || whole > count * CHUNK || m.len != SPARE_HEAD + std.num.min(whole, CHUNK) { return .None }
+    let .Some(at) = a.slot(m, now) else { return .None }
+    if a.slots[at].spares.len() == 0 { a.slots[at].spares = [Option.None for _ in 0..groups]; a.slots[at].whole = whole }
+    if a.slots[at].spares.len() != groups || a.slots[at].whole != whole || a.slots[at].spares[g] is .Some(_) { return .None }
+    a.slots[at].spares[g] = .Some(m[SPARE_HEAD..m.len].to_vec())
+    a.healed += a.slots[at].heal()
+    a.ready()
+}
+
+/// The place for the frame that a piece belongs to. None if the frame is of no use.
+fn Assembler.slot(mut a: Assembler, m: [u8], now: u64) -> Option<u64> {
+    let id = std.bytes.load_u32_le(m, 2)
+    let count = std.bytes.load_u16_le(m, 8).to_u64()
+    let info = FrameInfo {
+        id, key: m[1] == 1, w: std.bytes.load_u16_le(m, 10), h: std.bytes.load_u16_le(m, 12),
+        at: std.bytes.load_u64_le(m, 14), capture: std.bytes.load_u32_le(m, 22),
+        convert: std.bytes.load_u32_le(m, 26), encode: std.bytes.load_u32_le(m, 30),
+    }
+    if id < a.next { return .None }
+    // Without a complete picture to start from, only one of those and what follows it are of use
+    if a.need_key && !info.key && !(a.first_key() is .Some(k) && k < id) { return .None }
+    let at = a.slots.len()
+    for i in 0..a.slots.len() { if a.slots[i].info.id == id { at = i } }
+    if at == a.slots.len() {
+        a.slots.push(Slot { info, count, have: 0, got: Vec.filled(count, false), size: 0, data: Vec.zeroed_u8(count * CHUNK), spares: [], whole: 0, top: 0, last: now })
+    }
+    if a.slots[at].count == count { .Some(at) } else { .None }
+}
+
+/// The oldest complete picture that is on its way.
+fn Assembler.first_key(a: Assembler) -> Option<u32> {
+    let first: Option<u32> = .None
+    for s in a.slots { if s.info.key && !(first is .Some(f) && f < s.info.id) { first = .Some(s.info.id) } }
+    first
+}
+
+/// The next frame in order if it is complete. Call again after each frame, as another may be waiting.
+pub fn Assembler.ready(mut a: Assembler) -> Option<Frame> {
+    let pick: Option<u64> = .None
+    for i in 0..a.slots.len() {
+        let s = a.slots[i]
+        // A complete picture never has to wait for older frames
+        if s.have == s.count && (s.info.key || (!a.need_key && s.info.id == a.next)) { pick = .Some(i) }
+    }
+    let .Some(i) = pick else { return .None }
+    let s = a.slots[i].clone()
+    a.next = s.info.id + 1
+    a.need_key = false
+    a.stuck = 0
+    for id in a.asked_for { if id == s.info.id { a.saved += 1 } }
+    let still: Vec<u32> = []
+    for id in a.asked_for { if id >= a.next { still.push(id) } }
+    a.asked_for = still
+    a.drop_old()
+    s.data.truncate(s.size)
+    .Some(Frame { info: s.info, data: s.data })
+}
+
+fn Assembler.drop_old(mut a: Assembler) {
+    let keep: Vec<Slot> = []
+    for s in a.slots { if s.info.id >= a.next && (!a.need_key || s.info.key) { keep.push(s.clone()) } }
+    a.slots = keep
+}
+
+/// Whether to ask for a complete picture: one is needed, and none is on its way.
+pub fn Assembler.wants_key(a: Assembler, now: u64) -> bool {
+    if !a.need_key { return false }
+    for s in a.slots { if s.info.key && now < s.last + 100000 { return false } }
+    true
+}
+
+/// Messages that ask for missing pieces again. Call often: it also notices when time is up.
+pub fn Assembler.requests(mut a: Assembler, now: u64) -> Vec<Vec<u8>> {
+    if a.slots.len() == 0 { return [] }
+    let first = a.next
+    if a.need_key {
+        let .Some(k) = a.first_key() else { return [] }
+        first = k
+    }
+    let newest = first
+    for s in a.slots { newest = std.num.max(newest, s.info.id) }
+    if newest - first >= KEEP { a.give_up(); return [] }
+    let out: Vec<Vec<u8>> = []
+    let ids: Vec<u32> = []
+    for id in first..=newest {
+        let b = std.bytes.Bytes.with_capacity(64)
+        b.push_byte(MSG_AGAIN)
+        b.push_u32_le(id)
+        let missing: u64 = 0
+        let known = false
+        for s in a.slots {
+            if s.info.id != id { continue }
+            known = true
+            // The end is only missing if newer frames are here, or nothing has come for a while
+            let end = if id < newest || now > s.last + 4000 { s.count } else { s.top }
+            for i in 0..end { if !s.got[i] { missing += 1; if missing <= MAX_AGAIN { b.push_u16_le(i.to_u16()) } } }
+        }
+        if known && missing == 0 { continue }
+        ids.push(id)
+        // No list means the whole frame
+        out.push(if missing > MAX_AGAIN { again_all(id) } else { b.into_vec() })
+    }
+    if out.len() == 0 { a.stuck = 0; return [] }
+    if a.stuck == 0 { a.stuck = now }
+    // Room for asking twice, but a complete picture is better than a long wait
+    if now > a.stuck + std.num.clamp(a.trip * 5 / 2 + 20000, 150000, 300000) { a.give_up(); return [] }
+    // Give an answer time to arrive before asking again
+    if a.asked != 0 && now < a.asked + std.num.max(a.trip * 5 / 4, 12000) { return [] }
+    a.asked = now
+    for id in ids {
+        let new = true
+        for old in a.asked_for { if old == id { new = false } }
+        if new { a.asked_for.push(id) }
+    }
+    out
+}
+
+fn again_all(id: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(5)
+    b.push_byte(MSG_AGAIN)
+    b.push_u32_le(id)
+    b.into_vec()
+}
+
+/// The missing pieces took too long: start afresh from a complete picture.
+fn Assembler.give_up(mut a: Assembler) {
+    if a.need_key { a.slots = [] } else {
+        a.need_key = true
+        a.lost += 1
+        a.drop_old()
+    }
+    a.stuck = 0
+    a.asked_for = []
+}
+
+/// The PC's copies of the newest frames, for sending pieces again.
+pub struct Outbox { frames: Vec<Option<(u32, Vec<Vec<u8>>)>> }
+
+pub fn Outbox.new() -> Outbox { Outbox { frames: [Option.None for _ in 0..KEEP] } }
+
+pub fn Outbox.keep(mut o: Outbox, id: u32, move parts: Vec<Vec<u8>>) { o.frames[(id % KEEP).to_u64()] = .Some((id, parts)) }
+
+/// The messages that a request asks for. Empty if they're gone or the request makes no sense.
+pub fn Outbox.find(o: Outbox, request: [u8]) -> Vec<Vec<u8>> {
+    if request.len < 5 || request.len % 2 == 0 || request[0] != MSG_AGAIN { return [] }
+    let id = std.bytes.load_u32_le(request, 1)
+    let out: Vec<Vec<u8>> = []
+    if o.frames[(id % KEEP).to_u64()] is .Some((have, parts)) {
+        if have != id { return [] }
+        if request.len == 5 { return parts.clone() }
+        for i in 0..(request.len - 5) / 2 {
+            let at = std.bytes.load_u16_le(request, 5 + i * 2).to_u64()
+            if at < parts.len() { out.push(parts[at].clone()) }
+        }
+    }
+    out
+}
+
+fn test_info(id: u32, key: bool) -> FrameInfo { FrameInfo { id, key, w: 1920, h: 1080, at: 5, capture: 1, convert: 2, encode: 3 } }
+
+fn test_data(n: u64, seed: u64) -> Vec<u8> { [((i * 7 + seed) % 251).to_u8() for i in 0..n] }
+
+test "a frame survives splitting, reordering and duplicates" {
+    let d = test_data(3456, 1)
+    let parts = split_frame(test_info(0, true), d)
+    assert parts.len() == 4
+    let a = Assembler.new()
+    assert a.add(parts[3], 1) is .None
+    assert a.add(parts[1], 1) is .None
+    assert a.add(parts[1], 1) is .None
+    assert a.add(parts[0], 1) is .None
+    let f = a.add(parts[2], 1)
+    assert f is .Some(_)
+    if f is .Some(f) {
+        assert f.data == d
+        assert f.info.w == 1920 && f.info.at == 5 && f.info.encode == 3 && f.info.key
+    }
+}
+
+test "missing pieces and whole missing frames are asked for and slot back in" {
+    let a = Assembler.new()
+    let o = Outbox.new()
+    let sent = [split_frame(test_info(i.to_u32(), i == 0), test_data(3000, i)) for i in 0..5u64]
+    for i in 0..5u64 { o.keep(i.to_u32(), sent[i].clone()) }
+    for p in sent[0] { let _ = a.add(p, 1000) }
+    assert a.next == 1 && a.requests(1000).len() == 0
+    // Frame 1 loses its middle, frame 2 everything, frame 3 its end
+    assert a.add(sent[1][0], 2000) is .None
+    assert a.add(sent[1][2], 2000) is .None
+    assert a.add(sent[3][0], 2100) is .None
+    assert a.add(sent[3][1], 2100) is .None
+    let r = a.requests(2200)
+    assert r == [[MSG_AGAIN, 1, 0, 0, 0, 1, 0], [MSG_AGAIN, 2, 0, 0, 0]]
+    // No repeat while the answer is on its way. The end of frame 3 is asked for after a pause.
+    assert a.requests(9000).len() == 0
+    let late = a.requests(15000)
+    assert late.len() == 3 && late[2] == [MSG_AGAIN, 3, 0, 0, 0, 2, 0]
+    let shown: Vec<u32> = []
+    for q in late { for m in o.find(q) {
+        let f = a.add(m, 16000)
+        while f is .Some(g) { assert g.data == test_data(3000, g.info.id.to_u64()); shown.push(g.info.id); f = a.ready() }
+    } }
+    assert shown == [1, 2, 3]
+    assert a.lost == 0 && a.saved == 3 && !a.need_key && a.slots.len() == 0
+}
+
+test "a spare piece replaces a lost one" {
+    for per in [1u64, 3, 5, 10] { for size in [10u64, 1100, 1101, 9000] {
+        let d = test_data(size, per)
+        let parts = split_frame(test_info(0, true), d)
+        let spares = spare_pieces(test_info(0, true), d, per)
+        assert spares.len() == (parts.len() + per - 1) / per
+        for gone in 0..parts.len() {
+            // Spare pieces may come first, last or twice
+            for early in [true, false] {
+                let a = Assembler.new()
+                let all: Vec<Vec<u8>> = []
+                if early { for s in spares { all.push(s.clone()); all.push(s.clone()) } }
+                for i in 0..parts.len() { if i != gone { all.push(parts[i].clone()) } }
+                if !early { for s in spares { all.push(s.clone()) } }
+                let shown: u64 = 0
+                for m in all { if a.add(m, 1000) is .Some(f) { assert f.data == d; shown += 1 } }
+                // Early ones also fill gaps whose own piece is still on its way
+                assert shown == 1 && (if early { a.healed >= 1 } else { a.healed == 1 })
+                assert a.requests(9000).len() == 0
+            }
+        }
+    } }
+}
+
+test "strange spare pieces do no harm" {
+    let a = Assembler.new()
+    let s = spare_pieces(test_info(0, true), test_data(3000, 1), 2)[0]
+    for (at, v) in [(6u64, 9u8), (8, 0), (34, 0), (34, 99), (37, 0), (39, 9)] {
+        let bad = s.clone()
+        bad[at] = v
+        assert a.add(bad, 1) is .None
+    }
+    assert a.add(s.view_of()[0..41], 1) is .None && a.slots.len() == 0
+    assert spare_pieces(test_info(0, true), [], 5).len() == 0
+}
+
+test "repeats wait for the network's own delay" {
+    let a = Assembler.new()
+    a.trip = 60000
+    let _ = a.add(split_frame(test_info(0, true), test_data(10, 0))[0], 1)
+    let _ = a.add(split_frame(test_info(2, false), test_data(10, 0))[0], 1000)
+    assert a.requests(1000).len() == 1 && a.requests(60000).len() == 0 && a.requests(77000).len() == 1
+    // Still waiting where it would have given up on a quick network
+    assert a.requests(155000).len() == 1 && a.lost == 0
+}
+
+test "what never arrives is given up, and a complete picture recovers" {
+    let a = Assembler.new()
+    assert a.wants_key(1)
+    assert a.add(split_frame(test_info(0, true), test_data(10, 0))[0], 1) is .Some(_)
+    assert !a.wants_key(1)
+    assert a.add(split_frame(test_info(2, false), test_data(10, 0))[0], 1000) is .None
+    assert a.requests(1000).len() == 1
+    assert a.requests(152000).len() == 0
+    assert a.need_key && a.lost == 1 && a.wants_key(152000)
+    // Frames that build on the lost one are of no use, but those after a new complete picture are
+    assert a.add(split_frame(test_info(3, false), test_data(10, 0))[0], 153000) is .None
+    let key = split_frame(test_info(4, true), test_data(2000, 0))
+    assert a.add(key[0], 153000) is .None
+    assert !a.wants_key(153000)
+    assert a.add(split_frame(test_info(5, false), test_data(10, 0))[0], 153500) is .None
+    assert a.requests(154000) == [[MSG_AGAIN, 4, 0, 0, 0, 1, 0]]
+    assert a.add(key[1], 155000) is .Some(_)
+    assert a.ready() is .Some(_)
+    assert a.next == 6 && a.slots.len() == 0
+}
+
+test "strange requests get no answer" {
+    let o = Outbox.new()
+    o.keep(3, split_frame(test_info(3, true), test_data(10, 0)))
+    assert o.find([MSG_AGAIN, 3, 0, 0, 0]).len() == 1
+    assert o.find([MSG_AGAIN, 3, 0, 0, 0, 9, 0]).len() == 0
+    assert o.find([MSG_AGAIN, 35, 0, 0, 0]).len() == 0
+    assert o.find([MSG_AGAIN, 3, 0, 0]).len() == 0
+    assert o.find([]).len() == 0
+}
+
+test "half the pieces lost at random still gives every frame" {
+    let a = Assembler.new()
+    let o = Outbox.new()
+    let (dice, now, shown): (u64, u64, u64) = (1, 0, 0)
+    let waiting: Vec<Vec<u8>> = []
+    for i in 0..60u64 {
+        let parts = split_frame(test_info(i.to_u32(), i == 0), test_data(5000, i))
+        o.keep(i.to_u32(), parts.clone())
+        for p in parts { waiting.push(p.clone()) }
+        for _ in 0..12 {
+            now += 13000
+            let arriving = waiting.clone()
+            waiting = []
+            for p in arriving {
+                dice = (dice * 1103515245 + 12345) % 2147483648
+                // The first frame has to get through for this test to have a start
+                if i > 0 && dice / 65536 % 2 == 0 { continue }
+                let f = a.add(p, now)
+                while f is .Some(g) { assert g.data == test_data(5000, g.info.id.to_u64()); shown += 1; f = a.ready() }
+            }
+            for q in a.requests(now + 5000) { for m in o.find(q) { waiting.push(m.clone()) } }
+        }
+    }
+    assert a.lost == 0 && shown >= 58
+}
+
+/// One H.264 frame unpacked for Apple's decoder: settings apart, and each piece prefixed by its length.
+pub struct Unpacked { sps: Vec<u8>, pps: Vec<u8>, body: Vec<u8> }
+
+/// Encoders on Windows separate the pieces with 00 00 01 marks instead of lengths.
+pub fn unpack_h264(d: [u8]) -> Unpacked {
+    let u = Unpacked { sps: [], pps: [], body: [] }
+    let body = std.bytes.Bytes.with_capacity(d.len + 64)
+    let start = next_mark(d, 0)
+    while start < d.len {
+        let from = start + 3
+        let next = next_mark(d, from)
+        let to = next
+        // Zeros before the next mark belong to the mark
+        while to > from && d[to - 1] == 0 { to -= 1 }
+        if to > from {
+            let kind = d[from] & 31
+            if kind == 7 { u.sps = copy_of(d[from..to]) }
+            else if kind == 8 { u.pps = copy_of(d[from..to]) }
+            else if kind != 9 {
+                body.push_u32_be((to - from).to_u32())
+                body.push_bytes(d[from..to])
+            }
+        }
+        start = next
+    }
+    u.body = body.into_vec()
+    u
+}
+
+fn copy_of(d: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(d.len)
+    b.push_bytes(d)
+    b.into_vec()
+}
+
+/// Where the next 00 00 01 starts, or the end.
+fn next_mark(d: [u8], from: u64) -> u64 {
+    let i = from + 2
+    while i < d.len {
+        let c = d[i]
+        if c > 1 { i += 3 }
+        else if c == 1 && d[i - 1] == 0 && d[i - 2] == 0 { return i - 2 }
+        else { i += 1 }
+    }
+    d.len
+}
+
+test "H.264 pieces are found and relabelled" {
+    let d: Vec<u8> = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 9, 0, 0, 3, 1, 7, 0, 0, 1, 0x41, 5]
+    let u = unpack_h264(d)
+    assert u.sps == [0x67, 1, 2]
+    assert u.pps == [0x68, 3]
+    assert u.body == [0, 0, 0, 7, 0x65, 9, 0, 0, 3, 1, 7, 0, 0, 0, 2, 0x41, 5]
+    assert unpack_h264([]).body.len() == 0
+}
+
+/// The frame without padding (kind 12), which some encoders add to keep a steady bitrate.
+pub fn without_padding(move d: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let padded = false
+    // A mark may have extra zeros before it. They stay with the piece in front, which is harmless.
+    let start = next_mark(d, 0)
+    out.push_bytes(d[0..start])
+    while start < d.len() {
+        let next = next_mark(d, start + 3)
+        if start + 3 < d.len() && d[start + 3] & 31 == 12 { padded = true } else { out.push_bytes(d[start..next]) }
+        start = next
+    }
+    if padded { out.into_vec() } else { d }
+}
+
+test "padding is removed and nothing else" {
+    let plain: Vec<u8> = [0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x65, 9, 0, 0, 3, 1]
+    assert without_padding(plain.clone()) == plain
+    let d: Vec<u8> = [0, 0, 1, 0x41, 5, 0, 0, 1, 0x0C, 255, 255, 128, 0, 0, 1, 0x41, 6]
+    assert without_padding(d) == [0, 0, 1, 0x41, 5, 0, 0, 1, 0x41, 6]
+    assert without_padding([0, 0, 1, 0x41, 5, 0, 0, 1, 0x0C, 255, 128]) == [0, 0, 1, 0x41, 5]
+    assert without_padding([]).len() == 0
+}
+
+/// Whether this frame carries the video's settings, which only complete pictures do.
+pub fn has_settings(d: [u8]) -> bool {
+    let at = next_mark(d, 0)
+    while at + 3 < d.len {
+        let kind = d[at + 3] & 31
+        if kind == 7 { return true }
+        // Picture data comes last
+        if kind >= 1 && kind <= 5 { return false }
+        at = next_mark(d, at + 3)
+    }
+    false
+}
+
+/// Whether this is a complete picture, with its settings or without.
+pub fn is_complete(d: [u8]) -> bool {
+    let at = next_mark(d, 0)
+    while at + 3 < d.len {
+        let kind = d[at + 3] & 31
+        if kind >= 1 && kind <= 5 { return kind == 5 }
+        at = next_mark(d, at + 3)
+    }
+    false
+}
+
+test "complete pictures are recognized" {
+    assert is_complete([0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2, 0, 0, 1, 0x65, 1])
+    assert is_complete([0, 0, 0, 1, 9, 16, 0, 0, 1, 0x65, 1])
+    assert !is_complete([0, 0, 0, 1, 9, 16, 0, 0, 1, 0x41, 1])
+    assert has_settings([0, 0, 0, 1, 9, 16, 0, 0, 0, 1, 0x67, 1])
+    assert !has_settings([0, 0, 0, 1, 9, 16, 0, 0, 1, 0x41, 1, 0, 0, 1, 0x67])
+    assert !has_settings([0, 0, 1])
+}

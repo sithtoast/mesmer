@@ -1,0 +1,22 @@
+/// Experiment A: can a Blood program see the Windows lock screen and type a Hello PIN on it?
+Package {
+    name: "a_lockscreen"
+    version: "0.1.0"
+    entry: "a_lockscreen.main"
+    toolchain: "0.0.22"
+    ffi: Ffi {
+        symbols: [
+            "@indirect", "calloc", "free",
+            "GetLastError", "GetModuleFileNameW", "GetCurrentProcess", "CloseHandle", "Sleep",
+            "WTSGetActiveConsoleSessionId", "WTSQuerySessionInformationW", "WTSFreeMemory", "GetStdHandle", "GetConsoleMode", "SetConsoleMode", "ReadConsoleW",
+            "OpenSCManagerW", "CreateServiceW", "StartServiceW", "QueryServiceStatus", "DeleteService",
+            "CloseServiceHandle", "StartServiceCtrlDispatcherW", "RegisterServiceCtrlHandlerW", "SetServiceStatus",
+            "OpenProcessToken", "DuplicateTokenEx", "SetTokenInformation", "CreateProcessAsUserW", "RegGetValueW",
+            "OpenInputDesktop", "SetThreadDesktop", "CloseDesktop", "GetUserObjectInformationW", "LockWorkStation",
+            "SendInput", "VkKeyScanW", "MapVirtualKeyW",
+            "CreateDXGIFactory1", "D3D11CreateDevice",
+            "a_lockscreen_service_main", "a_lockscreen_service_control",
+        ]
+        windows: Link { libs: ["kernel32", "user32", "advapi32", "wtsapi32", "dxgi", "d3d11"] }
+    }
+}

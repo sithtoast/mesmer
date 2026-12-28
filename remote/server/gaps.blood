@@ -1,0 +1,93 @@
+/// `server gaps`: how evenly Windows draws the screen, watched from outside. Works with or without a viewer, and next
+/// to other remote programs, so that they can be compared. It only counts: no picture is copied, saved or sent.
+namespace server
+
+/// In microseconds: more than this between two pictures is a gap.
+const GAP: u64 = 25000
+
+struct Gaps { start: u64, before: u64, drawn: u64
+    /// Pictures that came and went between two looks. Their exact times aren't known, so they never count as a gap.
+    missed: u64
+    /// When each gap ended and how long it was, how many pictures came in each 10 seconds, and how often the next
+    /// picture came after about 8, 17 and 25 ms, or later.
+    gaps: Vec<(u64, u64)>, tens: Vec<u64>, steps: [u64; 4]
+}
+
+fn Gaps.new(start: u64) -> Gaps { Gaps { start, before: 0, drawn: 0, missed: 0, gaps: [], tens: [], steps: [0; 4] } }
+
+/// Windows drew a picture at `at`, and `count` of them since the last look.
+fn Gaps.add(mut g: Gaps, at: u64, count: u64) {
+    let n = std.num.max(count, 1)
+    g.drawn += n
+    let ten = if at > g.start { (at - g.start) / 10000000 } else { 0 }
+    while g.tens.len() <= ten && g.tens.len() < 100 { g.tens.push(0) }
+    if ten < g.tens.len() { g.tens[ten] += n }
+    if n > 1 { g.missed += n - 1 } else if g.before > 0 && at > g.before {
+        let step = at - g.before
+        let i: u64 = if step < 12500 { 0 } else if step < 20800 { 1 } else if step <= GAP + 4000 { 2 } else { 3 }
+        g.steps[i] += 1
+        if step > GAP { g.gaps.push((at, step)) }
+    }
+    g.before = at
+}
+
+/// Whole milliseconds, up to 40 of them.
+fn Gaps.lengths(g: Gaps, ten: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for (at, step) in g.gaps {
+        if (at - g.start) / 10000000 != ten { continue }
+        n += 1
+        if n <= 40 { out.push(" ${(step + 500) / 1000}") }
+    }
+    if n == 0 { "none" } else { "$n:$out${if n > 40 { " ..." } else { "" }}" }
+}
+
+fn Gaps.words(g: Gaps, seconds: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..g.tens.len() { out.push("${i * 10}-${i * 10 + 10} s: ${g.tens[i] / 10} pictures a second. Gaps over 25 ms: ${g.lengths(i)}") }
+    let all = std.num.max(g.steps[0] + g.steps[1] + g.steps[2] + g.steps[3], 1)
+    out.push("All: ${g.drawn / std.num.max(seconds, 1)} a second, ${g.gaps.len()} gaps, ${g.missed} pictures not timed. The next picture came after 8 ms ${g.steps[0] * 100 / all}%, 17 ms ${g.steps[1] * 100 / all}%, 25 ms ${g.steps[2] * 100 / all}%, later ${g.steps[3] * 1000 / all} in 1000")
+    out
+}
+
+test "gaps are found, but not when we looked too late" {
+    let g = Gaps.new(1000000)
+    for i in 0..100u64 { g.add(1000000 + i * 8333, 1) }
+    assert g.gaps.len() == 0 && g.steps[0] == 99 && g.drawn == 100
+    g.add(1000000 + 109 * 8333, 1)
+    assert g.gaps.len() == 1 && g.gaps[0].1 == 83330 && g.steps[3] == 1
+    // Ten pictures in that time: we were late, not Windows
+    g.add(1000000 + 119 * 8333, 10)
+    assert g.gaps.len() == 1 && g.missed == 9 && g.drawn == 111
+    g.add(11500000, 1)
+    assert g.tens == [111, 1] && g.lengths(0) == "1: 83" && g.words(20).len() == 3
+}
+
+pub fn watch_gaps(name: str, seconds: u64) needs { std.sys.Stdio, Sys, Media, Com, std.Unsafe } fails { WinError } {
+    start_windows()?
+    say("--- Pictures \"$name\": starts in 10 seconds and takes $seconds. Go to the game and keep moving. ---")
+    Sys.sleep(10000)
+    let begin = now()
+    let g = Gaps.new(begin)
+    let (opened, why): (u64, u32) = (0, 0)
+    while now() < begin + seconds * 1000000 {
+        // The size only matters for sending, which doesn't happen here
+        try {
+            let screen = open_screen(640, 360)?
+            defer screen.close()
+            opened += 1
+            if opened == 1 { say("Screen ${screen.from_w}x${screen.from_h}, ${screen.fps} a second at most, on ${screen.card.name}") }
+            while now() < begin + seconds * 1000000 {
+                if screen.look(100)? is .Some((at, count)) { if at > begin { g.add(at, count) } }
+            }
+        } catch {
+            // Windows takes the screen away whenever the resolution or the desktop changes
+            WinError { code, .. } => { why = code; g.before = 0; Sys.sleep(200) }
+        }
+    }
+    if opened == 0 { fail WinError { step: "watch the screen", code: why } }
+    for line in g.words(seconds) { say(line) }
+    if opened > 1 { say("Windows took the screen away ${opened - 1} times, such as for another resolution (code ${code_text(why)})") }
+    say("--- End of \"$name\" ---")
+}

@@ -1,0 +1,258 @@
+/// Encode a test clip to raw H.264 bytes, then decode those bytes as if they came off the network.
+namespace c_video
+
+pub const BGRA: u32 = 0x42475241u32
+/// The decoder's native layout: brightness and color in separate planes, 8 bits, video range.
+pub const NV12: u32 = 0x34323076u32
+pub const AVC1: u32 = 0x61766331u32
+
+/// An Apple call that returned a non-zero status, and where.
+@derive(Show)
+pub struct AppleError { step: str, status: i32 }
+
+pub fn ok(status: i32, step: str) fails { AppleError } {
+    if status != 0 { fail AppleError { step: step.clone(), status } }
+}
+
+/// Callback slot layout, three words: [0] retained object, [1] status, [2] frames seen.
+@c_fn("c_video_on_encoded")
+pub fn on_encoded(slot: u64, _src: u64, status: i32, _flags: u32, sb: u64) {
+    provide { Cf, std.Unsafe } {
+        let p = std.ffi.MutPtr.from_raw<u64>(slot)
+        p.write_at(1, status.to_i64().to_u64())
+        if sb != 0 { p.write_at(0, Cf.retain(sb)) }
+        p.write_at(2, p.read_at(2) + 1)
+    }
+}
+
+@c_fn("c_video_on_decoded")
+pub fn on_decoded(slot: u64, _src: u64, status: i32, _flags: u32, img: u64, move _pts: CmTime, move _dur: CmTime) {
+    provide { Cf, std.Unsafe } {
+        let p = std.ffi.MutPtr.from_raw<u64>(slot)
+        p.write_at(1, status.to_i64().to_u64())
+        if img != 0 { p.write_at(0, Cf.retain(img)) }
+        p.write_at(2, p.read_at(2) + 1)
+    }
+}
+
+pub fn cf_int(n: i32) -> u64 needs { Cf } {
+    let v: i32 = n
+    Cf.number(0, 3, mut v)
+}
+
+pub fn new_dict() -> u64 needs { Cf } { Cf.dict(0, 0, Cf.key_cb(), Cf.value_cb()) }
+
+/// GPU-shareable frames, for both the encoder's input and the decoder's output.
+pub fn frame_attrs(format: u32) -> u64 needs { Cf, Cv, std.Unsafe } {
+    let d = new_dict()
+    let fmt = cf_int(format.to_i32())
+    let props = new_dict()
+    Cf.dict_set(d, Cv.k_format().read(), fmt)
+    Cf.dict_set(d, Cv.k_metal().read(), Cf.yes().read())
+    Cf.dict_set(d, Cv.k_surface().read(), props)
+    Cf.release(fmt)
+    Cf.release(props)
+    d
+}
+
+pub fn frame_time(i: u64) -> CmTime { CmTime { value: i.to_i64(), timescale: 60, flags: 1, epoch: 0 } }
+priv const NO_TIME: CmTime = CmTime { value: 0, timescale: 0, flags: 0, epoch: 0 }
+
+/// Fast, detailed, whole-screen motion that a video encoder finds hard, like a busy game.
+@overflow(wrap)
+priv fn game(x: u64, y: u64, n: u64) -> u32 {
+    let u = (x + n * 23) / 8
+    let v = (y + n * 11) / 8
+    let k = u * 2654435761 + v * 40503 + (n / 2) * 7919
+    let e = (k ^ (k >> 15)) * 2246822519
+    let r = 64 + ((e >> 8) & 127)
+    let g = 64 + ((e >> 16) & 127)
+    let b = 64 + ((e >> 24) & 127)
+    (0xFF000000 | (r << 16) | (g << 8) | b).to_u32()
+}
+
+/// One BGRA pixel of frame `n`: window-like panels, text-like detail, and a bar that moves.
+@overflow(wrap)
+pub fn pattern(x: u64, y: u64, n: u64, w: u64, heavy: bool) -> u32 {
+    if heavy { return game(x, y, n) }
+    let bar = (n * 16) % w
+    if x >= bar && x < bar + 96 { return 0xFF20C0F0u32 }
+    let scroll = y + n * 4
+    let in_panel = x > w / 8 && x < w - w / 8
+    if in_panel {
+        let cell = (x / 3) * 2654435761 + (scroll / 3) * 40503
+        let ink = (scroll % 27) < 15 && ((cell >> 13) & 3) == 0
+        return if ink { 0xFF303030u32 } else { 0xFFF4F4F4u32 }
+    }
+    let r = (x * 255 / w) & 255
+    let g = (y / 8) & 255
+    (0xFF000000 | (r << 16) | (g << 8) | 0x60).to_u32()
+}
+
+pub fn draw_pattern(pb: u64, w: u64, h: u64, n: u64, heavy: bool) needs { Cv, std.Unsafe } fails { AppleError } {
+    ok(Cv.lock(pb, 0), "lock source")?
+    let base = Cv.base(pb)
+    let stride = Cv.stride(pb)
+    for y in 0..h {
+        let row = std.ffi.MutPtr.from_raw<u32>(base + y * stride)
+        for x in 0..w { row.write_at(x, pattern(x, y, n, w, heavy)) }
+    }
+    ok(Cv.unlock(pb, 0), "unlock source")?
+}
+
+/// What would travel over the network: parameter sets once, then one payload per frame.
+pub struct Clip { sps: Vec<u8>, pps: Vec<u8>, frames: Vec<Vec<u8>> }
+
+priv fn copy_mem(src: u64, len: u64) -> Vec<u8> needs { std.Unsafe } {
+    let p = std.ffi.Ptr.from_raw<u8>(src)
+    let v: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len { v.push(p.read_at(i)) }
+    v
+}
+
+priv fn param_set(fmt: u64, i: u64) -> Vec<u8> needs { Cm, std.Unsafe } fails { AppleError } {
+    let p: u64 = 0
+    let n: u64 = 0
+    ok(Cm.param_set(fmt, i, mut p, mut n, 0, 0), "read parameter set")?
+    copy_mem(p, n)
+}
+
+pub fn encode_clip(w: u64, h: u64, count: u64, bitrate: i32, heavy: bool) -> Clip needs { Sys, Cf, Cv, Cm, Vt, Callbacks, std.Unsafe } fails { AppleError } {
+    let slot = Sys.calloc(3, 8)
+    let attrs = frame_attrs(BGRA)
+    let session: u64 = 0
+    ok(Vt.enc_new(0, w.to_i32(), h.to_i32(), AVC1, 0, attrs, 0, Callbacks.encoded(), slot, mut session), "create encoder")?
+    ok(Vt.set(session, Vt.k_realtime().read(), Cf.yes().read()), "encoder realtime")?
+    ok(Vt.set(session, Vt.k_reorder().read(), Cf.no().read()), "encoder no reordering")?
+    ok(Vt.set(session, Vt.k_bitrate().read(), cf_int(bitrate)), "encoder bitrate")?
+    ok(Vt.set(session, Vt.k_gop().read(), cf_int(100000)), "encoder keyframes")?
+    ok(Vt.set(session, Vt.k_fps().read(), cf_int(60)), "encoder fps")?
+    let clip = Clip { sps: [], pps: [], frames: [] }
+    let p = std.ffi.MutPtr.from_raw<u64>(slot)
+    for i in 0..count {
+        let pb: u64 = 0
+        ok(Cv.create(0, w, h, BGRA, attrs, mut pb), "create source frame")?
+        draw_pattern(pb, w, h, i, heavy)?
+        p.write_at(0, 0)
+        ok(Vt.enc_frame(session, pb, move frame_time(i), move NO_TIME, 0, 0, 0), "encode")?
+        ok(Vt.enc_finish(session, move frame_time(i)), "finish encode")?
+        ok(p.read_at(1).to_i64().to_i32(), "encoder callback")?
+        let sb = p.read_at(0)
+        if sb == 0 { fail AppleError { step: "encoder dropped a frame", status: 0 } }
+        if i == 0 {
+            let fmt = Cm.format_of(sb)
+            clip.sps = param_set(fmt, 0)?
+            clip.pps = param_set(fmt, 1)?
+        }
+        let bb = Cm.data_of(sb)
+        let n = Cm.data_len(bb)
+        let tmp = Sys.calloc(n, 1)
+        ok(Cm.copy_out(bb, 0, n, tmp), "copy payload")?
+        clip.frames.push(copy_mem(tmp, n))
+        Sys.free(tmp)
+        Cf.release(sb)
+        Cf.release(pb)
+    }
+    Vt.enc_end(session)
+    Cf.release(session)
+    Cf.release(attrs)
+    Sys.free(slot)
+    clip
+}
+
+pub struct Decoder { session: u64, format: u64, slot: u64, hardware: bool }
+
+priv fn to_c(bytes: [u8]) -> u64 needs { Sys, std.Unsafe } {
+    let mem = Sys.calloc(bytes.len, 1)
+    let p = std.ffi.MutPtr.from_raw<u8>(mem)
+    for i in 0..bytes.len { p.write_at(i, bytes[i]) }
+    mem
+}
+
+pub fn open_decoder(clip: Clip, format: u32) -> Decoder needs { Sys, Cf, Cv, Cm, Vt, Callbacks, std.Unsafe } fails { AppleError } {
+    let sps = to_c(clip.sps)
+    let pps = to_c(clip.pps)
+    let ptrs = Sys.calloc(2, 8)
+    let sizes = Sys.calloc(2, 8)
+    let pp = std.ffi.MutPtr.from_raw<u64>(ptrs)
+    let ps = std.ffi.MutPtr.from_raw<u64>(sizes)
+    pp.write_at(0, sps)
+    pp.write_at(1, pps)
+    ps.write_at(0, clip.sps.len())
+    ps.write_at(1, clip.pps.len())
+    let desc: u64 = 0
+    ok(Cm.format_from(0, 2, ptrs, sizes, 4, mut desc), "format from parameter sets")?
+    Sys.free(sps)
+    Sys.free(pps)
+    Sys.free(ptrs)
+    Sys.free(sizes)
+    let spec = new_dict()
+    Cf.dict_set(spec, Vt.k_need_hw().read(), Cf.yes().read())
+    let attrs = frame_attrs(format)
+    let slot = Sys.calloc(3, 8)
+    let session: u64 = 0
+    let cb = DecodeCallback { func: Callbacks.decoded().raw(), refcon: slot }
+    ok(Vt.dec_new(0, desc, spec, attrs, cb, mut session), "create hardware decoder")?
+    ok(Vt.set(session, Vt.k_dec_realtime().read(), Cf.yes().read()), "decoder realtime")?
+    let hw: u64 = 0
+    ok(Vt.get(session, Vt.k_using_hw().read(), 0, mut hw), "ask if hardware")?
+    let hardware = hw != 0 && Cf.bool_value(hw) != 0
+    Cf.release(spec)
+    Cf.release(attrs)
+    Decoder { session, format: desc, slot, hardware }
+}
+
+/// Decode one payload. Returns a GPU-shareable frame the caller must release.
+pub fn Decoder.decode(d: Decoder, payload: [u8], i: u64) -> u64 needs { Cf, Cm, Fill, Vt, std.Unsafe } fails { AppleError } {
+    let bb: u64 = 0
+    // flag 1: allocate the memory now, so the bytes can be copied in
+    ok(Cm.block(0, 0, payload.len, 0, 0, 0, payload.len, 1, mut bb), "create block")?
+    ok(Fill.bytes(payload, bb, 0, payload.len), "fill block")?
+    let timing = CmTiming { duration: NO_TIME, pts: frame_time(i), dts: NO_TIME }
+    let sb: u64 = 0
+    ok(Cm.sample(0, bb, d.format, 1, 1, timing, 0, 0, mut sb), "create sample")?
+    let p = std.ffi.MutPtr.from_raw<u64>(d.slot)
+    p.write_at(0, 0)
+    // flags 0: the callback has run by the time this returns
+    ok(Vt.dec_frame(d.session, sb, 0, 0, 0), "decode")?
+    ok(p.read_at(1).to_i64().to_i32(), "decoder callback")?
+    Cf.release(sb)
+    Cf.release(bb)
+    let img = p.read_at(0)
+    if img == 0 { fail AppleError { step: "decoder dropped a frame", status: 0 } }
+    img
+}
+
+pub fn Decoder.close(move d: Decoder) needs { Sys, Cf, Vt } {
+    Vt.dec_end(d.session)
+    Cf.release(d.session)
+    Cf.release(d.format)
+    Sys.free(d.slot)
+}
+
+/// Average difference per color channel (0 to 255) between BGRA pixels at `base` and original frame `n`.
+pub fn pixel_error(base: u64, stride: u64, w: u64, h: u64, n: u64, heavy: bool) -> f64 needs { std.Unsafe } {
+    let sum: u64 = 0
+    let samples: u64 = 0
+    for yi in 0..h / 7 {
+        let row = std.ffi.Ptr.from_raw<u32>(base + yi * 7 * stride)
+        for xi in 0..w / 7 {
+            let a = row.read_at(xi * 7)
+            let b = pattern(xi * 7, yi * 7, n, w, heavy)
+            for s in 0..3u32 {
+                let ca = (a >> (s * 8)) & 255
+                let cb = (b >> (s * 8)) & 255
+                sum += (if ca > cb { ca - cb } else { cb - ca }).to_u64()
+                samples += 1
+            }
+        }
+    }
+    sum.to_f64() / samples.to_f64()
+}
+
+pub fn picture_error(img: u64, w: u64, h: u64, n: u64, heavy: bool) -> f64 needs { Cv, std.Unsafe } fails { AppleError } {
+    ok(Cv.lock(img, 1), "lock decoded")?
+    let e = pixel_error(Cv.base(img), Cv.stride(img), w, h, n, heavy)
+    ok(Cv.unlock(img, 1), "unlock decoded")?
+    e
+}

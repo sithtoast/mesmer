@@ -1,0 +1,232 @@
+# Mesmer: remote desktop in Blood
+
+A Windows service and a Mac app. You see and control the PC from the Mac, from its sign-in page on, while Windows' "only allow Windows Hello sign-in" setting stays on. Its sound plays on the Mac, a game controller connected to the Mac works in the PC's games, copied text, pictures and files are shared, and the PC can switch to a resolution that suits the Mac. The [plan](../PLAN.md) has the rest.
+
+## Set up the PC, once
+
+Open PowerShell with **Run as administrator**, in the folder with `server.exe`:
+
+```powershell
+.\server.exe install
+```
+
+That copies it to `C:\Program Files\Blood Remote` and starts it as a service, now and whenever the PC starts. Run the same to update it. The folder, the service (`BloodRemote`) and the mouse driver keep the project's first name, Blood Remote, and so do the Mac's settings in `~/.blood-remote`. That way an update keeps your pairing. You can add a maximum height and a bitrate in Mbps, such as `install 1080 20`. The defaults are 1440 and 30. Pictures are never wider than 4096 pixels, because graphics cards tend to refuse more. If yours refuses that too, the server tries smaller ones.
+
+**Windows Defender may remove it,** calling it `Behavior:Win32/DefenseEvasion.A!ml`. That's a guess from its behavior: a new, unsigned program that installs a SYSTEM service. Whether to allow it is your decision. An exception means Defender no longer protects you from that file, even if it has a flaw. An exclusion for just `C:\Program Files\Blood Remote\server.exe` is narrower than "Allow on device", which allows that warning for every program.
+
+## Pair, once
+
+1. Open **Mesmer** on the Mac. Its title bar shows what to run on the PC.
+2. Run that on the PC, in the same administrator window, such as `.\server.exe pair 192.168.1.20`. If the Mac has several addresses, it lists them all.
+3. Both show a 6-digit code. If they're the same, say yes on both.
+
+To pair with another PC, run `"out/Mesmer.app/Contents/MacOS/viewer" pair`. The Mac remembers one PC at a time.
+
+## More than one address
+
+The PC can look for the Mac at up to 8 addresses, such as one on your home network and one on Tailscale. It calls them in turn, a fraction of a second apart, and uses the first that answers. If that one stops working, it finds another by itself about 5 seconds later.
+
+You don't have to pair again. The Mac's window shows its current addresses while it waits for the PC. In PowerShell opened with **Run as administrator**, on the PC:
+
+```powershell
+& "C:\Program Files\Blood Remote\server.exe" addresses 192.168.1.20 100.101.102.103
+```
+
+- **List the fastest first.** It gets a small head start, so at home the local network is used and not Tailscale.
+- **The list replaces the old one,** so include every address you want to keep. Without any, the command shows the current list.
+- **If the viewer is open,** it loses the PC for a moment. If none of the addresses is right, only the Mac's name on the local network is left to find it by, so check them before doing this from far away.
+- **For Tailscale,** both computers need it running, on the PC also before anyone signs in ("Run unattended" in its menu).
+- Only IPv4 addresses work.
+
+## Every day
+
+Open **Mesmer**, and use Touch ID or your Mac password. If the PC is locked, press Space and type your PIN on its own sign-in page.
+
+## Resolution
+
+The **Resolution** menu at the top of the Mac's screen has three kinds of choices. The Mac remembers yours.
+
+- **The PC's Own** changes nothing on the PC.
+- **Match This Mac** switches the PC to the closest resolution it has, so text is easier to read. In full screen, black bars remain if the PC has none of the Mac's shape.
+- **A size** does the same for that size.
+
+## Windows that don't fit
+
+A smaller resolution can leave windows off the screen or too large for it. The **Windows** menu takes care of that:
+
+- **Fit Windows to the Screen** is on at first. When you connect, windows that don't fit are moved into view, and made smaller if they have to be. When you leave, they go back to where they were, even if you moved them meanwhile.
+- **Gather All Windows Now** does it once more, for windows that got lost along the way.
+- **Zoom** sets how large Windows shows things, while you're connected. At a small resolution, Windows doesn't offer the largest ones and uses the closest.
+
+Windows on the PC's other screens come to the main one, because that's the one you see. If the PC uses a custom zoom, the zoom choices do nothing, and the PC's log says so.
+
+## The PC's own screen
+
+The PC's own screen changes too while you're connected. It goes back when you close the viewer, 10 seconds after a lost connection, or if the server crashes.
+
+## Copy and paste
+
+Text, pictures, files and folders that you copy on one computer can be pasted on the other. Text can be up to 1 MB, and a picture up to 100 MB as a PNG.
+
+- **From the Mac:** what you copied last goes to the PC when you click into the viewer, including text you copied before opening it.
+- **From the PC:** what you copy goes to the Mac while the viewer is in front.
+- **Private text stays put.** Copies that a password manager marks as private aren't shared. Not every app marks them.
+- **While the PC is locked,** text from the Mac waits in the PC's memory and reaches its clipboard after you sign in.
+- **Turn it off** with **Clipboard > Share What You Copy**.
+
+### Pictures
+
+This is for screenshots, and for pictures copied from inside a program or a web page.
+
+- **From the Mac to the PC:** the picture travels when a program on the PC first asks for it, usually when you paste. Keep the viewer open until then.
+- **From the PC to the Mac:** it comes over right away. Paste once the box says it's ready.
+- **If a copy has both text and a picture,** such as cells from a spreadsheet, the text is shared. If the text is only a web address, the picture is.
+- **See-through parts** become white in Windows programs that can't show them.
+- **Both computers need this version.** Otherwise the picture arrives as a file named `Picture.png`.
+
+### Files
+
+A box at the top of the picture shows the progress, the speed and the time left.
+
+- **From the Mac to the PC:** copy in Finder, click into the viewer, and paste in Explorer. The files travel when you paste. To stop, cancel in Explorer.
+- **From the PC to the Mac:** copy in Explorer while the viewer is in front. Up to 100 MB comes over right away. For more, choose **Clipboard > Get Copied Files**. Paste in Finder once the box says the files are ready. **Clipboard > Stop Copying** cancels.
+- **Up to 5,000 files and folders** at a time. Links and anything that can't be read are left out. Characters that Windows doesn't allow in names become `_`.
+- **Keep the viewer open** until pasting on the PC is done, because the files come straight from the Mac.
+- **Files from the PC** are first kept in `~/Library/Caches/Blood Remote`. The next time the app starts, they're deleted, unless they're still on the Mac's clipboard.
+
+macOS may ask whether Mesmer may read your Desktop, Documents or Downloads folder. Without that, it can't copy files from there.
+
+The first time, macOS may ask whether Mesmer may paste from other apps.
+
+## Sound
+
+What the PC plays comes out of whatever the Mac uses for sound. Under **Sound** in the menu bar:
+
+- **Play the PC's Sound** is on at first. Off means that the PC doesn't record or send any.
+- **Silence the PC's Speakers** mutes them while you're connected, and only while the sound plays on the Mac. Afterwards they're as before, also after a power cut. On some PCs this may silence the Mac too, which depends on the sound card.
+
+Good to know:
+
+- It works while someone is signed in on the PC, also when it's locked.
+- The PC needs a sound output that Windows lists in its sound settings. Some copy-protected video stays silent.
+- It's about a twentieth of a second behind, or more on a restless network. Bluetooth headphones add their own delay.
+- While a menu is open on the Mac, the sound pauses, like the picture.
+- The Mac's microphone is never used.
+
+## Slow or bad networks
+
+This works by itself, and there's nothing to set:
+
+- **Lost packets:** the PC sends spare ones, so most gaps are filled without waiting. Sound is sent twice for the same reason, about 3.5 Mbps in all.
+- **Too little room:** the PC sends less detail for a while, and goes back up once the network allows it.
+
+The title bar shows what's happening: the picture's size and speed, the delay at each step, how much arrives, and how much gets lost on the way. If the PC doesn't have the resolution you picked, it says so there.
+
+## Games
+
+Many games need to know how far the mouse moves, not where the pointer is. The viewer switches by itself: while the PC hides its pointer, the game has the mouse, and your Mac's pointer is hidden too. In the game's menus, the pointer works as usual.
+
+- **To get the mouse back,** press **Control-Option-Command-G**, or Command-Tab to another app.
+- **Mouse > Game Mode** and the same keys turn the switching off and on. It's on each time you open the app.
+- **If the view turns too fast,** lower the sensitivity in the game, or turn off "Enhance pointer precision" in Windows' mouse settings.
+- **If menus react but things in the game's scene don't,** the PC probably has no mouse attached, see below.
+- **Anti-cheat software** in some online games blocks input from remote-control programs, and a game's rules may forbid it.
+
+### Games that need a mouse on the PC
+
+Some games, such as Fortnite, ignore the pointer in their 3D scenes if the PC has no mouse, even if nobody uses it. A mouse on a monitor's USB hub can disappear when the monitor is off. `.\server.exe devices` shows how many mice count for such games. Either plug a mouse or its receiver straight into the PC, or let Mesmer show the PC a mouse of its own that never moves. In PowerShell opened with **Run as administrator**, in the folder with `server.exe` and `mouse.dll`:
+
+```powershell
+.\server.exe mouse on
+```
+
+- **From the Mac:** **Mouse > Give Games a Mouse if the PC Has None** turns it off and on while you're connected, and is remembered. It doesn't install anything. If the driver is missing, it says so.
+- **It's only there when needed:** while you're connected and no other mouse counts. It appears about a second after you connect, and also goes away if the server crashes.
+- **What it changes:** it installs a small driver, which runs outside Windows' kernel. Microsoft hasn't signed it, so Windows also gets a certificate to trust. The certificate is made on your PC, and its secret key only exists in memory until the driver is signed. If any step fails, all of it is undone.
+- **Turn it off** with `.\server.exe mouse off`, which removes the driver and the certificate. `uninstall` does that too.
+- **It needs Windows 11 on an ordinary (x64) PC.** Windows on ARM refuses the driver.
+- **Anti-cheat software** may object to a driver like this one. If you have a real mouse attached, you don't need it.
+
+## Smooth motion
+
+While something moves, the Mac app writes down every 10 seconds how evenly pictures appear, in `~/.blood-remote/timing.txt`. It only has numbers, and keeps up to the last half hour of motion. The most telling ones:
+
+- **drawn, sent, shown:** pictures per second that Windows drew, the server sent, and the Mac displayed. If "sent" is much lower than "drawn", the PC can't keep up.
+- **uneven:** how far the time between two pictures on the Mac differs from the time between them on the PC, in milliseconds. 0 is perfect.
+- **encode, network:** the first being high points to a busy graphics card, the second to the Wi-Fi.
+
+To see how evenly Windows itself draws, run `.\server.exe gaps NAME` on the PC and go to the game within 10 seconds. After a minute it lists every gap of more than 25 ms. It works on its own, so you can compare Mesmer with another program, or with nobody connected. It only counts: no picture is copied, saved or sent.
+
+The server asks Windows to do its small share of work on the graphics card and processor before a game's. Its log says so if Windows refuses.
+
+## Game controllers
+
+Connect a controller to the Mac by cable or Bluetooth, such as one for Xbox, a DualSense or a DualSense Edge. While the viewer is in front, games on the PC see an Xbox controller. The PC needs no driver.
+
+- **Check that it works on your PC:** choose **Controller > Test on the PC**. A small window opens there and says how it went after a few seconds. You don't need a controller for this, but the PC must be unlocked.
+- **PlayStation buttons:** ✕ is A, ○ is B, □ is X and △ is Y. Pressing the touchpad does the same as Create, which is View on Xbox. Games show pictures of Xbox buttons, unless they have a setting for it.
+- **Not passed on:** rumble, adaptive triggers, motion, swiping on the touchpad, and the PS or Xbox button.
+- **The Edge's back buttons** work if its own profile sets them to an ordinary button. As extra buttons they don't.
+- **One controller at a time,** the one you used last. **Controller > Use This Mac's Controller** turns this off.
+- **Nothing stays pressed.** Everything is let go when you switch to another Mac window, or half a second after the connection is lost. The PC's controller disappears when you close the viewer.
+- **The PC's log** says so if Windows refuses to show a controller.
+
+`"out/Mesmer.app/Contents/MacOS/viewer" pads` lists what macOS calls each button, and which are pressed.
+
+## Keyboard and mouse
+
+Click the window to start. That first click only brings it to the front.
+
+| On the Mac | On the PC |
+|---|---|
+| Control, Option, Shift | Ctrl, Alt, Shift. So copy is **Control-C**, not Command-C |
+| Command | Windows key. A tap opens the Start menu |
+| Delete, Fn-Delete | Backspace, Delete |
+| F13, F14, F15, keypad Clear | Print Screen, Scroll Lock, Pause, Num Lock |
+| Two-finger click and scroll | Right click, scrolling in both directions |
+
+- **Letters follow the PC's keyboard layout.** The Mac sends which key you pressed, not which letter.
+- **macOS keeps some shortcuts,** such as Command-Tab and Command-Space. For switching windows on the PC, use Option-Tab.
+- **Nothing stays pressed.** The PC lets go of everything when you switch to another Mac window, close the viewer, or lose the connection for 1.5 seconds.
+- **It also works on the sign-in page.** It should work in administrator programs and on Windows' dimmed permission prompts too, but those haven't been tested. Command-L locks the PC.
+
+## Good to know
+
+- **The PC calls the Mac**, on UDP port 47800, so Windows' firewall can stay as it is. If the Mac's address changes on the local network, the PC finds it by name. A firewall on the Mac, such as Little Snitch, may ask about it.
+- **Use it only on your own network or a VPN.** Everything is encrypted and strangers get no answer, but Blood's cryptography has not been audited, and this program can control the whole PC.
+- **The PC needs a screen** or a dummy plug, and must be awake.
+- **It shows the screen at the PC itself.** If you're connected with Windows' own Remote Desktop, that's the sign-in page, and signing in there ends the Remote Desktop connection. Your programs stay open.
+- **On Wi-Fi, the picture may stutter twice a second.** That's Apple's device link (AWDL) borrowing the radio. `sudo ifconfig awdl0 down` on the Mac stops it, along with AirDrop and Sidecar, until you run the same with `up`.
+- **Problems on the PC** are written to `C:\Program Files\Blood Remote\log.txt`. What you type or copy never is, nor the names of files.
+- **Remove it** with `.\server.exe uninstall`, from a copy outside Program Files. That deletes its keys too.
+- If Windows says that VCRUNTIME140.dll is missing, install Microsoft's [Visual C++ runtime (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+
+## How it's kept safe
+
+| Part | Runs as | Can do |
+|---|---|---|
+| Service | SYSTEM | Start the screen and network parts, nothing else |
+| Screen | SYSTEM, at the PC's screen | Capture and press keys. Never touches the network |
+| Network | A limited service account without privileges | Talk to the Mac. Can't write files or see the screen |
+| Clipboard | The person signed in, while a viewer is connected | Read and change the clipboard, and read files that were copied |
+| Sound | The person signed in, while a viewer plays sound | Record what the PC plays, and mute its speakers |
+| Controller | SYSTEM, while a controller is connected to the Mac | Show a virtual controller and press its buttons |
+| Paste | The person signed in, once files were copied on the Mac | Hand those files to Explorer, which saves them |
+
+The PC's key is readable only by the system and administrators. The Mac's key is encrypted to its Secure Enclave, which needs Touch ID or your password each time.
+
+## Build it
+
+On the Mac, `./make-app.sh` builds `out/Mesmer.app`. On the PC, with the setup from the [lock-screen test](../experiments/a_lockscreen/README.md#set-up-the-pc-once):
+
+```powershell
+blood build server.main --release --target windows-x64 -o server.exe
+```
+
+`server.exe check` lists the PC's graphics cards and encoders and times them. `blood test` runs the tests. The encryption is checked against a published Noise test vector.
+
+| Folder | What's in it |
+|---|---|
+| `core` | Encryption, pairing, packets, video frames, input and controllers that survive lost packets, sound, pointer pictures. Shared by both sides |
+| `server` | Windows: the service, screen capture, encoding, recording sound, sending, pressing keys, moving the mouse and showing a controller |
+| `viewer` | Mac: key storage, receiving, decoding, drawing, playing sound, reading the keyboard, mouse and controllers |

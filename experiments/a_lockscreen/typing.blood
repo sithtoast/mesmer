@@ -1,0 +1,127 @@
+/// Typing on the lock screen, and only on the lock screen.
+namespace a_lockscreen
+
+/// Whether Windows says this session is locked, or nothing if it won't say.
+pub fn locked() -> Option<bool> needs { Kernel, std.Unsafe } {
+    let p: u64 = 0
+    let bytes: u32 = 0
+    // Our own session; 25 asks for WTSINFOEX, whose lock flag is at byte 16: 0 locked, 1 unlocked
+    if Kernel.session_info(0, 0xFFFFFFFFu32, 25, mut p, mut bytes) == 0 { return .None }
+    let flag = if bytes >= 20 { std.ffi.Ptr.from_raw<u32>(p).read_at(4) } else { 0xFFFFFFFFu32 }
+    Kernel.free_info(p)
+    if flag == 0 { .Some(true) } else if flag == 1 { .Some(false) } else { .None }
+}
+
+/// Which desktop has the keyboard. "Winlogon" is the protected sign-in page. A locked PC first shows
+/// the clock page, which is still on "Default", so this alone can't tell whether the PC is locked.
+pub fn input_desktop() -> str needs { Desk } {
+    let d = Desk.input_desktop(0, 0, 0x10000000)
+    if d == 0 { return "" }
+    let name = name_of(d)
+    let _ = Desk.close(d)
+    name
+}
+
+fn name_of(d: u64) -> str needs { Desk } {
+    let buf: Vec<u16> = []
+    for _ in 0..64 { buf.push(0) }
+    if Desk.info(d, 2, mut buf, 128, 0) == 0 { return "" }
+    let n: u64 = 0
+    while n < 64 && buf[n] != 0 { n += 1 }
+    std.utf16.utf16_to_utf8_lossy(buf.view_of()[0..n])
+}
+
+/// Move this thread to the sign-in page's desktop. Refuses any other desktop.
+pub fn join_lock_screen() needs { Desk, Kernel } fails { WinError } {
+    let d = Desk.input_desktop(0, 0, 0x10000000)
+    if d == 0 { fail WinError { step: "open the sign-in page's desktop", code: Kernel.last_error() } }
+    if name_of(d) != "Winlogon" {
+        let _ = Desk.close(d)
+        fail WinError { step: "the sign-in page is not showing", code: 0 }
+    }
+    yes(Desk.attach(d), "join the sign-in page's desktop")?
+}
+
+/// One key press: the key, and whether Shift is held.
+@derive(Copy, Eq, Show)
+pub struct Key { vk: u16, shift: bool }
+
+/// Reads a `VkKeyScanW` answer. Refuses characters that need Ctrl or Alt, or that this keyboard lacks.
+pub fn parse_key(answer: i16) -> Option<Key> {
+    if answer < 0 { return .None }
+    let bits = answer.to_u16()
+    if (bits >> 8) > 1 { return .None }
+    .Some(Key { vk: bits & 255, shift: (bits >> 8) == 1 })
+}
+
+test "keys keep their Shift and refuse Ctrl and Alt" {
+    assert parse_key(0x0031) == Option.Some(Key { vk: 0x31, shift: false })
+    assert parse_key(0x0131) == Option.Some(Key { vk: 0x31, shift: true })
+    assert parse_key(0x0631) is .None
+    assert parse_key(-1) is .None
+}
+
+fn event(vk: u16, up: bool) -> KeyInput needs { Desk } {
+    KeyInput { kind: 1, pad: 0, vk, scan: Desk.scan_for(vk.to_u32(), 0).to_u16(), flags: if up { 2 } else { 0 }, time: 0, pad2: 0, extra: 0, tail: 0 }
+}
+
+test "the key event is the size Windows expects" { assert std.mem.size_of<KeyInput>() == 40 }
+
+/// Press one key on the sign-in page. Checks first that the PC is locked and that page has the
+/// keyboard, so a PIN digit can never land in an ordinary program.
+pub fn press(k: Key) -> bool needs { Desk, Kernel, std.Unsafe } fails { WinError } {
+    if locked() != Option.Some(true) || input_desktop() != "Winlogon" { return false }
+    send(k)?
+    true
+}
+
+/// Lift the clock page with Space, if the PC is locked. True once the sign-in page shows.
+pub fn lift_clock() -> bool needs { Desk, Kernel, std.Unsafe } fails { WinError } {
+    for _ in 0..3 {
+        if locked() != Option.Some(true) { return false }
+        if input_desktop() != "Winlogon" { send(Key { vk: 0x20, shift: false })? }
+        for _ in 0..30 {
+            if input_desktop() == "Winlogon" { return true }
+            Kernel.sleep(100)
+        }
+    }
+    false
+}
+
+fn send(k: Key) needs { Desk, Kernel } fails { WinError } {
+    let evs: Vec<KeyInput> = []
+    if k.shift { evs.push(event(0x10, false)) }
+    evs.push(event(k.vk, false))
+    evs.push(event(k.vk, true))
+    if k.shift { evs.push(event(0x10, true)) }
+    let n = evs.len().to_u32()
+    if Desk.send(n, evs, 40) != n { fail WinError { step: "send a key", code: Kernel.last_error() } }
+    Kernel.sleep(60)
+}
+
+/// Ask for the PIN in this window without showing it. Returns the keys to press, empty to cancel.
+/// The typed characters are overwritten before returning.
+pub fn ask_pin() -> Vec<Key> needs { Kernel, Desk, std.Unsafe } fails { WinError } {
+    let h = Kernel.std_handle(0xFFFFFFF6u32)
+    let mode: u32 = 0
+    yes(Kernel.get_mode(h, mut mode), "find this window's keyboard")?
+    // Line input without echo
+    yes(Kernel.set_mode(h, 3), "hide typing")?
+    let buf = std.ffi.MutPtr.from_raw<u16>(Kernel.calloc(130, 2))
+    let got: u32 = 0
+    let read = Kernel.read_console(h, buf.raw(), 128, mut got, 0)
+    let read_code = Kernel.last_error()
+    let _ = Kernel.set_mode(h, mode)
+    let keys: Vec<Key> = []
+    let odd = false
+    for i in 0..got.to_u64() {
+        let c = buf.read_at(i)
+        if c != 13 && c != 10 {
+            match parse_key(Desk.key_for(c)) { .Some(k) => keys.push(k), .None => odd = true }
+        }
+        buf.write_at(i, 0)
+    }
+    if read == 0 { fail WinError { step: "read the PIN", code: read_code } }
+    if odd { fail WinError { step: "the PIN has a character this test cannot type", code: 0 } }
+    keys
+}

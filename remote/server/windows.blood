@@ -1,0 +1,407 @@
+/// Makes the PC's windows fit while the viewer uses a smaller screen, and sets how large Windows shows
+/// things. A small program of its own does this on the ordinary desktop, so it also works while the PC is
+/// locked. It remembers how everything was, and puts it back when the viewer leaves or the screen part ends.
+namespace server
+
+pub extern service Desk {
+    fn top(parent: u64) -> u64 = "GetTopWindow";
+    fn near(h: u64, which: u32) -> u64 = "GetWindow";
+    fn visible(h: u64) -> i32 = "IsWindowVisible";
+    fn style(h: u64, which: i32) -> i32 = "GetWindowLongW";
+    fn rect(h: u64, out: u64) -> i32 = "GetWindowRect";
+    fn placement(h: u64, out: u64) -> i32 = "GetWindowPlacement";
+    fn set_placement(h: u64, p: u64) -> i32 = "SetWindowPlacement";
+    fn owner(h: u64, mut process: u32) -> u32 = "GetWindowThreadProcessId";
+    fn place(h: u64, after: u64, x: i32, y: i32, w: i32, h2: i32, flags: u32) -> i32 = "SetWindowPos";
+    fn system(what: u32, a: u32, out: u64, b: u32) -> i32 = "SystemParametersInfoW";
+    fn measure(what: i32) -> i32 = "GetSystemMetrics";
+    fn attribute(h: u64, what: u32, mut out: u32, size: u32) -> i32 = "DwmGetWindowAttribute";
+    fn sizes(flags: u32, mut paths: u32, mut modes: u32) -> i32 = "GetDisplayConfigBufferSizes";
+    fn query(flags: u32, mut n: u32, paths: u64, mut m: u32, modes: u64, topology: u64) -> i32 = "QueryDisplayConfig";
+    fn get_info(p: u64) -> i32 = "DisplayConfigGetDeviceInfo";
+    fn set_info(p: u64) -> i32 = "DisplayConfigSetDeviceInfo";
+}
+
+/// A place on the screen.
+@derive(Copy, Eq)
+struct Box { x: i32, y: i32, w: i32, h: i32 }
+
+/// Whether all of it can be seen in `area`. Windows have invisible edges, so a few pixels don't count.
+fn Box.fits(b: Box, area: Box) -> bool {
+    b.x >= area.x - 12 && b.y >= area.y - 12 && b.x + b.w <= area.x + area.w + 12 && b.y + b.h <= area.y + area.h + 12
+}
+
+/// Where along the smaller screen something goes, so that windows keep their order: what was at the left,
+/// middle or right edge still is.
+fn along(at: i32, size: i32, whole: i32, new_size: i32, start: i32, room: i32) -> i32 {
+    let free = whole - size
+    let left = room - new_size
+    if free <= 0 || left <= 0 { return start }
+    start + (std.num.clamp(at, 0, free).to_i64() * left.to_i64() / free.to_i64()).to_i32()
+}
+
+/// The place for a window that was at `b` on a screen of `whole`. `sized` is whether it can be made smaller.
+fn Box.into(b: Box, whole: Box, area: Box, sized: bool) -> Box {
+    let w = if sized { std.num.min(b.w, area.w) } else { b.w }
+    let h = if sized { std.num.min(b.h, area.h) } else { b.h }
+    Box { x: along(b.x, b.w, whole.w, w, area.x, area.w), y: along(b.y, b.h, whole.h, h, area.y, area.h), w, h }
+}
+
+test "windows fit and keep their order" {
+    let whole = Box { x: 0, y: 0, w: 7680, h: 2160 }
+    let area = Box { x: 0, y: 0, w: 1920, h: 1152 }
+    let left = Box { x: 100, y: 100, w: 1200, h: 800 }.into(whole, area, true)
+    let right = Box { x: 6480, y: 1000, w: 1200, h: 900 }.into(whole, area, true)
+    let huge = Box { x: 2000, y: 0, w: 3800, h: 2100 }.into(whole, area, true)
+    for b in [left, right, huge] { assert b.fits(area) }
+    assert left.w == 1200 && left.x < right.x && right.x + right.w == 1920
+    assert huge == area
+    // One of a fixed size keeps its title bar in view
+    let fixed = Box { x: 7000, y: 1900, w: 2500, h: 1500 }.into(whole, area, false)
+    assert fixed.x == 0 && fixed.y == 0 && fixed.w == 2500
+    // From another screen, to the left
+    assert Box { x: -1500, y: 50, w: 800, h: 600 }.into(whole, area, true).fits(area)
+    assert !Box { x: 1000, y: 0, w: 1200, h: 800 }.fits(area) && Box { x: -8, y: -8, w: 1936, h: 1168 }.fits(area)
+}
+
+/// A window as it was: whose it is, where, and whether it was minimized or maximized.
+@derive(Copy)
+struct Kept { h: u64, process: u32, at: Box, small: bool, full: bool, sized: bool }
+
+fn read_box(p: u64) -> Box needs { std.Unsafe } {
+    let r = std.ffi.Ptr.from_raw<i32>(p)
+    Box { x: r.read_at(0), y: r.read_at(1), w: r.read_at(2) - r.read_at(0), h: r.read_at(3) - r.read_at(1) }
+}
+
+fn write_box(p: u64, b: Box) needs { std.Unsafe } {
+    let r = std.ffi.MutPtr.from_raw<i32>(p)
+    for (i, v) in [(0u64, b.x), (1, b.y), (2, b.x + b.w), (3, b.y + b.h)] { r.write_at(i, v) }
+}
+
+/// A window as it is now, or nothing if it isn't one that people move around.
+fn look(h: u64) -> Option<Kept> needs { Sys, Desk, std.Unsafe } {
+    if Desk.visible(h) == 0 { return .None }
+    let (style, extra) = (Desk.style(h, -16), Desk.style(h, -20))
+    // A title bar or an edge to size it by, and not a tool window
+    if style & 0xC00000 != 0xC00000 && style & 0x40000 == 0 { return .None }
+    if extra & 0x80 != 0 && extra & 0x40000 == 0 { return .None }
+    // 14: hidden although it says it's visible, such as on another virtual desktop
+    let hidden: u32 = 0
+    if Desk.attribute(h, 14, mut hidden, 4) >= 0 && hidden != 0 { return .None }
+    // WINDOWPLACEMENT: its size, flags, how it shows, two points, and the ordinary place at byte 28
+    let p = Sys.calloc(44, 1)
+    defer Sys.free(p)
+    std.ffi.MutPtr.from_raw<u32>(p).write_at(0, 44)
+    if Desk.placement(h, p) == 0 { return .None }
+    let shows = std.ffi.Ptr.from_raw<u32>(p).read_at(2)
+    let at = read_box(p + 28)
+    let (small, full) = (shows == 2, shows == 3)
+    if !small && !full { if Desk.rect(h, p) == 0 { return .None }; at = read_box(p) }
+    let process: u32 = 0
+    let _ = Desk.owner(h, mut process)
+    if at.w <= 0 || at.h <= 0 { return .None }
+    .Some(Kept { h, process, at, small, full, sized: style & 0x40000 != 0 })
+}
+
+fn all_windows() -> Vec<Kept> needs { Sys, Desk, std.Unsafe } {
+    let out: Vec<Kept> = []
+    let h = Desk.top(0)
+    for _ in 0..5000 {
+        if h == 0 { break }
+        if look(h) is .Some(k) { out.push(k) }
+        // 2: the next one below
+        h = Desk.near(h, 2)
+    }
+    out
+}
+
+/// Move a window without waiting for the program it belongs to, which may hang.
+fn Kept.go(k: Kept, to: Box) needs { Sys, Desk, std.Unsafe } {
+    if !k.small {
+        // Keep the order and the active window. 1 is for not changing the size.
+        let _ = Desk.place(k.h, 0, to.x, to.y, to.w, to.h, 0x4214 | (if k.sized { 0 } else { 1 }))
+        return
+    }
+    let p = Sys.calloc(44, 1)
+    defer Sys.free(p)
+    std.ffi.MutPtr.from_raw<u32>(p).write_at(0, 44)
+    if Desk.placement(k.h, p) == 0 { return }
+    write_box(p + 28, to)
+    // Don't wait for it, and stay minimized without becoming active
+    std.ffi.MutPtr.from_raw<u32>(p).write_at(1, 4)
+    std.ffi.MutPtr.from_raw<u32>(p).write_at(2, 7)
+    let _ = Desk.set_placement(k.h, p)
+}
+
+/// Have every open window lay itself out again, by making it a pixel smaller for a moment. Some programs miss a
+/// change of zoom or resolution, and keep the wrong scale until their size changes.
+fn refresh() needs { Sys, Desk, std.Unsafe } {
+    let p = Sys.calloc(4, 4)
+    defer Sys.free(p)
+    let all: Vec<(u64, Box)> = []
+    for k in all_windows() {
+        if !k.small && k.sized && Desk.rect(k.h, p) != 0 { all.push((k.h, read_box(p))) }
+    }
+    // Same place, order and active window, without waiting for the program
+    for (h, b) in all { if b.h > 100 { let _ = Desk.place(h, 0, 0, 0, b.w, b.h - 1, 0x4216) } }
+    Sys.sleep(80)
+    for (h, b) in all { if b.h > 100 { let _ = Desk.place(h, 0, 0, 0, b.w, b.h, 0x4216) } }
+}
+
+fn whole_screen() -> Box needs { Desk } { Box { x: 0, y: 0, w: Desk.measure(0), h: Desk.measure(1) } }
+
+/// The main screen without the taskbar.
+fn work_area() -> Box needs { Sys, Desk, std.Unsafe } {
+    let p = Sys.calloc(4, 4)
+    defer Sys.free(p)
+    if Desk.system(48, 0, p, 0) == 0 { whole_screen() } else { read_box(p) }
+}
+
+/// Bring everything into view. `kept` tells where windows were on a screen of size `whole`. Returns how
+/// many had to move.
+fn gather(kept: Vec<Kept>, whole: Box) -> u64 needs { Sys, Desk, std.Unsafe } {
+    let area = work_area()
+    let n: u64 = 0
+    for k in all_windows() {
+        // Windows takes care of maximized ones
+        if k.full || k.at.fits(area) { continue }
+        let (from, screen) = (k.at, whole_screen())
+        for old in kept { if old.h == k.h && old.process == k.process && !old.full { from = old.at; screen = whole } }
+        k.go(from.into(screen, area, k.sized))
+        n += 1
+    }
+    n
+}
+
+fn put_back(kept: Vec<Kept>) needs { Sys, Desk, std.Unsafe } {
+    for old in kept {
+        let .Some(k) = look(old.h) else { continue }
+        // The same window, and neither then nor now maximized
+        if k.process == old.process && !k.full && !old.full && k.at != old.at {
+            // Its old size is fine for any window, and Windows may have scaled it
+            k.sized = true
+            k.go(old.at)
+        }
+    }
+}
+
+/// The zooms that Windows knows, in percent.
+const ZOOMS: [u32; 12] = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500]
+
+/// Windows counts zoom in steps from the one it recommends. The main screen's steps: lowest, now, highest.
+/// `about` is the screen: 12 bytes that Windows wants back.
+fn read_zoom(mut about: Vec<u8>) -> (i32, i32, i32) needs { Sys, Desk, std.Unsafe } fails { WinError } {
+    let (n, m): (u32, u32) = (0, 0)
+    // 2: only screens in use
+    if Desk.sizes(2, mut n, mut m) != 0 { fail WinError { step: "count the screens", code: 0 } }
+    let paths = Sys.calloc(n.to_u64() + 1, 72)
+    defer Sys.free(paths)
+    let modes = Sys.calloc(m.to_u64() + 1, 64)
+    defer Sys.free(modes)
+    let r = Desk.query(2, mut n, paths, mut m, modes, 0)
+    if r != 0 { fail WinError { step: "list the screens", code: r.to_u32() } }
+    for i in 0..n.to_u64() {
+        let path = paths + i * 72
+        // Its picture's number in `modes`, which has the place at byte 28. The main screen is at 0, 0.
+        let at = std.ffi.Ptr.from_raw<u32>(path).read_at(3).to_u64()
+        if at >= m.to_u64() { continue }
+        let place = std.ffi.Ptr.from_raw<i32>(modes + at * 64)
+        if place.read_at(0) != 1 || place.read_at(7) != 0 || place.read_at(8) != 0 { continue }
+        about = [std.ffi.Ptr.from_raw<u8>(path).read_at(j) for j in 0..12u64]
+        let p = zoom_note(-3, 32, about)
+        defer Sys.free(p)
+        let got = Desk.get_info(p)
+        if got != 0 { fail WinError { step: "read the zoom", code: got.to_u32() } }
+        let v = std.ffi.Ptr.from_raw<i32>(p)
+        return (v.read_at(5), v.read_at(6), v.read_at(7))
+    }
+    fail WinError { step: "find the main screen", code: 0 }
+}
+
+/// What to ask Windows about a screen: the question's number, the size, then the screen.
+fn zoom_note(what: i32, size: u32, about: Vec<u8>) -> u64 needs { Sys, std.Unsafe } {
+    let p = Sys.calloc(32, 1)
+    std.ffi.MutPtr.from_raw<i32>(p).write_at(0, what)
+    std.ffi.MutPtr.from_raw<u32>(p).write_at(1, size)
+    for i in 0..about.len() { std.ffi.MutPtr.from_raw<u8>(p).write_at(8 + i, about[i]) }
+    p
+}
+
+fn set_step(step: i32) needs { Sys, Desk, std.Unsafe } fails { WinError } {
+    let about: Vec<u8> = []
+    let (least, now, most) = read_zoom(mut about)?
+    let to = std.num.clamp(step, least, most)
+    if to == now { return }
+    let p = zoom_note(-4, 24, about)
+    defer Sys.free(p)
+    std.ffi.MutPtr.from_raw<i32>(p).write_at(5, to)
+    let r = Desk.set_info(p)
+    if r != 0 { fail WinError { step: "change the zoom", code: r.to_u32() } }
+}
+
+/// The step for a zoom, given the lowest step, which is always 100%.
+fn step_for(percent: u32, least: i32) -> i32 {
+    let at: i32 = 0
+    for i in 0..ZOOMS.len { if ZOOMS[i] <= percent { at = i.to_i32() } }
+    least + at
+}
+
+/// The zoom at a step, or 0 if Windows says something strange.
+fn zoom_at(step: i32, least: i32) -> u32 {
+    let i = step - least
+    if i < 0 || i.to_u64() >= ZOOMS.len { 0 } else { ZOOMS[i.to_u64()] }
+}
+
+test "zoom steps count from the recommended one" {
+    // Windows recommends 150%, two steps up
+    assert step_for(100, -2) == -2 && step_for(150, -2) == 0 && step_for(200, -2) == 2 && step_for(130, 0) == 1
+    for z in ZOOMS { assert zoom_at(step_for(z, -3), -3) == z }
+    assert zoom_at(-4, -3) == 0 && zoom_at(12, 0) == 0
+}
+
+/// The zoom now, in percent. Which steps there are depends on the resolution, so percent is what we keep.
+fn zoom_now() -> u32 needs { Sys, Desk, std.Unsafe } fails { WinError } {
+    let about: Vec<u8> = []
+    let (least, now, most) = read_zoom(mut about)?
+    let z = zoom_at(now, least)
+    // Windows says 1234568 for a custom zoom, which it couldn't go back to
+    if now == 1234568 { fail WinError { step: "put back a custom zoom afterwards", code: 0 } }
+    if z == 0 { fail WinError { step: "understand the zoom, at $now from $least to $most", code: 0 } }
+    z
+}
+
+fn set_zoom(percent: u32) needs { Sys, Desk, std.Unsafe } fails { WinError } {
+    let about: Vec<u8> = []
+    let (least, _, _) = read_zoom(mut about)?
+    set_step(step_for(percent, least))?
+}
+
+/// The zoom before we changed it, in a file, so that it's put back even after a power cut.
+fn zoom_file() -> str needs { Sys } fails { WinError } { "${folder_of(exe_path()?)}\\zoom.txt" }
+
+pub fn zoom_left_over() -> bool needs { Sys, std.sys.Fs } { std.sys.Fs.exists(zoom_file() ?? "") ?? false }
+
+/// Change the zoom, or go back to `own` with 0. That stays written down until the own resolution is back too.
+fn zoom_to(percent: u32, own: u32) needs { Sys, Desk, std.sys.Fs, std.Unsafe } fails { WinError, std.sys.IoError } {
+    if percent == 0 && !zoom_left_over() { return }
+    // The log already says why
+    if own == 0 { return }
+    if !zoom_left_over() {
+        std.sys.write_text(zoom_file()?, "$own\n")?
+    }
+    set_zoom(if percent == 0 { own } else { percent })?
+}
+
+/// With the own resolution back, put back the zoom if we changed it.
+fn zoom_back() needs { Sys, Desk, std.sys.Fs, std.Unsafe } fails { WinError, std.sys.IoError } {
+    if !zoom_left_over() { return }
+    let file = zoom_file()?
+    let words = std.sys.Fs.read_text(file) ?? ""
+    let own = std.num.parse_u64(words.trim()) ?? 0
+    if own >= 100 && own <= 500 { set_zoom(own.to_u32())? }
+    std.sys.Fs.remove(file)?
+}
+
+const PUT_ZOOM: u8 = 1
+const FORGET: u8 = 2
+const REFRESH: u8 = 3
+
+/// The program that does the work. Runs until the screen part closes the pipes.
+pub fn run_windows(reader: u64, writer: u64) needs { Sys, Desk, std.sys.Fs, std.Unsafe } {
+    let _ = Sys.dpi_aware(-4)
+    let (from, to) = (Pipe.new(reader), Pipe.new(writer))
+    zoom_back() ?? ()
+    let kept: Vec<Kept> = []
+    let whole = whole_screen()
+    let own: u32 = 0
+    // What's still to do, and when: windows also move by themselves for a while after the screen changes
+    let jobs: Vec<(u64, u8)> = []
+    let moved: u64 = 0
+    while !from.broken && !to.broken {
+        Sys.sleep(20)
+        for n in from.take() {
+            let t = now()
+            if n.kind == N_KEEP {
+                // The last viewer has only just left, so finish that first
+                if jobs.len() > 0 && kept.len() > 0 { Sys.sleep(400); zoom_back() ?? (); Sys.sleep(300); put_back(kept); Sys.sleep(100) }
+                kept = all_windows()
+                whole = whole_screen()
+                own = try { zoom_now()? } catch { WinError { step, code } => {
+                    to.send(N_LOG, std.bytes.of_str("Leaving the zoom alone: could not $step (code ${code_text(code)})"))
+                    0
+                } }
+                jobs = []
+                to.send(N_KEEP, [])
+            }
+            if n.kind == N_FIT { jobs = [(t + 400000, N_FIT), (t + 1500000, N_FIT), (t + 2200000, REFRESH)]; moved = 0 }
+            if n.kind == N_BACK { jobs = [(t + 400000, PUT_ZOOM), (t + 800000, N_BACK), (t + 1800000, N_BACK), (t + 2300000, REFRESH), (t + 2400000, FORGET)] }
+            if n.kind == N_GATHER { let _ = gather([], whole_screen()) }
+            if n.kind == N_ZOOM && n.body.len() == 2 {
+                try { zoom_to(std.bytes.load_u16_le(n.body, 0).to_u32(), own)? } catch {
+                    WinError { step, code } => to.send(N_LOG, std.bytes.of_str("Could not $step (code ${code_text(code)})"))
+                    std.sys.IoError { .. } => to.send(N_LOG, std.bytes.of_str("Could not write down the zoom, so it stays as it is"))
+                }
+            }
+        }
+        let later: Vec<(u64, u8)> = []
+        let last = jobs.len()
+        for (at, what) in jobs {
+            last -= 1
+            if now() < at { later.push((at, what)); continue }
+            if what == N_FIT {
+                moved = std.num.max(moved, gather(kept, whole))
+                if last == 1 && moved > 0 { to.send(N_LOG, std.bytes.of_str("Windows moved to fit the screen: $moved")) }
+            }
+            if what == PUT_ZOOM { zoom_back() ?? to.send(N_LOG, std.bytes.of_str("Could not put back the PC's own zoom")) }
+            if what == N_BACK { put_back(kept) }
+            if what == REFRESH { refresh() }
+            // By now everything is back
+            if what == FORGET { kept = [] }
+        }
+        jobs = later
+    }
+    // The screen part is gone, and Windows puts the resolution back by itself
+    if kept.len() > 0 || zoom_left_over() { Sys.sleep(700); zoom_back() ?? (); Sys.sleep(400); put_back(kept) }
+}
+
+/// The screen part's side.
+pub struct Keeper { process: u64, to: Pipe, from: Pipe, tried: u64 }
+
+pub fn Keeper.new() -> Keeper { Keeper { process: 0, to: Pipe.new(0), from: Pipe.new(0), tried: 0 } }
+
+/// Send it something to do, starting it if necessary.
+pub fn Keeper.tell(mut k: Keeper, kind: u8, body: [u8]) needs { Sys, Rights, std.sys.Fs, std.Unsafe } {
+    if k.process != 0 && (k.to.broken || k.from.broken || Sys.wait(k.process, 0) == 0) { k.stop() }
+    if k.process == 0 {
+        if now() < k.tried + 2000000 { return }
+        k.tried = now()
+        try {
+            // As the system, because ordinary programs can't move an administrator's windows
+            let own = own_token(Sys.console_session())?
+            defer { let _ = Sys.close(own) }
+            let (p, to, from) = start_helper(own, "windows", 65536, "start the windows part")?
+            k.process = p
+            k.to = Pipe.new(to)
+            k.from = Pipe.new(from)
+        } catch { WinError { step, code } => { log("Not arranging windows: could not $step (code ${code_text(code)})"); return } }
+    }
+    k.to.send(kind, body)
+}
+
+/// Pass on what it has to say, and return whether it has written down where the windows are.
+pub fn Keeper.hear(mut k: Keeper) -> bool needs { Sys, std.sys.Fs } {
+    if k.process == 0 { return false }
+    let kept = false
+    for n in k.from.take() {
+        if n.kind == N_LOG { log(std.text.from_utf8_lossy(n.body)) }
+        if n.kind == N_KEEP { kept = true }
+    }
+    kept
+}
+
+/// It puts everything back and ends by itself once its pipes are closed.
+pub fn Keeper.stop(mut k: Keeper) needs { Sys } {
+    if k.process == 0 { return }
+    for h in [k.to.h, k.from.h, k.process] { let _ = Sys.close(h) }
+    k.process = 0
+}

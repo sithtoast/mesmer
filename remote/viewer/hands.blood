@@ -1,0 +1,266 @@
+/// What the user's hands do: turns the Mac's keys, clicks and scrolling into events for the PC.
+namespace viewer
+
+/// The PC's scan code for each Mac key, by the Mac's key number. Both name a place on the keyboard, not a
+/// letter, so the PC's own layout decides what is typed. 0 is for keys without a match.
+const SCANS: [u16; 128] = [
+    // A S D F H G Z X  C V (extra European key) B Q W E R
+    0x1E, 0x1F, 0x20, 0x21, 0x23, 0x22, 0x2C, 0x2D, 0x2E, 0x2F, 0x56, 0x30, 0x10, 0x11, 0x12, 0x13,
+    // Y T 1 2 3 4 6 5  = 9 7 - 8 0 ] O
+    0x15, 0x14, 0x02, 0x03, 0x04, 0x05, 0x07, 0x06, 0x0D, 0x0A, 0x08, 0x0C, 0x09, 0x0B, 0x1B, 0x18,
+    // U [ I P Return L J '  K ; \ , / N M .
+    0x16, 0x1A, 0x17, 0x19, 0x1C, 0x26, 0x24, 0x28, 0x25, 0x27, 0x2B, 0x33, 0x35, 0x31, 0x32, 0x34,
+    // Tab Space ` Delete - Escape, then the modifiers, which come separately
+    0x0F, 0x39, 0x29, 0x0E, 0, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // Keypad: 65 . 67 * 69 + 71 Clear (Num Lock) 75 / 76 Enter 78 -
+    0, 0x53, 0, 0x37, 0, 0x4E, 0, 0x45, 0, 0, 0, 0xE035, 0xE01C, 0, 0x4A, 0,
+    // 81 = 82..89 0 to 7, 91 8, 92 9
+    0, 0x59, 0x52, 0x4F, 0x50, 0x51, 0x4B, 0x4C, 0x4D, 0x47, 0, 0x48, 0x49, 0, 0, 0,
+    // F5 F6 F7 F3 F8 F9 - F11 - F13 (Print Screen) - F14 (Scroll Lock) - F10 Menu F12
+    0x3F, 0x40, 0x41, 0x3D, 0x42, 0x43, 0, 0x57, 0, 0xE037, 0, 0x46, 0, 0x44, 0xE05D, 0x58,
+    // - F15 (Pause) Insert Home PageUp Delete F4 End  F2 PageDown F1 Left Right Down Up
+    0, 0xE11D, 0xE052, 0xE047, 0xE049, 0xE053, 0x3E, 0xE04F, 0x3C, 0xE051, 0x3B, 0xE04B, 0xE04D, 0xE050, 0xE048, 0,
+]
+
+const LEFT_WIN: u16 = 0xE05B
+
+/// `keys` and `buttons` are what the PC believes is down. `win_at` is when Command went down, while the PC
+/// hasn't been told yet, or 0.
+pub struct Hands { keys: Vec<u16>, buttons: Vec<u16>, win_at: f64, wheel_x: f64, wheel_y: f64, out: Vec<remote.Event>
+    /// Whether a game has the mouse, and how far it moved since we last said so.
+    pub game: bool, far_x: f64, far_y: f64,
+    /// Whether it moved at all since the game got it.
+    pub slid: bool
+}
+
+pub fn Hands.new() -> Hands { Hands { keys: [], buttons: [], win_at: 0.0, wheel_x: 0.0, wheel_y: 0.0, out: [], game: false, far_x: 0.0, far_y: 0.0, slid: false } }
+
+fn has(list: Vec<u16>, code: u16) -> bool {
+    for c in list { if c == code { return true } }
+    false
+}
+
+fn without(list: Vec<u16>, code: u16) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in list { if c != code { out.push(c) } }
+    out
+}
+
+fn Hands.press(mut h: Hands, scan: u16, down: bool) {
+    // Letting go of what isn't held means nothing. Pressing again is the keyboard repeating.
+    if !down && !has(h.keys, scan) { return }
+    h.keys = without(h.keys, scan)
+    if down { h.keys.push(scan) }
+    h.out.push(remote.Event { kind: remote.KEY, down, code: scan, x: 0, y: 0 })
+}
+
+/// Bring Shift, Control, Option and Command in line with the Mac. `quiet` is for how many seconds no
+/// ordinary key was pressed anywhere, even one that macOS kept for itself.
+pub fn Hands.modifiers(mut h: Hands, flags: u64, now: f64, quiet: f64) {
+    // The left and right key's own bits, the bit for either, and the scan codes
+    let all: [(u64, u64, u64, u16, u16); 3] = [(0x2, 0x4, 0x20000, 0x2A, 0x36), (0x1, 0x2000, 0x40000, 0x1D, 0xE01D), (0x20, 0x40, 0x80000, 0x38, 0xE038)]
+    for (l, r, either, left, right) in all {
+        let is_right = flags & r != 0
+        // Some keyboard tools only set the common bit
+        let is_left = flags & l != 0 || (flags & either != 0 && !is_right)
+        if is_left != has(h.keys, left) { h.press(left, is_left) }
+        if is_right != has(h.keys, right) { h.press(right, is_right) }
+    }
+    // Command is the Windows key, but macOS keeps some shortcuts, like Command-Tab. If the PC saw a lone
+    // Windows key then, it would open the Start menu. So it's told once another key follows, or after a tap.
+    if flags & 0x100000 != 0 {
+        if h.win_at == 0.0 && !has(h.keys, LEFT_WIN) { h.win_at = now }
+        return
+    }
+    if h.win_at > 0.0 {
+        let held = now - h.win_at
+        h.win_at = 0.0
+        if held < 0.5 && quiet > held { h.press(LEFT_WIN, true); h.press(LEFT_WIN, false) }
+    }
+    if has(h.keys, LEFT_WIN) {
+        // macOS may not say when keys pressed along with Command are let go
+        for k in h.keys.clone() { if k != LEFT_WIN && !is_modifier(k) { h.press(k, false) } }
+        h.press(LEFT_WIN, false)
+    }
+}
+
+fn is_modifier(scan: u16) -> bool { has([0x2A, 0x36, 0x1D, 0xE01D, 0x38, 0xE038], scan) }
+
+/// Command is about to be used together with something.
+fn Hands.use_win(mut h: Hands) {
+    if h.win_at > 0.0 { h.win_at = 0.0; h.press(LEFT_WIN, true) }
+}
+
+pub fn Hands.key(mut h: Hands, code: u16, down: bool) {
+    if code > 127 { return }
+    let scan = SCANS[code.to_u64()]
+    if scan == 0 { return }
+    if down { h.use_win() }
+    h.press(scan, down)
+}
+
+/// The Mac only says that Caps Lock changed, so press and let go.
+pub fn Hands.caps(mut h: Hands) {
+    h.press(0x3A, true)
+    h.press(0x3A, false)
+}
+
+pub fn Hands.button(mut h: Hands, code: u16, down: bool, x: u16, y: u16) {
+    if code > 4 || (!down && !has(h.buttons, code)) { return }
+    if down { h.use_win() }
+    h.buttons = without(h.buttons, code)
+    if down { h.buttons.push(code) }
+    h.out.push(remote.Event { kind: if h.game { remote.PRESS } else { remote.BUTTON }, down, code, x, y })
+}
+
+/// The mouse moved by this much, for a game.
+pub fn Hands.slide(mut h: Hands, dx: f64, dy: f64) {
+    h.slid = true
+    h.far_x += dx
+    h.far_y += dy
+}
+
+/// Add up a turn. `exact` means a trackpad, which counts in points, and not a wheel, which counts in lines.
+pub fn Hands.turn(mut h: Hands, dx: f64, dy: f64, exact: bool) {
+    // Windows counts 120 for a notch, which usually moves about 50 points
+    let size = if exact { 2.4 } else { 120.0 }
+    h.wheel_x -= notch(dx, exact) * size
+    h.wheel_y += notch(dy, exact) * size
+}
+
+/// The Mac makes the first notches of a wheel tiny. Each should count.
+fn notch(d: f64, exact: bool) -> f64 {
+    if exact || d == 0.0 { return d }
+    if d > 0.0 { if d < 1.0 { 1.0 } else if d > 10.0 { 10.0 } else { d } } else if d > -1.0 { -1.0 } else if d < -10.0 { -10.0 } else { d }
+}
+
+/// Hand over what was added up, as whole units. The rest waits for next time.
+pub fn Hands.scroll(mut h: Hands, x: u16, y: u16) {
+    let (mx, my) = (signed(h.far_x), signed(h.far_y))
+    if mx != 0 || my != 0 {
+        h.far_x -= mx.to_f64()
+        h.far_y -= my.to_f64()
+        h.out.push(remote.Event { kind: remote.SHIFT, down: false, code: 0, x: remote.to_bits(mx), y: remote.to_bits(my) })
+    }
+    let wheel = if h.game { remote.TURN } else { remote.WHEEL }
+    let (ty, tx) = (signed(h.wheel_y), signed(h.wheel_x))
+    if ty != 0 {
+        h.wheel_y -= ty.to_f64()
+        h.out.push(remote.Event { kind: wheel, down: false, code: remote.to_bits(ty), x, y })
+    }
+    if tx != 0 {
+        h.wheel_x -= tx.to_f64()
+        h.out.push(remote.Event { kind: wheel, down: true, code: remote.to_bits(tx), x, y })
+    }
+}
+
+/// Whole units, towards 0, that fit into 16 bits.
+fn signed(v: f64) -> i64 { if v < 0.0 { 0 - signed(0.0 - v) } else { std.num.min(v.to_u64(), 30000).to_i64() } }
+
+/// Let go of everything, for when the window isn't in front any more.
+pub fn Hands.let_go(mut h: Hands) {
+    h.win_at = 0.0
+    h.wheel_x = 0.0
+    h.wheel_y = 0.0
+    h.far_x = 0.0
+    h.far_y = 0.0
+    for b in h.buttons.clone() { h.out.push(remote.Event { kind: remote.BUTTON, down: false, code: b, x: 0, y: 0 }) }
+    h.buttons = []
+    // Newest first, so that Command goes after the key it was used with
+    let keys = h.keys.clone()
+    for i in 0..keys.len() { h.press(keys[keys.len() - 1 - i], false) }
+}
+
+pub fn Hands.take(mut h: Hands) -> Vec<remote.Event> {
+    let out = h.out.clone()
+    h.out = []
+    out
+}
+
+fn story(h: Vec<remote.Event>) -> str {
+    let t = ""
+    for e in h {
+        let sign = if e.down { "+" } else { "-" }
+        t.push("$sign${remote.hex([(e.code >> 8).to_u8(), (e.code & 255).to_u8()])} ")
+    }
+    t
+}
+
+test "Command is the Windows key only when it's meant for the PC" {
+    let h = Hands.new()
+    // A tap opens the Start menu
+    h.modifiers(0x100008, 1.0, 9.0)
+    assert h.take().len() == 0
+    h.modifiers(0, 1.1, 9.1)
+    assert story(h.take()) == "+e05b -e05b "
+    // Command-Tab: macOS took the Tab, but a key was pressed a moment ago
+    h.modifiers(0x100008, 2.0, 1.0)
+    h.modifiers(0, 2.2, 0.1)
+    assert h.take().len() == 0
+    // Command-E, and the Mac never said that E was let go
+    h.modifiers(0x100008, 3.0, 1.0)
+    h.key(14, true)
+    h.modifiers(0, 3.2, 0.1)
+    assert story(h.take()) == "+e05b +0012 -0012 -e05b "
+    assert h.keys.len() == 0
+}
+
+test "modifiers follow the Mac, left and right" {
+    let h = Hands.new()
+    h.modifiers(0x20002, 1.0, 0.0)
+    h.modifiers(0x20006, 1.0, 0.0)
+    h.modifiers(0x20004, 1.0, 0.0)
+    assert story(h.take()) == "+002a +0036 -002a "
+    // Released while another window was in front
+    h.modifiers(0, 1.0, 0.0)
+    assert story(h.take()) == "-0036 "
+    h.modifiers(0x40000, 1.0, 0.0)
+    assert story(h.take()) == "+001d "
+}
+
+test "nothing stays held when the window loses focus" {
+    let h = Hands.new()
+    h.modifiers(0x40001, 1.0, 0.0)
+    h.key(0, true)
+    h.key(0, true)
+    h.button(0, true, 1, 1)
+    let _ = h.take()
+    h.let_go()
+    assert story(h.take()) == "-0000 -001e -001d "
+    // The real releases come later, or not at all
+    h.key(0, false)
+    h.button(0, false, 1, 1)
+    h.let_go()
+    assert h.take().len() == 0
+}
+
+test "a game gets whole distances and clicks without a place" {
+    let h = Hands.new()
+    h.game = true
+    for _ in 0..4 { h.slide(0.5, -0.75); h.scroll(9, 9) }
+    let (x, y): (i64, i64) = (0, 0)
+    for e in h.take() { assert e.kind == remote.SHIFT; x += remote.from_bits(e.x); y += remote.from_bits(e.y) }
+    assert x == 2 && y == -3
+    h.button(0, true, 0, 0)
+    h.turn(0.0, 1.0, false)
+    h.scroll(9, 9)
+    let r = h.take()
+    assert r.len() == 2 && r[0].kind == remote.PRESS && r[1].kind == remote.TURN
+}
+
+test "scrolling keeps fractions, direction and small notches" {
+    let h = Hands.new()
+    for _ in 0..10 { h.turn(0.0, 0.1, true); h.scroll(0, 0) }
+    let r = h.take()
+    assert r.len() == 2 && r[0].code == 1 && !r[0].down
+    h.turn(0.0, -0.1, false)
+    h.scroll(0, 0)
+    let d = h.take()[0]
+    assert d.code >= 65535 - 120 && d.code <= 65535 - 117
+    h.wheel_y = 0.0
+    // Two fingers to the left show what's further right, which Windows counts as positive
+    h.turn(-10.0, 0.0, true)
+    h.scroll(0, 0)
+    let s = h.take()[0]
+    assert s.down && s.code == 24
+}

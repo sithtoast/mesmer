@@ -1,0 +1,99 @@
+/// Getting onto the lock screen needs SYSTEM rights inside the user's session. A short-lived service
+/// is the normal way: it starts as SYSTEM, opens this program's window in the session at the PC, and stops.
+namespace a_lockscreen
+
+const NAME: str = "BloodLockTest"
+const STOPPED: u32 = 1
+const RUNNING: u32 = 4
+const OWN_PROCESS: u32 = 0x10
+const ALL_TOKEN_RIGHTS: u32 = 0xF01FF
+
+/// Create the service, start it, and mark it for deletion straight away so nothing is left installed.
+pub fn launch() -> ServiceStatus needs { Kernel, Service } fails { WinError } {
+    let exe = exe_path()?
+    let m = Service.manager(0, 0, 0x0002)
+    if m == 0 { fail WinError { step: "open the service manager (run this as administrator)", code: Kernel.last_error() } }
+    defer { let _ = Service.close(m) }
+    let cmd = wide("\"$exe\" service")
+    // Access: query, start, delete. Start type 3: only when asked, never at boot.
+    let s = Service.create(m, wide(NAME), wide("Blood lock screen test (temporary)"), 0x10014, OWN_PROCESS, 3, 0, cmd, 0, 0, 0, 0, 0)
+    if s == 0 { fail WinError { step: "create the temporary service", code: Kernel.last_error() } }
+    defer { let _ = Service.close(s) }
+    let started = Service.start(s, 0, 0)
+    let start_code = if started == 0 { Kernel.last_error() } else { 0 }
+    yes(Service.delete(s), "remove the temporary service")?
+    if started == 0 { fail WinError { step: "start the temporary service", code: start_code } }
+    let st = ServiceStatus { kind: 0, state: 0, accepts: 0, exit: 0, step: 0, checkpoint: 0, hint: 0 }
+    for _ in 0..200 {
+        yes(Service.query(s, mut st), "ask how the service is doing")?
+        if st.state == STOPPED { return st }
+        Kernel.sleep(100)
+    }
+    fail WinError { step: "wait for the temporary service", code: 0 }
+}
+
+/// Entered when Windows starts this program as the service.
+pub fn serve() needs { Kernel, Service, Callbacks, std.Unsafe } fails { WinError } {
+    let name = wide(NAME)
+    let table = std.ffi.MutPtr.from_raw<u64>(Kernel.calloc(4, 8))
+    table.write_at(0, copy_wide(name))
+    table.write_at(1, Callbacks.service_main().raw())
+    yes(Service.dispatch(table.raw()), "connect to the service manager")?
+}
+
+/// A zero-ended copy that Windows may keep or change.
+fn copy_wide(s: Vec<u16>) -> u64 needs { Kernel, std.Unsafe } {
+    let p = std.ffi.MutPtr.from_raw<u16>(Kernel.calloc(s.len() + 1, 2))
+    for i in 0..s.len() { p.write_at(i, s[i]) }
+    p.raw()
+}
+
+@c_fn("a_lockscreen_service_control")
+pub fn service_control(_code: u32) {}
+
+@c_fn("a_lockscreen_service_main")
+pub fn service_main(_argc: u32, _argv: u64) {
+    provide { Kernel, Service, Token, Callbacks, std.Unsafe } {
+        let h = Service.on_control(wide(NAME), Callbacks.service_control())
+        let st = ServiceStatus { kind: OWN_PROCESS, state: RUNNING, accepts: 0, exit: 0, step: 0, checkpoint: 0, hint: 0 }
+        let _ = Service.report(h, st)
+        let step: u32 = 0
+        st.exit = open_window(mut step)
+        st.step = step
+        st.state = STOPPED
+        let _ = Service.report(h, st)
+    }
+}
+
+/// Start `helper` as SYSTEM in the session of whoever is at the PC. Returns Windows' error code, 0 if fine.
+fn open_window(mut step: u32) -> u32 needs { Kernel, Token, std.Unsafe } {
+    step = 1
+    let exe = exe_path() ?? ""
+    if exe.is_empty() { return Kernel.last_error() }
+    step = 2
+    let session = Kernel.console_session()
+    if session == 0xFFFFFFFFu32 { return 1 }
+    step = 3
+    let mine: u64 = 0
+    if Token.open(Kernel.this_process(), ALL_TOKEN_RIGHTS, mut mine) == 0 { return Kernel.last_error() }
+    step = 4
+    let token: u64 = 0
+    if Token.copy(mine, ALL_TOKEN_RIGHTS, 0, 2, 1, mut token) == 0 { return Kernel.last_error() }
+    step = 5
+    if Token.set(token, 12, mut session, 4) == 0 { return Kernel.last_error() }
+    step = 6
+    let si = Kernel.calloc(104, 1)
+    let pi = Kernel.calloc(24, 1)
+    std.ffi.MutPtr.from_raw<u32>(si).write(104)
+    std.ffi.MutPtr.from_raw<u64>(si).write_at(2, copy_wide(wide(r"winsta0\default")))
+    let cmd = copy_wide(wide("\"$exe\" helper"))
+    // 0x10: its own new console window
+    if Token.run(token, 0, cmd, 0, 0, 0, 0x10, 0, 0, si, pi) == 0 { return Kernel.last_error() }
+    let handles = std.ffi.MutPtr.from_raw<u64>(pi)
+    let _ = Kernel.close(handles.read_at(0))
+    let _ = Kernel.close(handles.read_at(1))
+    let _ = Kernel.close(token)
+    let _ = Kernel.close(mine)
+    step = 0
+    0
+}

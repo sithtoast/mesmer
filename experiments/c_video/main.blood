@@ -1,0 +1,174 @@
+namespace c_video
+
+pub const W: u64 = 2560
+pub const H: u64 = 1440
+/// Frames in a clip, and how many times it is played.
+const CLIP: u64 = 120
+const LOOPS: u64 = 3
+/// The first frames include one-time setup, so they are reported apart from the rest.
+const WARMUP: u64 = 30
+
+priv fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+/// Milliseconds with two decimals.
+priv fn ms(seconds: f64) -> str {
+    let h = (seconds * 100000.0 + 0.5).to_i64()
+    let frac = h % 100
+    let pad = if frac < 10 { "0" } else { "" }
+    "${h / 100}.$pad$frac"
+}
+
+/// The value that `per_mille` of the samples are at or below (nearest rank).
+pub fn quantile(sorted: [f64], per_mille: u64) -> f64 {
+    let rank = (sorted.len * per_mille + 999) / 1000
+    sorted[std.num.max(rank, 1) - 1]
+}
+
+test "quantiles use the nearest rank" {
+    let v: Vec<f64> = [1.0, 2.0, 3.0, 4.0]
+    assert quantile(v, 500) == 2.0
+    assert quantile(v, 990) == 4.0
+    assert quantile(v, 1000) == 4.0
+}
+
+priv fn report(name: str, move v: Vec<f64>) needs { std.sys.Stdio } {
+    v.sort_by { (a: f64, b: f64) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    say("  $name  median ${ms(quantile(v, 500))}  95% ${ms(quantile(v, 950))}  99% ${ms(quantile(v, 990))}  worst ${ms(quantile(v, 1000))}")
+}
+
+priv fn play(scr: Screen, clip: Clip, name: str, heavy: bool, native: bool)
+    needs { std.sys.Stdio, std.Unsafe, Sys, Cf, Cv, Cm, Fill, Vt, Callbacks, Gpu, App, Ci } fails { AppleError } {
+    let format = if native { NV12 } else { BGRA }
+    let bytes: u64 = 0
+    for f in clip.frames { bytes += f.len() }
+    say("\n$name: ${bytes * 8 * 60 / CLIP / 1000000} Mbps at 60 fps")
+    let dec = open_decoder(clip, format)?
+    say("  hardware decoder: ${dec.hardware}")
+
+    let decode: Vec<f64> = []
+    let draw: Vec<f64> = []
+    let wait: Vec<f64> = []
+    let gpu: Vec<f64> = []
+    let total: Vec<f64> = []
+    let shown: Vec<f64> = []
+    let gaps: Vec<f64> = []
+    let first: f64 = 0.0
+    let last_shown: f64 = 0.0
+    let never_shown: u64 = 0
+    let pending: Vec<(Obj, f64)> = []
+    let next = Sys.now()
+    for i in 0..CLIP * LOOPS {
+        let pool = Gpu.pool_push()
+        scr.pump()
+        let left = next - Sys.now()
+        if left > 0.0 { let _ = Sys.usleep((left * 1000000.0).to_u32()) }
+        // A frame takes longer than one refresh to appear, so ask about the one before the last.
+        if pending.len() == 2 {
+            let p = pending.remove(0) ?? pending[0]
+            let at = App.presented(p.0)
+            if i > WARMUP + 1 {
+                if at > 0.0 {
+                    shown.push(at - p.1)
+                    if last_shown > 0.0 { gaps.push(at - last_shown) }
+                } else { never_shown += 1 }
+            }
+            last_shown = at
+            Cf.release(p.0.raw())
+        }
+        let t0 = Sys.now()
+        let img = dec.decode(clip.frames[i % CLIP], i)?
+        let t1 = Sys.now()
+        let d = scr.draw(img, native, .None)?
+        Cf.release(img)
+        pending.push((d.drawable, t0))
+        if i == 0 { first = d.done - t0 }
+        if i >= WARMUP {
+            decode.push(t1 - t0)
+            wait.push(d.drawable_wait)
+            draw.push(d.done - t1 - d.drawable_wait)
+            gpu.push(d.gpu)
+            total.push(d.done - t0)
+        }
+        next = std.num.max(next + 1.0 / 60.0, Sys.now() - 1.0 / 60.0)
+        Gpu.pool_pop(pool)
+    }
+    for p in pending { Cf.release(p.0.raw()) }
+    say("  milliseconds over ${total.len()} frames (first frame ever: ${ms(first)})")
+    report("decode              ", move decode)
+    report("draw                ", move draw)
+    report("  of which GPU work ", move gpu)
+    report("wait for a buffer   ", move wait)
+    report("TOTAL to drawn      ", move total)
+    if shown.len() > 0 { report("until on the display", move shown) }
+    if gaps.len() > 0 { report("gap between frames  ", move gaps) }
+    say("  window visible: ${scr.visible()}, frames with no display time: $never_shown")
+
+    // Untimed check: is the picture that reached the window the right one?
+    let pool = Gpu.pool_push()
+    let buf = need(Gpu.buffer(scr.device, W * H * 4, 0), "check buffer")?
+    dec.close()
+    let again = open_decoder(clip, format)?
+    let img: u64 = 0
+    for i in 0..CLIP {
+        if img != 0 { Cf.release(img) }
+        img = again.decode(clip.frames[i], i)?
+    }
+    let d = scr.draw(img, native, .Some(buf))?
+    Cf.release(d.drawable.raw())
+    let right = pixel_error(Gpu.contents(buf), W * 4, W, H, CLIP - 1, heavy)
+    let wrong = pixel_error(Gpu.contents(buf), W * 4, W, H, CLIP - 21, heavy)
+    say("  picture error out of 255: $right, against a wrong frame $wrong")
+    Cf.release(img)
+    Cf.release(buf.raw())
+    again.close()
+    Gpu.pool_pop(pool)
+}
+
+/// Decode only, to see what the color conversion and the idle time between frames cost.
+priv fn decode_only(clip: Clip, name: str, format: u32, paced: bool)
+    needs { std.sys.Stdio, std.Unsafe, Sys, Cf, Cv, Cm, Fill, Vt, Callbacks } fails { AppleError } {
+    let dec = open_decoder(clip, format)?
+    let times: Vec<f64> = []
+    let next = Sys.now()
+    for i in 0..CLIP * 2 {
+        let left = next - Sys.now()
+        if paced && left > 0.0 { let _ = Sys.usleep((left * 1000000.0).to_u32()) }
+        let t0 = Sys.now()
+        Cf.release(dec.decode(clip.frames[i % CLIP], i)?)
+        if i >= WARMUP { times.push(Sys.now() - t0) }
+        next += 1.0 / 60.0
+    }
+    dec.close()
+    report(name, move times)
+}
+
+priv fn diagnose() needs { std.sys.Stdio, std.Unsafe, Sys, Cf, Cv, Cm, Fill, Vt, Callbacks } fails { AppleError } {
+    let clip = encode_clip(W, H, CLIP, 50_000_000, true)?
+    say("Game clip, decode only, milliseconds")
+    for _ in 0..2 {
+        decode_only(clip, "BGRA, 60 fps     ", BGRA, true)?
+        decode_only(clip, "NV12, 60 fps     ", NV12, true)?
+        decode_only(clip, "BGRA, nonstop    ", BGRA, false)?
+        decode_only(clip, "NV12, nonstop    ", NV12, false)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe, Sys, Cf, Cv, Cm, Fill, Vt, Callbacks, Gpu, App, Ci } {
+        try {
+            let args = std.os.args()
+            if args.len() > 0 && args[0] == "diagnose" { diagnose()?; return 0 }
+            let scr = open_screen(W, H, !(args.len() > 0 && args[0] == "nosync"))?
+            say("${W}x${H} H.264, ${CLIP * LOOPS} frames at 60 fps")
+            say("window number ${App.number(scr.window)}")
+            for heavy in [false, true] {
+                let kind = if heavy { "Game clip" } else { "Desktop clip" }
+                let clip = encode_clip(W, H, CLIP, 50_000_000, heavy)?
+                if args.len() > 0 && args[0] == "all" { play(scr, clip, "$kind, plain copy", heavy, false)? }
+                play(scr, clip, "$kind, Core Image", heavy, true)?
+            }
+            App.close(scr.window)
+            0
+        } catch { AppleError { step, status } => { say("failed at $step: $status"); 1 } }
+    }
+}

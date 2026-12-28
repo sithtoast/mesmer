@@ -1,0 +1,303 @@
+/// Shares copied text, files and pictures with the viewer. A small program of its own does the work, as the person who is signed
+/// in. Windows hides parts of the clipboard from SYSTEM, such as the marks on private text, and what someone
+/// copies is better handled with only their rights. It also keeps the picture from waiting for whichever
+/// program copied something. The screen part starts it, and talks to it through two pipes.
+namespace server
+
+pub extern service Clip {
+    fn open(window: u64) -> i32 = "OpenClipboard";
+    fn close() -> i32 = "CloseClipboard";
+    /// The clipboard's next format after `f`, or its first after 0. 0 at the end.
+    fn next(f: u32) -> u32 = "EnumClipboardFormats";
+    fn count() -> i32 = "CountClipboardFormats";
+    fn user(session: u32, mut token: u64) -> i32 = "WTSQueryUserToken";
+
+    fn clear() -> i32 = "EmptyClipboard";
+    fn put(format: u32, data: u64) -> u64 = "SetClipboardData";
+    fn get(format: u32) -> u64 = "GetClipboardData";
+    fn has(format: u32) -> i32 = "IsClipboardFormatAvailable";
+    fn format(@ptr name: [u16]) -> u32 = "RegisterClipboardFormatW";
+    /// Changes whenever the clipboard does.
+    fn number() -> u32 = "GetClipboardSequenceNumber";
+    fn alloc(flags: u32, size: u64) -> u64 = "GlobalAlloc";
+    fn lock(h: u64) -> u64 = "GlobalLock";
+    fn unlock(h: u64) -> i32 = "GlobalUnlock";
+    fn size(h: u64) -> u64 = "GlobalSize";
+    fn free(h: u64) -> u64 = "GlobalFree";
+    fn window(extra: u32, @ptr class: [u16], title: u64, style: u32, x: i32, y: i32, w: i32, h: i32, parent: i64, menu: u64, module: u64, arg: u64) -> u64 = "CreateWindowExW";
+    fn close_window(w: u64) -> i32 = "DestroyWindow";
+    /// The name of copied file `i`, or with 0xFFFFFFFF how many there are.
+    fn file(h: u64, i: u32, @ptr mut to: [u16], room: u32) -> u32 = "DragQueryFileW";
+}
+
+/// CF_UNICODETEXT
+const TEXT: u32 = 13
+/// What it may do: nothing, everything, or wait because the PC is locked.
+pub const CLIP_OFF: u8 = 0
+pub const CLIP_ON: u8 = 1
+pub const CLIP_WAIT: u8 = 2
+
+/// The screen part's side. `next` is the newest text from the Mac that hasn't been handed over, and `busy`
+/// means the last one is still being put on the clipboard. `process` is 0 while it isn't running.
+pub struct Clipboard { process: u64, to: Pipe, from: Pipe, mode: u8, busy: bool, next: Option<Vec<u8>>, tried: u64
+    /// About copied files, for the network part.
+    news: Vec<Note>
+}
+
+pub fn Clipboard.new() -> Clipboard { Clipboard { process: 0, to: Pipe.new(0), from: Pipe.new(0), mode: CLIP_OFF, busy: false, next: .None, tried: 0, news: [] } }
+
+/// Start the program that does the work, as whoever is signed in at the PC.
+fn Clipboard.start(mut c: Clipboard) needs { Sys, Rights, Clip, std.Unsafe } fails { WinError } {
+    let token: u64 = 0
+    yes(Clip.user(Sys.console_session(), mut token), "find out who is signed in")?
+    defer { let _ = Sys.close(token) }
+    let (process, to, from) = start_helper(token, "clipboard", 4194304, "start the clipboard part")?
+    c.process = process
+    c.to = Pipe.new(to)
+    c.from = Pipe.new(from)
+    c.mode = CLIP_OFF
+    c.busy = false
+}
+
+/// It ends by itself once its pipes are closed.
+fn Clipboard.stop(mut c: Clipboard) needs { Sys } {
+    if c.process == 0 { return }
+    for h in [c.to.h, c.from.h, c.process] { let _ = Sys.close(h) }
+    c.process = 0
+}
+
+/// Put text from the Mac on the PC's clipboard, as soon as that's allowed.
+pub fn Clipboard.put(mut c: Clipboard, move text: Vec<u8>) { c.next = .Some(text) }
+
+/// Keep things going, and return text that was copied on the PC. Call often.
+pub fn Clipboard.step(mut c: Clipboard, mode: u8) -> Option<Vec<u8>> needs { Sys, Rights, Clip, std.sys.Fs, std.Unsafe } {
+    if mode == CLIP_OFF { c.stop(); c.next = .None; return .None }
+    if c.process != 0 && (c.to.broken || c.from.broken) { c.stop() }
+    if c.process == 0 {
+        if mode != CLIP_ON || now() < c.tried + 2000000 { return .None }
+        c.tried = now()
+        try { c.start()? } catch { WinError { step, code } => { log("Not sharing copied text: could not $step (code ${code_text(code)})"); return .None } }
+    }
+    if mode != c.mode { c.mode = mode; c.to.send(N_LIVE, [mode]) }
+    let got: Option<Vec<u8>> = .None
+    for n in c.from.take() {
+        if n.kind == N_CLIP { c.busy = false }
+        if n.kind == N_LOG { log(std.text.from_utf8_lossy(n.body)) }
+        if n.kind == N_COPIED && n.body.len() <= remote.MAX_CLIP { got = .Some(n.body.clone()) }
+        if n.kind == N_OFFER || n.kind == N_PIECES || n.kind == N_NOFILE { c.news.push(Note { kind: n.kind, body: n.body.clone() }) }
+    }
+    if c.next is .Some(t) && !c.busy && mode == CLIP_ON { c.to.send(N_CLIP, t); c.busy = true; c.next = .None }
+    got
+}
+
+/// The Mac wants a piece of a copied file.
+pub fn Clipboard.ask(mut c: Clipboard, m: [u8]) needs { Sys } { if c.process != 0 { c.to.send(N_READ, m) } }
+
+/// The files that were copied in Explorer. Works like `read_clipboard`.
+fn read_files(marks: [u32; 2], limits: [u32; 2]) -> (bool, Vec<str>) needs { Clip, std.Unsafe } {
+    // CF_HDROP
+    if Clip.has(15) == 0 { return (true, []) }
+    if Clip.open(0) == 0 { return (false, []) }
+    defer { let _ = Clip.close() }
+    if private(marks, limits) { return (true, []) }
+    let h = Clip.get(15)
+    if h == 0 { return (true, []) }
+    let buf: Vec<u16> = Vec.filled(32768, 0u16)
+    let out: Vec<str> = []
+    for i in 0..Clip.file(h, 0xFFFFFFFF, mut buf, 0) {
+        let n = Clip.file(h, i, mut buf, 32768).to_u64()
+        out.push(std.utf16.utf16_to_utf8_lossy(buf.view_of()[0..n]))
+    }
+    (true, out)
+}
+
+/// The picture that was copied: a PNG, or a bitmap file that's still to become one, at an address with its size.
+/// Works like `read_clipboard`. Windows makes a bitmap of whichever kind a program copied.
+fn read_picture(marks: [u32; 2], limits: [u32; 2], png: u32, ours: u32) -> (bool, Vec<u8>, u64, u64) needs { Sys, Clip, Ole, std.Unsafe } {
+    if Clip.has(ours) != 0 || (Clip.has(png) == 0 && Clip.has(DIB) == 0) { return (true, [], 0, 0) }
+    if Clip.open(0) == 0 { return (false, [], 0, 0) }
+    defer { let _ = Clip.close() }
+    if private(marks, limits) { return (true, [], 0, 0) }
+    for kind in [png, DIB] {
+        let h = if Clip.has(kind) == 0 { 0 } else { Clip.get(kind) }
+        let at = if h == 0 { 0 } else { Clip.lock(h) }
+        if at == 0 { continue }
+        defer { let _ = Clip.unlock(h) }
+        let n = Clip.size(h)
+        if kind == DIB { let m = bitmap_file(at, n); return (true, [], m, if m == 0 { 0 } else { n + 14 }) }
+        if n > remote.MAX_PICTURE { continue }
+        let b: Vec<u8> = [std.ffi.Ptr.from_raw<u8>(at).read_at(i) for i in 0..n]
+        if remote.is_png(b) { return (true, b, 0, 0) }
+    }
+    (true, [], 0, 0)
+}
+
+/// Password managers mark what others shouldn't keep or pass on, in one of these ways. Anything unclear
+/// counts as private: a mark that can't be read, or a list that ends too early. The clipboard must be open.
+fn private(marks: [u32; 2], limits: [u32; 2]) -> bool needs { Clip, std.Unsafe } {
+    let (f, n): (u32, i32) = (Clip.next(0), 0)
+    while f != 0 {
+        n += 1
+        if f == marks[0] || f == marks[1] { return true }
+        if f == limits[0] || f == limits[1] {
+            let h = Clip.get(f)
+            let at = if h == 0 { 0 } else { Clip.lock(h) }
+            if at == 0 { return true }
+            let allowed = Clip.size(h) >= 4 && std.ffi.Ptr.from_raw<u32>(at).read() != 0
+            let _ = Clip.unlock(h)
+            if !allowed { return true }
+        }
+        f = Clip.next(f)
+    }
+    n < Clip.count()
+}
+
+/// The clipboard's text, with the Mac's line ends. Nothing if it holds none, or none that may be shared.
+/// False means another program has it open right now.
+fn read_clipboard(marks: [u32; 2], limits: [u32; 2]) -> (bool, Vec<u8>) needs { Clip, std.Unsafe } {
+    if Clip.has(TEXT) == 0 { return (true, []) }
+    if Clip.open(0) == 0 { return (false, []) }
+    defer { let _ = Clip.close() }
+    if private(marks, limits) { return (true, []) }
+    let h = Clip.get(TEXT)
+    if h == 0 { return (true, []) }
+    let room = Clip.size(h) / 2
+    let at = Clip.lock(h)
+    if at == 0 { return (true, []) }
+    defer { let _ = Clip.unlock(h) }
+    if room > remote.MAX_CLIP + 1 { return (true, []) }
+    let units: Vec<u16> = []
+    for i in 0..room {
+        let u = std.ffi.Ptr.from_raw<u16>(at).read_at(i)
+        if u == 0 { break }
+        units.push(u)
+    }
+    (true, std.bytes.of_str(std.text.replace(std.utf16.utf16_to_utf8_lossy(units.view_of()), "\r\n", "\n")))
+}
+
+/// Windows' line ends, whichever the text had.
+fn windows_lines(t: str) -> str { std.text.replace(std.text.replace(t, "\r\n", "\n"), "\n", "\r\n") }
+
+test "line ends become Windows' own" { assert windows_lines("a\nb\r\nc") == "a\r\nb\r\nc" }
+
+/// False if another program has the clipboard open right now.
+fn write_clipboard(text: [u8]) -> bool needs { Clip, std.Unsafe } {
+    let units = wide(windows_lines(std.text.from_utf8_lossy(text)))
+    // The clipboard needs an owner. Only for a moment, because this thread doesn't handle window messages,
+    // and other programs would wait for that. -3 makes it invisible.
+    let window = Clip.window(0, wide("STATIC"), 0, 0, 0, 0, 0, 0, -3, 0, 0, 0)
+    if window == 0 { return false }
+    defer { let _ = Clip.close_window(window) }
+    if Clip.open(window) == 0 { return false }
+    defer { let _ = Clip.close() }
+    // 2: memory that Windows may move, as the clipboard wants it
+    let h = Clip.alloc(2, units.len() * 2)
+    let at = if h == 0 { 0 } else { Clip.lock(h) }
+    if at == 0 { return false }
+    let p = std.ffi.MutPtr.from_raw<u16>(at)
+    for i in 0..units.len() { p.write_at(i, units[i]) }
+    let _ = Clip.unlock(h)
+    let _ = Clip.clear()
+    // Once accepted, the memory is Windows' to free
+    if Clip.put(TEXT, h) == 0 { let _ = Clip.free(h); return false }
+    true
+}
+
+/// The program that does the work. Runs until the screen part closes the pipes.
+pub fn run_clipboard(reader: u64, writer: u64) needs { Sys, Clip, Ole, Com, Media, Img, std.sys.Fs, std.Unsafe } {
+    let _ = Media.com_start(0, 0)
+    let (png, ours) = (Clip.format(wide("PNG")), Clip.format(wide(OURS)))
+    let (from, to) = (Pipe.new(reader), Pipe.new(writer))
+    let marks = [Clip.format(wide("ExcludeClipboardContentFromMonitorProcessing")), Clip.format(wide("Clipboard Viewer Ignore"))]
+    let limits = [Clip.format(wide("CanIncludeInClipboardHistory")), Clip.format(wide("CanUploadToCloudClipboard"))]
+    let mode = CLIP_OFF
+    let given: Option<Vec<u8>> = .None
+    // What both sides have, so that text doesn't travel in circles. Only what's copied from now on counts.
+    let last: Vec<u8> = []
+    // The clipboard's number when we last read it, and its newest one with the time we noticed
+    let seen = Clip.number()
+    let (newest, since): (u32, u64) = (0, 0)
+    let nothing: Vec<u8> = []
+    // The last few lists of copied files, because one may still be on its way when the next is copied
+    let shelves: Vec<remote.Shelf> = []
+    let busy_until: u64 = 0
+    let timer = Sys.new_timer(0, 0, 2, 0x1F0003)
+    while !from.broken && !to.broken {
+        if now() < busy_until { nap(timer) } else { Sys.sleep(30) }
+        for n in from.take() {
+            if n.kind == N_LIVE && n.body.len() == 1 { mode = n.body[0] }
+            if n.kind == N_CLIP { given = .Some(n.body.clone()) }
+            if n.kind == N_READ && remote.unpack_read(n.body) is .Some(a) {
+                busy_until = now() + 1000000
+                let data: Option<Vec<u8>> = .None
+                for s in mut shelves { if s.offer.id == a.id { data = s.read(a) } }
+                match data {
+                    .Some(d) => {
+                        let b = std.bytes.Bytes.with_capacity(d.len() + 14)
+                        b.push_bytes(n.body)
+                        b.push_bytes(d)
+                        to.send(N_PIECES, b.view_of())
+                    }
+                    .None => to.send(N_NOFILE, remote.no_file(a.id, a.file))
+                }
+            }
+        }
+        if mode != CLIP_ON { continue }
+        if given is .Some(t) {
+            if t != last {
+                if !write_clipboard(t) { continue }
+                last = t.clone()
+                seen = Clip.number()
+            }
+            given = .None
+            to.send(N_CLIP, [])
+        }
+        let n = Clip.number()
+        if n == seen { continue }
+        // Programs may copy in several steps, and add the mark for private text last. So wait until nothing
+        // has changed for a while, and start over if something did while we were reading.
+        if n != newest { newest = n; since = now() }
+        if now() < since + 200000 { continue }
+        let (could, t) = read_clipboard(marks, limits)
+        // Another program may have it open, but not for long
+        if !could && now() < since + 2000000 { continue }
+        let (could_files, paths) = read_files(marks, limits)
+        if !could_files && now() < since + 2000000 { continue }
+        // Pictures from a browser may come with their address
+        let (could_picture, picture, raw, raw_size) = if paths.len() == 0 && (t.len() == 0 || remote.only_link(t)) { read_picture(marks, limits, png, ours) } else { (true, nothing.clone(), 0u64, 0u64) }
+        defer Sys.free(raw)
+        if !could_picture && now() < since + 2000000 { continue }
+        // Reading can make the program that copied it deliver it only now, which counts as a change
+        if Clip.number() != n { continue }
+        seen = n
+        if paths.len() > 0 {
+            last = []
+            // Any number does that isn't used twice
+            let id = ((now() / 1000) & 0xFFFFFFFF).to_u32()
+            if remote.new_shelf(id, paths, 92) is .Some(s) {
+                to.send(N_OFFER, s.offer.pack())
+                if shelves.len() >= 3 { shelves = shelves[1..3].to_vec() }
+                shelves.push(s)
+            } else { to.send(N_LOG, std.bytes.of_str("Not sharing the copied files: too many, or none could be read")) }
+            continue
+        }
+        if picture.len() > 0 || raw != 0 {
+            last = []
+            let id = ((now() / 1000) & 0xFFFFFFFF).to_u32()
+            let bytes = if raw == 0 { picture } else { try { png_from(raw, raw_size)? } catch { WinError { step, code } => { to.send(N_LOG, std.bytes.of_str("Not sharing the copied picture: could not $step (code ${code_text(code)})")); [] } } }
+            if remote.picture_shelf(id, bytes) is .Some(s) {
+                to.send(N_OFFER, s.offer.pack())
+                // One picture at a time is enough to remember
+                shelves = [x.clone() for x in shelves if !x.offer.picture]
+                if shelves.len() >= 3 { shelves = shelves[1..3].to_vec() }
+                shelves.push(s)
+            }
+            continue
+        }
+        // Something else is there now, so the same text may come again
+        if t.len() == 0 { last = [] }
+        if t.len() == 0 || t.len() > remote.MAX_CLIP || t == last { continue }
+        last = t.clone()
+        to.send(N_COPIED, t)
+    }
+}

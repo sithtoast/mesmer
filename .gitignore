@@ -1,0 +1,4 @@
+.DS_Store
+.blood/
+# Packed copies of what is already here
+*.zip

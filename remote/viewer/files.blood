@@ -1,0 +1,298 @@
+/// Copied files and pictures. Those from the Mac are read when the PC asks for a piece. Those from the PC are put in a folder
+/// first, because Finder wants real files at the moment someone pastes. A small copy comes over right away, a
+/// large one when it's asked for in the menu.
+namespace viewer
+
+/// Up to here, files copied on the PC come over by themselves.
+const SMALL: u64 = 100000000
+/// Requests answered in one go, so that the picture doesn't have to wait.
+const AT_ONCE: u64 = 6
+
+/// `shelves` are the last few lists of files copied here, and `asks` what the PC wants from them.
+/// `offer` is what was copied on the PC, `getting` whether it's on its way, `file` and `at` what to ask for next,
+/// and `done` the bytes that are here. `number` is the clipboard's number from before.
+pub struct Files { shelves: Vec<remote.Shelf>, asks: Vec<remote.Ask>, out: remote.ClipOut, into: remote.ClipIn, offer: Option<remote.Offer>, getting: bool, puller: remote.Puller, file: u64, at: u64, done: u64, folder: str, number: i64
+    /// Something to say in the window, with a second line, and until when.
+    note: str, more: str, until: f64
+    /// How fast it goes, in bytes a second, and what that was measured from.
+    speed: f64, from: u64, since: f64
+    /// How much of its files the PC has asked for, and when it last did.
+    given: u64, given_id: u32, given_at: f64
+    /// Whether what just arrived is a picture.
+    picture: bool
+}
+
+pub fn Files.new() -> Files {
+    Files { shelves: [], asks: [], out: remote.ClipOut.of(remote.MSG_OFFER), into: remote.ClipIn.of(remote.MSG_OFFER), offer: .None, getting: false, puller: remote.Puller.new(0), file: 0, at: 0, done: 0, folder: "", number: 0, note: "", more: "", until: 0.0, speed: 0.0, r#from: 0, since: 0.0, given: 0, given_id: 0, given_at: 0.0, picture: false }
+}
+
+fn Files.say(mut f: Files, s: str, now: f64) { f.tell(s, "", now) }
+fn Files.tell(mut f: Files, s: str, more: str, now: f64) { f.note = s.clone(); f.more = more.clone(); f.until = now + 6.0 }
+
+/// Measure the speed about twice a second. `done` starts at 0 for new files.
+fn Files.clock(mut f: Files, done: u64, now: f64) {
+    if done < f.from || f.since == 0.0 || now > f.since + 3.0 { f.from = done; f.since = now; f.speed = 0.0; return }
+    if now < f.since + 0.5 { return }
+    let fresh = (done - f.from).to_f64() / (now - f.since)
+    f.speed = if f.speed == 0.0 { fresh } else { (f.speed + fresh) / 2.0 }
+    f.from = done
+    f.since = now
+}
+
+/// "45 MB of 150 MB, 68 MB a second, 2 s left"
+fn progress(done: u64, all: u64, speed: f64) -> str {
+    let s = "${remote.size_text(done)} of ${remote.size_text(all)}"
+    if speed < 1000.0 { return s }
+    let left = ((all - std.num.min(done, all)).to_f64() / speed).to_u64() + 1
+    let time = if left < 100 { "$left s" } else { "${(left + 30) / 60} min" }
+    "$s, ${remote.size_text(speed.to_u64())} a second, $time left"
+}
+
+fn cache() -> str needs { std.sys.Env } fails { std.NotFound } { "${std.sys.home_dir() ?? fail std.NotFound {}}/Library/Caches/Blood Remote" }
+
+/// Whether these are files that came from the PC. They must not be offered back to it.
+fn fetched(paths: Vec<str>) -> bool needs { std.sys.Env } {
+    let c = cache() ?? return false
+    for p in paths { if p.starts_with("$c/") { return true } }
+    false
+}
+
+/// Remove what earlier sessions fetched, unless it's still on the clipboard.
+pub fn tidy(copied: Vec<str>) needs { std.sys.Env, std.sys.Fs } {
+    if fetched(copied) { return }
+    let c = cache() ?? return
+    std.sys.Fs.remove_tree(c) ?? ()
+}
+
+/// A new connection. The PC doesn't know our lists, and anything on its way is lost.
+pub fn Files.start(mut f: Files, now: f64) needs { std.sys.Fs } {
+    f.stop(now)
+    f.shelves = []
+    f.asks = []
+    f.out = remote.ClipOut.of(remote.MSG_OFFER)
+    f.into = remote.ClipIn.of(remote.MSG_OFFER)
+    f.offer = .None
+}
+
+/// Files were copied on the Mac.
+pub fn Files.copied(mut f: Files, paths: Vec<str>, now: f64) needs { std.sys.Env, std.sys.Fs } {
+    if fetched(paths) { return }
+    let id = (micros(now) / 1000 & 0xFFFFFFFF).to_u32()
+    let .Some(s) = remote.new_shelf(id, paths, 47) else { f.say("Can't share these files", now); f.more = "Too many, or the Mac doesn't allow reading them"; return }
+    let _ = f.out.put(s.offer.pack())
+    let left_out = if s.skipped > 0 { ". Left out: ${s.skipped}" } else { "" }
+    f.tell("${s.offer.title()} ready to paste on the PC", "${remote.size_text(s.offer.total())}$left_out", now)
+    if f.shelves.len() >= 3 { f.shelves = f.shelves[1..3].to_vec() }
+    f.shelves.push(s)
+}
+
+/// A picture was copied on the Mac.
+pub fn Files.copied_picture(mut f: Files, move png: Vec<u8>, now: f64) {
+    let size = png.len()
+    let id = (micros(now) / 1000 & 0xFFFFFFFF).to_u32()
+    let .Some(s) = remote.picture_shelf(id, png) else { f.tell("Can't share this picture", "Too large, or of an unknown kind", now); return }
+    let _ = f.out.put(s.offer.pack())
+    f.tell("Picture ready to paste on the PC", remote.size_text(size), now)
+    // One picture at a time is enough to remember
+    f.shelves = [x.clone() for x in f.shelves if !x.offer.picture]
+    if f.shelves.len() >= 3 { f.shelves = f.shelves[1..3].to_vec() }
+    f.shelves.push(s)
+}
+
+/// Remove a picture that's on the clipboard now.
+pub fn Files.put_away(f: Files) needs { std.sys.Fs } { std.sys.Fs.remove_tree(f.folder) ?? () }
+
+/// What to send now. Call often.
+pub fn Files.messages(mut f: Files, now: u64) -> Vec<Vec<u8>> needs { std.sys.Fs } {
+    let all = f.out.messages(now)
+    let n = std.num.min(f.asks.len(), AT_ONCE)
+    let newest: Option<remote.Ask> = if n > 0 { .Some(f.asks[n - 1]) } else { .None }
+    for a in f.asks[0..n].to_vec() {
+        let data: Option<Vec<u8>> = .None
+        for s in mut f.shelves { if s.offer.id == a.id { data = s.read(a) } }
+        match data {
+            .Some(d) => { for m in remote.pieces(a, d) { all.push(m.clone()) } }
+            .None => all.push(remote.no_file(a.id, a.file))
+        }
+    }
+    if n > 0 { f.asks = f.asks[n..f.asks.len()].to_vec() }
+    if newest is .Some(a) { f.count(a, now.to_f64() / 1000000.0) }
+    if f.getting { for m in f.puller.requests(now) { all.push(m.clone()) } }
+    all
+}
+
+/// Work out how far the PC is. It asks for files in order, and for each from start to end.
+fn Files.count(mut f: Files, a: remote.Ask, now: f64) {
+    let done = (a.first.to_u64() + a.count.to_u64()) * remote.BLOCK
+    let known = false
+    for s in f.shelves {
+        if s.offer.id != a.id || a.file.to_u64() >= s.offer.files.len() { continue }
+        known = true
+        done = std.num.min(done, s.offer.files[a.file.to_u64()].size)
+        for i in 0..a.file.to_u64() { done += s.offer.files[i].size }
+    }
+    if !known { return }
+    // Pasted again, or other files
+    if a.id != f.given_id || now > f.given_at + 3.0 { f.given = 0; f.since = 0.0 }
+    f.given_id = a.id
+    f.given_at = now
+    // Being pasted, so there's no need to say any more that it can be
+    f.until = 0.0
+    // Lost pieces are asked for again, which is no step back
+    f.given = std.num.max(f.given, done)
+    f.clock(f.given, now)
+}
+
+/// Take a message from the PC. `front` is whether the window was in front a moment ago: what's copied while
+/// someone works in other apps must not replace the Mac's clipboard. Returns an answer, if there is one.
+pub fn Files.hear(mut f: Files, m: [u8], front: bool, number: i64, now: f64) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs } {
+    f.out.confirmed(m, micros(now))
+    if remote.unpack_ask(m) is .Some(a) && f.asks.len() < 4000 { f.asks.push(a) }
+    if m[0] == remote.MSG_OFFER {
+        if f.into.take(m) is .Some(list) && front && remote.unpack_offer(list) is .Some(o) {
+            f.stop(now)
+            let small = o.total() <= SMALL
+            f.until = 0.0
+            if !small { f.tell("${o.title()} copied on the PC (${remote.size_text(o.total())})", "To bring it to the Mac: Clipboard > Get Copied Files", now); f.until = now + 15.0 }
+            f.offer = .Some(o)
+            f.number = number
+            if small { f.fetch(now) }
+        }
+        return .Some(f.into.confirmation())
+    }
+    if f.getting && (m[0] == remote.MSG_PIECE || m[0] == remote.MSG_NO_FILE) {
+        for g in f.puller.take(m, micros(now)) {
+            if !f.write(g) { f.fail_with("Could not save the files. Is the Mac's disk full?", now); return .None }
+        }
+    }
+    .None
+}
+
+/// Start getting what was copied on the PC.
+pub fn Files.fetch(mut f: Files, now: f64) needs { std.sys.Env, std.sys.Fs } { f.fetch_to(cache() ?? return, now) }
+
+fn Files.fetch_to(mut f: Files, to: str, now: f64) needs { std.sys.Fs } {
+    if f.getting { return }
+    let .Some(o) = f.offer else { f.say("No files were copied on the PC", now); return }
+    f.folder = "$to/${o.id}"
+    try {
+        std.sys.Fs.remove_tree(f.folder) ?? ()
+        std.sys.Fs.make_dir_all(f.folder)?
+        for x in o.files { if x.folder { std.sys.Fs.make_dir_all("${f.folder}/${x.name}")? } else { std.sys.Fs.write("${f.folder}/${x.name}", [])? } }
+    } catch { std.sys.IoError { .. } => { f.fail_with("Could not make room for the files on the Mac", now); return } }
+    f.puller = f.puller.again(o.id)
+    f.getting = true
+    f.file = 0
+    f.at = 0
+    f.done = 0
+    f.since = 0.0
+}
+
+fn Files.write(mut f: Files, g: remote.Got) -> bool needs { std.sys.Fs } {
+    let .Some(o) = f.offer else { return false }
+    let fd = std.sys.Fs.open("${f.folder}/${o.files[g.file.to_u64()].name}", std.sys.OpenHow.ReadWrite) ?? return false
+    defer std.sys.Fs.close(move fd) ?? ()
+    let put: u64 = 0
+    while put < g.data.len() {
+        let n = std.sys.Fs.write_at(fd, g.at + put, g.data.view_of()[put..g.data.len()]) ?? return false
+        if n == 0 { return false }
+        put += n
+    }
+    f.done += put
+    true
+}
+
+/// Ask for more. Returns the files' paths once, when everything is here.
+pub fn Files.step(mut f: Files, now: f64) -> Vec<str> needs { std.sys.Fs } {
+    if !f.getting { return [] }
+    let .Some(o) = f.offer else { return [] }
+    if f.puller.failed { f.fail_with("The PC stopped sending the files", now); return [] }
+    while f.puller.waiting() < 8 && f.file < o.files.len() {
+        let size = o.files[f.file].size
+        if f.at >= size { f.file += 1; f.at = 0; continue }
+        let n = std.num.min(remote.PART * remote.BLOCK, size - f.at)
+        f.puller.want(f.file.to_u32(), f.at, n, micros(now))
+        f.at += n
+    }
+    if f.puller.waiting() > 0 || f.file < o.files.len() { let done = f.done; f.clock(done, now); return [] }
+    let ready = ["${f.folder}/${x.name}" for x in o.files if !x.name.contains("/")]
+    let title = "${o.title()} ready to paste on the Mac"
+    let size = remote.size_text(o.total())
+    f.picture = o.picture
+    f.getting = false
+    f.offer = .None
+    f.tell(title, size, now)
+    ready
+}
+
+fn Files.fail_with(mut f: Files, why: str, now: f64) needs { std.sys.Fs } { f.stop(now); f.say(why, now) }
+
+/// Give up on what's on its way, and remove it. It can still be fetched again.
+pub fn Files.stop(mut f: Files, now: f64) needs { std.sys.Fs } {
+    if !f.getting { return }
+    f.getting = false
+    f.puller = f.puller.again(0)
+    std.sys.Fs.remove_tree(f.folder) ?? ()
+    f.say("Stopped copying", now)
+}
+
+/// For the box in the window.
+pub fn Files.notice(f: Files, now: f64) -> Option<Notice> {
+    if f.getting && f.offer is .Some(o) {
+        let all = std.num.max(o.total(), 1)
+        return .Some(Notice { head: "Copying ${o.title()} to the Mac", more: progress(f.done, o.total(), f.speed), part: f.done.to_f64() / all.to_f64() })
+    }
+    if now < f.given_at + 1.5 {
+        for s in f.shelves {
+            if s.offer.id != f.given_id { continue }
+            let all = s.offer.total()
+            // The last piece has been sent
+            if f.given >= all { return .Some(Notice { head: "${s.offer.title()} copied to the PC", more: remote.size_text(all), part: 0.0 - 1.0 }) }
+            return .Some(Notice { head: "Copying ${s.offer.title()} to the PC", more: progress(f.given, all, f.speed), part: f.given.to_f64() / all.to_f64() })
+        }
+    }
+    if now < f.until && !f.note.is_empty() { .Some(Notice { head: f.note.clone(), more: f.more.clone(), part: 0.0 - 1.0 }) } else { .None }
+}
+
+test "progress in words" {
+    assert progress(45000000, 150000000, 68000000.0) == "45 MB of 150 MB, 68 MB a second, 2 s left"
+    assert progress(0, 5000000, 0.0) == "0 KB of 5.0 MB" && progress(0, 6000000000, 10000000.0).ends_with("10 min left")
+}
+
+test "how far the PC is" {
+    let f = Files.new()
+    f.shelves.push(remote.Shelf { offer: remote.Offer { id: 3, files: [remote.FileInfo { name: "a", size: 1000000, folder: false }, remote.FileInfo { name: "b", size: 500, folder: false }], picture: false }, paths: ["a", "b"], chunks: [], skipped: 0, picture: [] })
+    assert f.notice(100.0) is .None
+    f.count(remote.Ask { id: 3, file: 0, first: 400, count: 32 }, 100.0)
+    f.count(remote.Ask { id: 3, file: 0, first: 10, count: 1 }, 101.0)
+    assert f.given == 475200 && f.notice(101.0) is .Some(n) && n.head == "Copying 2 files to the PC" && n.part > 0.47 && n.part < 0.48
+    f.count(remote.Ask { id: 3, file: 1, first: 0, count: 1 }, 102.0)
+    assert f.notice(102.0) is .Some(n) && n.head == "2 files copied to the PC" && n.part < 0.0
+    assert f.notice(110.0) is .None
+}
+
+test "files from the PC end up in a folder" { provide { std.sys.Host } {
+    let t = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close(move t) ?? ()
+    std.sys.Fs.make_dir_all(t.join("in/sub")?)?
+    let data: Vec<u8> = [(i * 7919 % 251).to_u8() for i in 0..700000u64]
+    std.sys.Fs.write(t.join("in/sub/a.bin")?, data.clone())?
+    std.sys.Fs.write(t.join("in/none")?, [])?
+    let pc = remote.new_shelf(77, [t.join("in")?], 47) ?? { assert false; return }
+    let f = Files.new()
+    f.offer = .Some(remote.unpack_offer(pc.offer.pack()) ?? { assert false; return })
+    f.fetch_to(t.join("out")?, 1.0)
+    let paths: Vec<str> = []
+    for i in 0..200u64 {
+        let now = 1.0 + i.to_f64() * 0.01
+        let done = f.step(now)
+        if done.len() > 0 { paths = done; break }
+        for m in f.messages(micros(now)) {
+            let a = remote.unpack_ask(m) ?? { assert false; return }
+            for p in remote.pieces(a, pc.read(a) ?? { assert false; return }) { let _ = f.hear(p, true, 0, now) }
+        }
+    }
+    assert paths == [t.join("out/77/in")?]
+    assert std.sys.Fs.read(t.join("out/77/in/sub/a.bin")?)? == data && std.sys.Fs.read(t.join("out/77/in/none")?)?.len() == 0
+    assert f.notice(3.0) is .Some(n) && n.head == "in ready to paste on the Mac"
+} }

@@ -1,0 +1,617 @@
+/// The Mac side. It waits for the PC to call, then shows its screen.
+namespace viewer
+
+fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+/// The connection to the PC. A caller only replaces the current connection after proving it has the new
+/// keys, so replaying an old hello can't cut anyone off. The PC may call at several of our addresses at once, and
+/// uses the first answer it gets, so `pending` has the latest few.
+struct Door { me: [u8; 32], peer: [u8; 32], session: remote.Session, live: bool, pending: Vec<remote.Session>, pc: std.sys.SocketAddr, heard: f64, fresh: bool }
+
+fn Door.send(mut d: Door, fd: std.os.Fd, m: [u8]) needs { std.sys.Net } fails { remote.BadPacket } {
+    if !d.live { return }
+    let p = d.session.seal(m)?
+    let _ = std.sys.Net.send_to(fd, d.pc, p) ?? 0
+}
+
+/// Read one packet. Returns its message, or nothing for a hello.
+fn Door.handle(mut d: Door, fd: std.os.Fd, from: std.sys.SocketAddr, p: [u8]) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Random, Sys } fails { remote.BadPacket, std.os.Errno } {
+    if p[0] == remote.HELLO {
+        let e = remote.arr32(std.sys.Random.bytes(32)?)
+        let (h, _) = remote.read_hello(d.me, e, d.peer, std.bytes.of_str(remote.VERSION), p[1..p.len])?
+        let (keys, msg) = h.write_reply([])?
+        if d.pending.len() >= 12 { d.pending = d.pending[1..d.pending.len()].to_vec() }
+        d.pending.push(remote.Session.new(keys, false))
+        let b = std.bytes.Bytes.with_capacity(msg.len() + 1)
+        b.push_byte(remote.REPLY)
+        b.push_bytes(msg)
+        let _ = std.sys.Net.send_to(fd, from, b.view_of()) ?? 0
+        return []
+    }
+    if d.live {
+        let m: Option<Vec<u8>> = try { Option.Some(d.session.open(p)?) } catch { remote.BadPacket {} => .None }
+        if m is .Some(m) { d.heard = Sys.now(); return m }
+    }
+    let found: Option<(remote.Session, Vec<u8>)> = .None
+    for s in d.pending {
+        let caller = s.clone()
+        let m: Option<Vec<u8>> = try { Option.Some(caller.open(p)?) } catch { remote.BadPacket {} => .None }
+        if m is .Some(m) { found = .Some((caller, m)); break }
+    }
+    let .Some((session, m)) = found else { fail remote.BadPacket {} }
+    d.session = session
+    d.live = true
+    d.pending = []
+    d.fresh = true
+    d.pc = from
+    d.heard = Sys.now()
+    m
+}
+
+@derive(Copy)
+/// The PC's clock compared with ours, from the quickest recent round trip.
+struct Clocks { offset: i64, best: u64, age: u64, trip: u64 }
+
+fn Clocks.pong(mut c: Clocks, m: [u8], now: u64) {
+    if m.len != 17 { return }
+    let sent = std.bytes.load_u64_le(m, 1)
+    if sent > now { return }
+    let trip = now - sent
+    // The usual round trip, evened out
+    c.trip = if c.trip == 0 { trip } else { (c.trip * 7 + trip) / 8 }
+    c.age += 1
+    // Start over now and then, because clocks drift
+    if trip <= c.best || c.age > 50 {
+        c.best = trip
+        c.age = 0
+        c.offset = std.bytes.load_u64_le(m, 9).to_i64() - (sent + trip / 2).to_i64()
+    }
+}
+
+fn micros(seconds: f64) -> u64 { (seconds * 1000000.0).to_u64() }
+
+/// Durations in microseconds for one stage.
+struct Stage { name: str, v: Vec<u64> }
+
+fn middle(v: Vec<u64>, per_mille: u64) -> u64 {
+    if v.len() == 0 { return 0 }
+    let s = v.clone()
+    s.sort()
+    // The value that this share of the samples are at or below
+    s[std.num.max((s.len() * per_mille + 999) / 1000, 1) - 1]
+}
+
+test "middle picks by rank" {
+    assert middle([4, 1, 3, 2], 500) == 2
+    assert middle([4, 1, 3, 2], 990) == 4
+    assert middle([], 500) == 0
+}
+
+/// Milliseconds with one decimal.
+fn ms(us: u64) -> str { "${(us + 50) / 1000}.${((us + 50) / 100) % 10}" }
+
+/// All durations of one stage so far, counted per tenth of a millisecond, so that hours take no more room
+/// than minutes. The last count is for everything above.
+struct Tally { name: str, counts: Vec<u64>, n: u64, worst: u64 }
+
+const TALLY: u64 = 5000
+
+fn Tally.new(name: str) -> Tally { Tally { name: name.clone(), counts: Vec.filled(TALLY + 1, 0u64), n: 0, worst: 0 } }
+
+fn Tally.add(mut t: Tally, us: u64) {
+    let at = std.num.min((us + 50) / 100, TALLY)
+    t.counts[at] = t.counts[at] + 1
+    t.n += 1
+    t.worst = std.num.max(t.worst, us)
+}
+
+/// Like `middle`, to a tenth of a millisecond.
+fn Tally.at(t: Tally, per_mille: u64) -> u64 {
+    let left = std.num.max((t.n * per_mille + 999) / 1000, 1)
+    for i in 0..TALLY {
+        if t.counts[i] >= left { return i * 100 }
+        left -= t.counts[i]
+    }
+    t.worst
+}
+
+test "a tally agrees with the full list" {
+    let t = Tally.new("x")
+    let v: Vec<u64> = []
+    for i in 0..2000u64 { let us = i * 7919 % 40000; t.add(us); v.push(us) }
+    for p in [500u64, 990] { assert ms(t.at(p)) == ms(middle(v, p)) }
+    t.add(1129200)
+    assert ms(t.worst) == "1129.2" && ms(t.at(1000)) == "1129.2"
+    assert t.counts.len() == TALLY + 1
+}
+
+/// `skipped` counts frames that a newer one replaced before they could be drawn.
+struct Stats { recent: Vec<Stage>, all: Vec<Tally>, frames: u64, titled: u64, skipped: u64
+    /// Video bytes since the last title, and the PC's packets by then: how many were due and how many came.
+    bytes: u64, due: u64, came: u64
+}
+
+fn Stats.new() -> Stats {
+    let names = ["capture", "convert", "encode", "network", "decode", "draw", "total", "picture held", "on display", "between frames"]
+    Stats { recent: [Stage { name: n.clone(), v: [] } for n in names], all: [Tally.new(n) for n in names], frames: 0, titled: 0, skipped: 0, bytes: 0, due: 0, came: 0 }
+}
+
+fn Stats.add(mut s: Stats, i: u64, us: u64) {
+    s.recent[i].v.push(us)
+    s.all[i].add(us)
+}
+
+/// How much arrives, and how much of it gets lost on the way.
+fn Stats.network(mut s: Stats, due: u64, came: u64, seconds: f64) -> str {
+    let speed = (s.bytes.to_f64() * 8.0 / seconds / 100000.0 + 0.5).to_u64()
+    s.bytes = 0
+    // A new connection counts from 0 again
+    let (d, c): (u64, u64) = if due >= s.due && came >= s.came { (due - s.due, came - s.came) } else { (0, 0) }
+    s.due = due
+    s.came = came
+    let lost = if d > c { (d - c) * 1000 / d } else { 0 }
+    "  |  ${speed / 10}.${speed % 10} Mbps, ${lost / 10}.${lost % 10}% lost"
+}
+
+fn Stats.title(mut s: Stats, w: u64, h: u64, seconds: f64) -> str {
+    let r = s.recent
+    let fps = ((s.frames - s.titled).to_f64() / seconds + 0.5).to_u64()
+    s.titled = s.frames
+    let t = "${w}x${h}, $fps fps"
+    if r[6].v.len() > 0 {
+        t.push("  |  ")
+        for i in 0..6 { t.push("${r[i].name} ${ms(middle(r[i].v, 500))}  ") }
+        t.push("|  total ${ms(middle(r[6].v, 500))} ms")
+    }
+    for r in mut s.recent { r.v.clear() }
+    t
+}
+
+fn Stats.report(s: Stats, lost: u64, healed: u64) needs { std.sys.Stdio } {
+    say("${s.frames} frames, $lost given up, $healed pieces replaced by spare ones, ${s.skipped} skipped for newer ones. Milliseconds: middle, 99%, worst")
+    for a in s.all {
+        if a.n > 0 { say("  ${a.name}: ${ms(a.at(500))}, ${ms(a.at(990))}, ${ms(a.worst)}  (${a.n} timed)") }
+    }
+}
+
+/// The PC's mouse pointer: pictures seen so far, the current one's number, and what the window uses now.
+struct Pointer { join: remote.ShapeJoin, known: Vec<(u64, remote.Shape)>, id: u64, shows: bool, from_w: u64, drawn: (u64, bool, u64), asked: f64, hidden: f64 }
+
+fn Pointer.hear(mut p: Pointer, m: [u8]) {
+    if m[0] == remote.MSG_POINTER && m.len == 12 {
+        p.shows = m[1] == 1
+        p.id = std.bytes.load_u64_le(m, 2)
+        p.from_w = std.bytes.load_u16_le(m, 10).to_u64()
+    }
+    if m[0] == remote.MSG_SHAPE && p.join.add(m) is .Some((id, shape)) && p.find(id) is .None {
+        if p.known.len() > 40 { p.known = p.known[20..p.known.len()].to_vec() }
+        p.known.push((id, shape))
+    }
+}
+
+/// Whether the PC hides its pointer, as games do while the mouse turns the view. Call often. A pointer that only
+/// flashes up doesn't count, or the view would jump.
+fn Pointer.gone(mut p: Pointer, t: f64) -> bool {
+    if p.id == 0 { return false }
+    if !p.shows { p.hidden = t }
+    t < p.hidden + 0.05
+}
+
+test "a pointer that flashes up is still hidden" {
+    let p = Pointer { join: remote.ShapeJoin.new(), known: [], id: 0, shows: false, from_w: 0, drawn: (0, true, 0), asked: 0.0, hidden: 0.0 }
+    assert !p.gone(100.0)
+    p.id = 7
+    assert p.gone(100.0)
+    p.shows = true
+    assert p.gone(100.04) && !p.gone(100.06)
+    p.shows = false
+    assert p.gone(100.07)
+}
+
+/// What to say about the mouse and games, and since when. The first time a game takes the mouse for more than a
+/// moment, it says how to get it back. A film also hides the pointer, but shows it again once the mouse moves.
+struct Referee { said: Option<Notice>, said_at: f64, moving: f64, told: bool }
+
+fn Referee.watch(mut r: Referee, hands: Hands, t: f64) {
+    if !hands.game || !hands.slid { r.moving = 0.0; return }
+    if r.moving == 0.0 { r.moving = t }
+    if r.told || t < r.moving + 1.0 { return }
+    r.told = true
+    r.say("The game has the mouse", "Control-Option-Command-G or Command-Tab gives it back", t)
+}
+
+fn Referee.say(mut r: Referee, head: str, more: str, t: f64) {
+    r.said = .Some(Notice { head: head.clone(), more: more.clone(), part: -1.0 })
+    r.said_at = t
+}
+
+fn Referee.notice(r: Referee, t: f64) -> Option<Notice> {
+    if t > r.said_at + 6.0 { return .None }
+    if r.said is .Some(n) { .Some(Notice { head: n.head.clone(), more: n.more.clone(), part: n.part }) } else { .None }
+}
+
+test "a game that keeps the mouse is mentioned once" {
+    let r = Referee { said: .None, said_at: 0.0, moving: 0.0, told: false }
+    let h = Hands.new()
+    h.game = true
+    r.watch(h, 10.0)
+    r.watch(h, 20.0)
+    assert r.notice(20.0) is .None
+    h.slide(3.0, 0.0)
+    r.watch(h, 20.0)
+    // The pointer came back at once
+    h.game = false
+    r.watch(h, 20.5)
+    h.game = true
+    r.watch(h, 21.5)
+    assert r.notice(21.5) is .None
+    r.watch(h, 22.6)
+    assert r.notice(22.6) is .Some(_) && r.notice(29.0) is .None
+    r.watch(h, 40.0)
+    assert r.notice(40.0) is .None
+}
+
+fn Pointer.find(p: Pointer, id: u64) -> Option<remote.Shape> {
+    for (have, shape) in p.known { if have == id { return .Some(shape.clone()) } }
+    .None
+}
+
+/// A request for the current picture, if it's missing.
+fn Pointer.wanted(mut p: Pointer, now: f64) -> Option<Vec<u8>> {
+    if p.id == 0 || now < p.asked + 0.1 || p.find(p.id) is .Some(_) { return .None }
+    p.asked = now
+    let b = std.bytes.Bytes.with_capacity(9)
+    b.push_byte(remote.MSG_WANT_SHAPE)
+    b.push_u64_le(p.id)
+    .Some(b.into_vec())
+}
+
+fn Pointer.show(mut p: Pointer, mut win: Window) needs { Sys, Cf, App, Input, std.Unsafe } {
+    let now = (p.id, p.shows, win.width())
+    if p.id == 0 || now == p.drawn { return }
+    let shape = p.find(p.id)
+    if p.shows && shape is .None { return }
+    p.drawn = now
+    win.set_pointer(if p.shows { shape } else { .None }, p.from_w)
+}
+
+/// `pc` is when the PC drew this picture, or 0 if it only sent the last one again to sharpen it.
+@derive(Copy)
+struct Shown { buffer: Obj, drawn: u64, pc: u64 }
+
+/// Show the stream until the window closes, or for `seconds` if that isn't 0.
+///
+/// `lose` throws away that many of every 1000 packets, to test recovery.
+fn watch(mut d: Door, fd: std.os.Fd, seconds: u64, lose: u64)
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.Unsafe, Sys, Cf, Vt, Gpu, App, Input, Queue, Menu, Board, Box, Audio, Image, Play } fails { AppleError, remote.BadPacket } {
+    let first = Gpu.pool_push()
+    let win = open_window("Waiting for the PC. This Mac is at ${addresses()}")?
+    let menus = open_menus(win)
+    let choice = load_choice()
+    // Whether a game gets the mouse whenever the PC hides its pointer
+    let game = true
+    menus.mark(choice, game)
+    // A short timed run is a measurement, and frames are only timed in a window that can be seen
+    if seconds > 0 && seconds <= 300 { App.level(win.window, 3) }
+    Gpu.pool_pop(first)
+    say("Window ${App.number(win.window)}. Waiting for the PC to call on port ${remote.PORT}.")
+    let wait = Sys.calloc(1, 8)
+    std.ffi.MutPtr.from_raw<i32>(wait).write_at(0, fd.borrow().raw_fd())
+    // 1: tell us when there's something to read
+    std.ffi.MutPtr.from_raw<u16>(wait).write_at(2, 1)
+
+    let asm = remote.Assembler.new()
+    let clocks = Clocks { offset: 0, best: std.u64.MAX, age: 0, trip: 0 }
+    let meter = remote.Meter.new()
+    let stats = Stats.new()
+    let pace = Pace.new(Sys.now(), std.sys.Fs.read_text(timing_file() ?? "") ?? "")
+    let dec: Option<Decoder> = .None
+    let on_way: Vec<Shown> = []
+    let packet = std.bytes.Bytes.with_capacity(2048)
+    let start: f64 = 0.0
+    let first_seen: f64 = 0.0
+    let titled = Sys.now()
+    let pinged: f64 = 0.0
+    let asked: f64 = 0.0
+    let (lost, saved, healed): (u64, u64, u64) = (0, 0, 0)
+    // When the last frame was drawn
+    let drew: u64 = 0
+    let dice: u64 = 1
+    // The newest decoded frame that hasn't been drawn yet, or 0
+    let img: u64 = 0
+    let info = remote.FrameInfo { id: 0, key: false, w: 0, h: 0, at: 0, capture: 0, convert: 0, encode: 0 }
+    let (arrived, decoded): (u64, u64) = (0, 0)
+    // Since when a frame has been waiting to be drawn, even if newer ones replaced it. 0 is for none.
+    let overdue: u64 = 0
+    let hands = Hands.new()
+    let out = remote.InputOut.new()
+    let clipboard = Clipboard.new()
+    let clip_out = remote.ClipOut.new()
+    let clip_in = remote.ClipIn.new()
+    let files = Files.new()
+    let player = Player.new()
+    let gamepad = Gamepad.new()
+    let pad_out = remote.PadOut.new()
+    let pad_test: u8 = 0
+    // What the PC says about its own mouse. An older server says nothing.
+    let mouse_is: Option<u8> = .None
+    tidy(clipboard.paths())
+    let box = NoticeBox.new(win)
+    let noticed: f64 = 0.0
+    let gather: u8 = 0
+    let (wished, looked, chosen): (f64, f64, f64) = (0.0, 0.0, Sys.now())
+    let pointer = Pointer { join: remote.ShapeJoin.new(), known: [], id: 0, shows: true, from_w: 0, drawn: (0, true, 0), asked: 0.0, hidden: 0.0 }
+    let referee = Referee { said: .None, said_at: 0.0, moving: 0.0, told: false }
+    loop {
+        let pool = Gpu.pool_push()
+        defer Gpu.pool_pop(pool)
+        let open = win.pump(mut hands, mut out)
+        let t = Sys.now()
+        // The PC lets go of everything after a silence like this. The next key brings Shift and so on back.
+        if t > d.heard + 1.5 { hands.let_go() }
+        for e in hands.take() { if d.live { out.push(e) } }
+        if d.live { for m in out.messages(micros(t)) { d.send(fd, m)? } }
+        if !open || win.picked == CLOSE { break }
+        if win.picked != 0 {
+            if win.picked == GAME {
+                game = !game
+                if game { referee.say("Game Mode is on", "Games get the mouse when they hide the pointer", t) } else { referee.say("Game Mode is off", "Control-Option-Command-G turns it on again", t) }
+            }
+            if win.picked == FETCH { files.fetch(t) }
+            if win.picked == HALT { files.stop(t) }
+            if win.picked == PAD_TEST { pad_test = if pad_test == 255 { 1 } else { pad_test + 1 } }
+            if win.picked == MOUSE {
+                // The choice changes just below
+                let (head, more) = choice.after(MOUSE).about_mouse(mouse_is)
+                referee.say(head, more, t)
+            }
+            if win.picked == GATHER { gather = if gather == 255 { 0 } else { gather + 1 } }
+            let shared = choice.share
+            choice = choice.after(win.picked)
+            win.picked = 0
+            menus.mark(choice, game)
+            chosen = t
+            choice.store()
+            wished = 0.0
+            if choice.share && !shared { clipboard.start() }
+            if !choice.share { files.stop(t) }
+        }
+        if d.live {
+            pad_out.put(if choice.pads { gamepad.now(win.has_keys(), t) } else { .None })
+            if pad_out.message(micros(t)) is .Some(m) { d.send(fd, m)? }
+        }
+        // Repeated, in case one gets lost
+        if d.live && t > wished + 1.0 {
+            wished = t
+            // First, so that the PC knows what to do with its windows before the resolution changes
+            d.send(fd, choice.view(gather).pack())?
+            d.send(fd, choice.sound().pack())?
+            d.send(fd, [remote.MSG_MOUSE, if choice.mouse { 1 } else { 0 }])?
+            if pad_test > 0 { d.send(fd, [remote.MSG_PAD_TEST, pad_test])? }
+            d.send(fd, choice.wish(win.screen_size()).pack())?
+        }
+        if d.live && choice.share && t > looked + 0.1 {
+            looked = t
+            if clipboard.news(win.has_keys(), t) is .Some(copied) { let _ = clip_out.put(copied) }
+            if clipboard.files.len() > 0 { files.copied(clipboard.files, t); clipboard.files = [] }
+            if clipboard.taken() is .Some(png) { files.copied_picture(png, t) }
+        }
+        if d.live && choice.share {
+            for m in clip_out.messages(micros(t)) { d.send(fd, m)? }
+            for m in files.messages(micros(t)) { d.send(fd, m)? }
+            let ready = files.step(t)
+            if ready.len() > 0 && !files.picture { let _ = clipboard.accept_files(ready, files.number) }
+            if ready.len() > 0 && files.picture { let _ = clipboard.accept_picture(ready[0], files.number); files.put_away() }
+        }
+        player.step(t)
+        if pace.step(t) is .Some(all) { std.sys.write_text(timing_file() ?? "", all) ?? () }
+        if player.problem() is .Some(code) { say("Could not play sound (code $code)") }
+        if seconds > 0 && start > 0.0 && t > start + seconds.to_f64() { break }
+        if d.live && t > d.heard + 5.0 {
+            d.live = false
+            win.set_title("Lost the PC. Waiting for it to call again")
+        }
+        if d.live && t > pinged + 0.2 {
+            pinged = t
+            let b = std.bytes.Bytes.with_capacity(9)
+            b.push_byte(remote.MSG_PING)
+            b.push_u64_le(micros(Sys.now()))
+            d.send(fd, b.view_of())?
+        }
+        if d.live && t > asked + 0.1 && asm.wants_key(micros(t)) {
+            asked = t
+            d.send(fd, [remote.MSG_NEED_KEY])?
+        }
+        if d.live && t > titled + 0.5 {
+            let network = stats.network(d.session.replay.next, d.session.arrived, t - titled)
+            // Switching takes the PC a moment
+            let instead = if t > chosen + 3.0 && t > first_seen + 3.0 { choice.instead(win.w, win.h, pointer.from_w) } else { "" }
+            win.set_title("$instead${stats.title(win.w, win.h, t - titled)}$network")
+            titled = t
+        }
+
+        if t > noticed + 0.1 { noticed = t; let n = files.notice(t); if n is .None { n = referee.notice(t) }; box.show(if n is .None { gamepad.notice(t) } else { n }, win) }
+
+        let _ = Sys.poll(wait, 1, if img != 0 { 1 } else { 2 })
+        for _ in 0..4096 {
+            packet.clear()
+            let from = std.sys.Net.recv_from(fd, mut packet, 2048) ?? break
+            if from.len == 0 { continue }
+            dice = (dice * 1103515245 + 12345) % 2147483648
+            if lose > 0 && dice / 65536 % 1000 < lose { continue }
+            let m = d.handle(fd, from.addr, packet.view_of()) ?? continue
+            if d.fresh {
+                d.fresh = false
+                lost += asm.lost
+                saved += asm.saved
+                healed += asm.healed
+                asm = remote.Assembler.new()
+                clocks = Clocks { offset: 0, best: std.u64.MAX, age: 0, trip: 0 }
+                meter = remote.Meter.new()
+                if start == 0.0 { start = Sys.now() }
+                // The PC has let go of everything and counts from 0 again
+                hands = Hands.new()
+                out = remote.InputOut.new()
+                pad_out = remote.PadOut.new()
+                pace = Pace.new(Sys.now(), pace.words())
+                pad_test = 0
+                mouse_is = .None
+                clipboard.start()
+                files.start(Sys.now())
+                player.start()
+                clip_out = remote.ClipOut.new()
+                clip_in = remote.ClipIn.new()
+                wished = 0.0
+                first_seen = Sys.now()
+                say("The PC called")
+            }
+            if m.len() == 0 { continue }
+            if m[0] == remote.MSG_PONG { clocks.pong(m, micros(Sys.now())) }
+            if m[0] == remote.MSG_MOUSE && m.len() == 2 { mouse_is = .Some(m[1]) }
+            pace.count(m)
+            out.confirmed(m)
+            pointer.hear(m)
+            if choice.hear { player.hear(m, Sys.now()) }
+            clip_out.confirmed(m, micros(Sys.now()))
+            if m[0] == remote.MSG_CLIP && choice.share {
+                if clip_in.take(m) is .Some(copied) { clipboard.accept(copied, Sys.now()) }
+                d.send(fd, clip_in.confirmation())?
+            }
+            if choice.share && files.hear(m, Sys.now() < clipboard.front + 2.0, clipboard.number(), Sys.now()) is .Some(answer) { d.send(fd, answer)? }
+            if m[0] == remote.MSG_VIDEO || m[0] == remote.MSG_SPARE { stats.bytes += m.len() }
+            // The first piece of each frame tells whether the network has a queue
+            if m[0] == remote.MSG_VIDEO && m.len() > 34 && std.bytes.load_u16_le(m, 6) == 0 {
+                let sent = std.bytes.load_u64_le(m, 14)
+                for at in [22u64, 26, 30] { sent += std.bytes.load_u32_le(m, at).to_u64() }
+                meter.arrived(sent, micros(Sys.now()))
+            }
+            asm.trip = clocks.trip
+            let next = asm.add(m, micros(Sys.now()))
+            // Decode every frame, since each builds on the last, but only draw the newest
+            while next is .Some(f) {
+                let got = micros(Sys.now())
+                if img != 0 { Cf.release(img); img = 0; stats.skipped += 1 }
+                try {
+                    img = show_frame(mut dec, f)?
+                    info = f.info
+                    arrived = got
+                    decoded = micros(Sys.now())
+                    if overdue == 0 { overdue = decoded }
+                } catch { AppleError { step, status } => {
+                    say("Could not $step ($status). Asking for a complete picture.")
+                    asm.need_key = true
+                } }
+                next = asm.ready()
+            }
+        }
+        if pointer.wanted(t) is .Some(m) { d.send(fd, m)? }
+        pointer.show(mut win)
+        let gone = pointer.gone(t)
+        win.capture(game && d.live && gone, mut hands)
+        referee.watch(hands, t)
+        if d.live && meter.report(d.session.replay.next, d.session.arrived, clocks.trip, micros(Sys.now())) is .Some(m) { d.send(fd, m)? }
+        for r in asm.requests(micros(Sys.now())) { d.send(fd, r)? }
+        // macOS takes a few refreshes to show a buffer, and until then it looks as if it never will
+        while on_way.len() > 0 && on_way[0].drawn + 100000 < micros(Sys.now()) {
+            let old = on_way[0]
+            on_way = on_way[1..on_way.len()].to_vec()
+            let at = App.presented(old.buffer)
+            if old.pc != 0 { pace.add(old.pc, if at > 0.0 { micros(at) } else { 0 }) }
+            if at > 0.0 && micros(at) > old.drawn { stats.add(8, micros(at) - old.drawn) }
+            Cf.release(old.buffer.raw())
+        }
+        if img == 0 { continue }
+        win.fit(info.w.to_u64(), info.h.to_u64())
+        if win.seen() {
+            // Without a buffer, keep the frame and go on receiving. A newer frame may replace it.
+            let .Some(buffer) = win.buffer() else { continue }
+            let begun = micros(Sys.now())
+            win.draw(img, buffer)?
+            let done = micros(Sys.now())
+            if drew > 0 { stats.add(9, done - drew) }
+            drew = done
+            on_way.push(Shown { buffer, drawn: done, pc: if info.capture == 0 && info.convert == 0 { 0 } else { info.at } })
+            // Only once the clocks have been compared
+            if clocks.best < std.u64.MAX {
+                let pc = info.capture.to_u64() + info.convert.to_u64() + info.encode.to_u64()
+                let sent = ((info.at + pc).to_i64() - clocks.offset).to_u64()
+                let network = if arrived > sent { arrived - sent } else { 0 }
+                let times = [info.capture.to_u64(), info.convert.to_u64(), info.encode.to_u64(), network, decoded - arrived, done - begun,
+                    pc + network + done - arrived, begun - overdue]
+                for i in 0..8 { stats.add(i, times[i]) }
+                pace.timed(times[2], times[3], times[6])
+            }
+        }
+        stats.frames += 1
+        Cf.release(img)
+        img = 0
+        overdue = 0
+    }
+    win.capture(false, mut hands)
+    // Removes a copy that isn't complete
+    files.stop(Sys.now())
+    // Tell the PC right away, so it lets go of everything. If these get lost, it notices by itself.
+    for _ in 0..3 { d.send(fd, [remote.MSG_BYE])? }
+    stats.report(lost + asm.lost, healed + asm.healed)
+    say("Packets: ${d.session.arrived} arrived, ${d.session.missing()} did not. ${saved + asm.saved} frames were saved by sending pieces again.")
+}
+
+/// Decode a frame, starting a new decoder when the video's settings change.
+fn show_frame(mut dec: Option<Decoder>, f: remote.Frame) -> u64 needs { Sys, Cf, Vt, std.Unsafe } fails { AppleError } {
+    let u = remote.unpack_h264(f.data)
+    if u.sps.len() > 0 && u.pps.len() > 0 {
+        let same = if dec is .Some(d) { d.sps == u.sps && d.pps == u.pps } else { false }
+        if !same {
+            if dec is .Some(d) { d.close() }
+            dec = .None
+            dec = .Some(open_decoder(u.sps, u.pps)?)
+        }
+    }
+    let .Some(d) = dec else { fail AppleError { step: "decode before a complete picture", status: 0 } }
+    d.decode(u.body)?
+}
+
+fn run(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Net, std.Unsafe, Sys, Cf, Vt, Gpu, App, Input, Queue, Vault, Menu, Board, Box, Audio, Image, Play }
+    fails { AppleError, std.NotFound, std.sys.IoError, std.os.Errno, std.Malformed, remote.BadPacket } {
+    if args.len() > 0 && args[0] == "pads" { list_pads(); return 0 }
+    let pairing = (args.len() > 0 && args[0] == "pair") || !is_paired()?
+    let seconds = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 0 } else { 0 }
+    // Nothing is received, let alone answered, before the person at the Mac has been recognized
+    let keys: Option<Secrets> = if pairing { .None } else {
+        try { Option.Some(unlock()?) } catch {
+            // -128: they chose Cancel, or it wasn't them
+            AppleError { step, status } => { say("Not unlocked: could not $step ($status)"); return 1 }
+            _ => ?
+        }
+    }
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(remote.PORT))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    // Room for a burst: a complete picture arrives as hundreds of packets at once
+    let room: i32 = 4194304
+    let _ = Sys.set_option(fd.borrow().raw_fd(), 0xffff, 0x1002, mut room, 4)
+    if keys is .None { keys = meet(fd)? }
+    let .Some(k) = keys else { say("Not paired."); return 1 }
+    let d = Door { me: k.me, peer: k.pc, session: remote.Session.unused(), live: false, pending: [], pc: std.sys.SocketAddr.unspecified(0), heard: 0.0, fresh: false }
+    let lose = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
+    watch(mut d, fd, seconds, lose)?
+    0
+}
+
+/// Opened by double-clicking, there is no terminal to print to.
+fn problem(what: str) needs { std.sys.Stdio, Sys, Cf, Gpu, App, std.Unsafe } {
+    say(what)
+    let _ = ask("Mesmer has to close", what, "OK", "")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe, Sys, Cf, Vt, Gpu, App, Input, Queue, Vault, Menu, Board, Box, Audio, Image, Play } {
+        try { run(std.os.args())? } catch {
+            AppleError { step, status } => { problem("Could not $step ($status)."); 1 }
+            std.sys.IoError { path, .. } => { problem("A problem with a file or the network: $path. Is another viewer open?"); 1 }
+            std.NotFound {} | std.os.Errno { .. } | std.Malformed { .. } | remote.BadPacket {} => { problem("The stored pairing is damaged. Pair again with:  viewer pair"); 1 }
+        }
+    }
+}

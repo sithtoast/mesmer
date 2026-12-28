@@ -1,0 +1,189 @@
+/// Plays the PC's sound through whatever the Mac uses for sound. macOS asks for it on a thread of its own, every
+/// few milliseconds, and never waits. So the main loop puts sound into a ring in shared memory, and that thread
+/// takes it out.
+namespace viewer
+
+pub extern service Audio {
+    fn find(after: u64, what: u64) -> u64 = "AudioComponentFindNext";
+    fn new(c: u64, mut out: u64) -> i32 = "AudioComponentInstanceNew";
+    fn set(u: u64, what: u32, scope: u32, part: u32, value: u64, size: u32) -> i32 = "AudioUnitSetProperty";
+    fn prepare(u: u64) -> i32 = "AudioUnitInitialize";
+    fn start(u: u64) -> i32 = "AudioOutputUnitStart";
+    fn stop(u: u64) -> i32 = "AudioOutputUnitStop";
+    /// Everything written before is seen by the other thread before what's written after.
+    fn fence() = "OSMemoryBarrier";
+    @c_symbol("remote_fill_sound") fn filler() -> std.ffi.CFn<fn(u64, u64, u64, u32, u32, u64) -> i32>;
+    @c_symbol("remote_start_sound") fn starter() -> std.ffi.CFn<fn(u64) -> ()>;
+    @c_symbol("remote_stop_sound") fn stopper() -> std.ffi.CFn<fn(u64) -> ()>;
+}
+
+/// Shared memory, in places of 8 bytes: how many moments were ever put in and taken out, whether it's playing, how
+/// many it needs to start, how often it ran out, the output, and Apple's code if that failed. Then the ring.
+const PUT: u64 = 0
+const TAKEN: u64 = 1
+const PLAYING: u64 = 2
+const ENOUGH: u64 = 3
+const RAN_OUT: u64 = 4
+const UNIT: u64 = 5
+const WRONG: u64 = 6
+const RING: u64 = 8
+/// Over a second. A moment is two 32-bit fractions, which fills one place.
+const RING_SIZE: u64 = 65536
+/// Drop some when there's this much more than needed: 100 milliseconds.
+const TOO_MUCH: u64 = 4800
+
+/// macOS wants the next `n` moments. This must be quick, so there's no memory to ask for and nothing to wait for.
+@c_fn("remote_fill_sound")
+pub fn fill_sound(shared: u64, flags: u64, time: u64, bus: u32, n: u32, list: u64) -> i32 {
+    provide { Audio, std.Unsafe } {
+        let p = std.ffi.MutPtr.from_raw<u64>(shared)
+        // AudioBufferList: how many, then for each its channels, its size and at byte 16 its address
+        let to = std.ffi.MutPtr.from_raw<f32>(std.ffi.Ptr.from_raw<u64>(list).read_at(2))
+        let want = n.to_u64()
+        let put = p.read_at(PUT)
+        Audio.fence()
+        let at = p.read_at(TAKEN)
+        let have = put - at
+        let begins = false
+        if p.read_at(PLAYING) == 0 && have >= p.read_at(ENOUGH) {
+            // Only the newest, or the delay would stay
+            at = put - p.read_at(ENOUGH)
+            have = p.read_at(ENOUGH)
+            p.write_at(PLAYING, 1)
+            begins = true
+        }
+        let k = if p.read_at(PLAYING) == 0 { 0 } else { std.num.min(have, want) }
+        let ring = std.ffi.Ptr.from_raw<f32>(shared + RING * 8)
+        for i in 0..k {
+            // Fade in and out, because a sudden start or end clicks
+            let g: f32 = 1.0
+            if begins && i < 64 { g = i.to_f32() / 64.0 }
+            if k < want && k - i <= 64 { g = (k - i).to_f32() / 65.0 }
+            let from = (at + i) % RING_SIZE * 2
+            to.write_at(i * 2, ring.read_at(from) * g)
+            to.write_at(i * 2 + 1, ring.read_at(from + 1) * g)
+        }
+        for i in k * 2..want * 2 { to.write_at(i, 0.0) }
+        if k < want && p.read_at(PLAYING) == 1 { p.write_at(PLAYING, 0); p.write_at(RAN_OUT, p.read_at(RAN_OUT) + 1) }
+        Audio.fence()
+        p.write_at(TAKEN, at + k)
+        0
+    }
+}
+
+/// Open the Mac's usual output, or go on with it. On another thread, because with Bluetooth that can take a while.
+@c_fn("remote_start_sound")
+pub fn start_sound(shared: u64) {
+    provide { Sys, Audio, std.Unsafe } {
+        let p = std.ffi.MutPtr.from_raw<u64>(shared)
+        if p.read_at(UNIT) == 0 { p.write_at(WRONG, open_output(shared).to_u32().to_u64()) }
+        if p.read_at(UNIT) != 0 { p.write_at(WRONG, Audio.start(p.read_at(UNIT)).to_u32().to_u64()) }
+    }
+}
+
+@c_fn("remote_stop_sound")
+pub fn stop_sound(shared: u64) {
+    provide { Audio, std.Unsafe } {
+        let u = std.ffi.Ptr.from_raw<u64>(shared).read_at(UNIT)
+        if u != 0 { let _ = Audio.stop(u) }
+    }
+}
+
+fn open_output(shared: u64) -> i32 needs { Sys, Audio, std.Unsafe } {
+    let m = Sys.calloc(8, 8)
+    defer Sys.free(m)
+    let d = std.ffi.MutPtr.from_raw<u32>(m)
+    // "auou", "def ", "appl": Apple's output that follows the one chosen in the Mac's settings
+    d.write_at(0, 0x61756f75)
+    d.write_at(1, 0x64656620)
+    d.write_at(2, 0x6170706c)
+    let c = Audio.find(0, m)
+    let u: u64 = 0
+    if c == 0 { return -1 }
+    let r = Audio.new(c, mut u)
+    if r != 0 { return r }
+    // AudioStreamBasicDescription: "lpcm" as 32-bit fractions, 8 bytes for both channels
+    std.ffi.MutPtr.from_raw<f64>(m).write_at(0, remote.SOUND_RATE.to_f64())
+    for (i, v) in [(2u64, 0x6c70636du32), (3, 9), (4, 8), (5, 1), (6, 8), (7, 2), (8, 32), (9, 0)] { d.write_at(i, v) }
+    // 8: the format, 1: of what goes in
+    let r2 = Audio.set(u, 8, 1, 0, m, 40)
+    if r2 != 0 { return r2 }
+    let q = std.ffi.MutPtr.from_raw<u64>(m)
+    q.write_at(0, Audio.filler().raw())
+    q.write_at(1, shared)
+    // 23: who fills it
+    let r3 = Audio.set(u, 23, 1, 0, m, 16)
+    if r3 != 0 { return r3 }
+    // "fsiz": about 5 milliseconds at a time. If the output wants more, that's fine too.
+    d.write_at(0, 256)
+    let _ = Audio.set(u, 0x6673697a, 0, 0, m, 4)
+    let r4 = Audio.prepare(u)
+    if r4 == 0 { std.ffi.MutPtr.from_raw<u64>(shared).write_at(UNIT, u) }
+    r4
+}
+
+pub struct Player { shared: u64, thread: u64, join: remote.SoundJoin, tuner: remote.Tuner, stretch: remote.Stretch, on: bool, came: f64, ran_out: u64, dropping: bool, gaps: u64, said: u64 }
+
+pub fn Player.new() -> Player needs { Sys, Queue, std.Unsafe } {
+    let shared = Sys.calloc(RING + RING_SIZE, 8)
+    let tuner = remote.Tuner.new()
+    std.ffi.MutPtr.from_raw<u64>(shared).write_at(ENOUGH, tuner.start())
+    Player { shared, thread: Queue.new(0, 0), join: remote.SoundJoin.new(), tuner, stretch: remote.Stretch.new(), on: false, came: 0.0, ran_out: 0, dropping: false, gaps: 0, said: 0 }
+}
+
+/// A new connection counts from 0 again.
+pub fn Player.start(mut p: Player) { p.join = remote.SoundJoin.new() }
+
+pub fn Player.hear(mut p: Player, m: [u8], now: f64) needs { Queue, Audio, std.Unsafe } {
+    if m[0] != remote.MSG_SOUND { return }
+    let pieces = p.join.take(m, micros(now))
+    p.play(pieces, now)
+}
+
+/// Call often. `quiet` stops it, for example because sound was turned off.
+pub fn Player.step(mut p: Player, now: f64) needs { Queue, Audio, std.Unsafe } {
+    let pieces = p.join.ready(micros(now))
+    p.play(pieces, now)
+    // Let the Mac's output rest when nothing plays
+    if p.on && now > p.came + 10.0 { p.on = false; Queue.run(p.thread, p.shared, Audio.stopper()) }
+}
+
+fn Player.play(mut p: Player, pieces: Vec<remote.SoundPiece>, now: f64) needs { Queue, Audio, std.Unsafe } {
+    if pieces.len() == 0 { return }
+    let s = std.ffi.MutPtr.from_raw<u64>(p.shared)
+    let ring = std.ffi.MutPtr.from_raw<f32>(p.shared + RING * 8)
+    if !p.on { p.on = true; Queue.run(p.thread, p.shared, Audio.starter()) }
+    // It ran out. That's a sign of a bad network, unless the PC was simply silent.
+    if s.read_at(RAN_OUT) != p.ran_out {
+        p.ran_out = s.read_at(RAN_OUT)
+        if pieces[0].first || now > p.came + 0.3 { p.tuner.fresh() } else { p.tuner.arrived(micros(now)); p.tuner.ran_out(); p.gaps += 1 }
+    }
+    if pieces[0].first { p.tuner.fresh() }
+    p.tuner.arrived(micros(now))
+    s.write_at(ENOUGH, p.tuner.start())
+    p.came = now
+    for x in pieces {
+        let put = s.read_at(PUT)
+        let level = put - s.read_at(TAKEN)
+        // After a hiccup, a lot may arrive at once. Leave some out, or the sound would stay late.
+        let playing = s.read_at(PLAYING) == 1
+        if playing && level > p.tuner.start() + TOO_MUCH { p.dropping = true }
+        if p.dropping && playing && level > p.tuner.start() { p.stretch.skipped(); continue }
+        p.dropping = false
+        // Not started yet. The start only uses the newest.
+        if level > RING_SIZE - 1000 { continue }
+        let step = if playing { p.tuner.piece(level) } else { 1.0 }
+        let out = p.stretch.piece(x, step)
+        for i in 0..out.len() { ring.write_at((put % RING_SIZE * 2 + i) % (RING_SIZE * 2), out[i].to_f32()) }
+        Audio.fence()
+        s.write_at(PUT, put + out.len() / 2)
+    }
+}
+
+/// Apple's code if the output can't be opened, once.
+pub fn Player.problem(mut p: Player) -> Option<u64> needs { std.Unsafe } {
+    let w = std.ffi.Ptr.from_raw<u64>(p.shared).read_at(WRONG)
+    if w == p.said { return .None }
+    p.said = w
+    if w == 0 { .None } else { .Some(w) }
+}

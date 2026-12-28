@@ -1,0 +1,71 @@
+/// Pictures that were copied on the Mac. They travel as PNG. Some apps copy other kinds, and turning a large one
+/// into a PNG can take a second or two, so that happens on another thread while the PC's screen goes on.
+namespace viewer
+
+pub extern service Image {
+    fn open(data: u64, options: u64) -> u64 = "CGImageSourceCreateWithData";
+    fn new_data(alloc: u64, most: i64) -> u64 = "CFDataCreateMutable";
+    fn writer(data: u64, kind: u64, n: u64, options: u64) -> u64 = "CGImageDestinationCreateWithData";
+    fn add(w: u64, from: u64, i: u64, options: u64) = "CGImageDestinationAddImageFromSource";
+    fn finish(w: u64) -> u8 = "CGImageDestinationFinalize";
+    fn at(d: u64) -> u64 = "CFDataGetBytePtr";
+    fn size(d: u64) -> i64 = "CFDataGetLength";
+    @c_symbol("remote_make_png") fn maker() -> std.ffi.CFn<fn(u64) -> ()>;
+}
+
+/// A picture on its way to becoming a PNG. `shared` holds its bytes, then the answer: the PNG's, or 1 if there's none.
+/// `number` is the clipboard's from when it was copied.
+pub struct Making { shared: u64, number: i64 }
+
+/// The bytes of Apple's data object, or none if that's too many.
+pub fn data_bytes(d: u64) -> Vec<u8> needs { Image, std.Unsafe } {
+    let n = Image.size(d).to_u64()
+    if n == 0 || n > remote.MAX_PICTURE { return [] }
+    let p = std.ffi.Ptr.from_raw<u8>(Image.at(d))
+    [p.read_at(i) for i in 0..n]
+}
+
+pub fn Making.new(d: Obj, number: i64, thread: u64) -> Making needs { Sys, Cf, Queue, Image, std.Unsafe } {
+    let shared = Sys.calloc(2, 8)
+    std.ffi.MutPtr.from_raw<u64>(shared).write_at(0, Cf.retain(d.raw))
+    Queue.run(thread, shared, Image.maker())
+    Making { shared, number }
+}
+
+/// The PNG once it's made, which may turn out empty. Not to be asked again after that.
+pub fn Making.done(m: Making) -> Option<Vec<u8>> needs { Sys, Cf, Image, std.Unsafe } {
+    let png = std.ffi.Ptr.from_raw<u64>(m.shared).read_at(1)
+    if png == 0 { return .None }
+    let out: Vec<u8> = if png == 1 { [] } else { data_bytes(png) }
+    if png != 1 { Cf.release(png) }
+    Sys.free(m.shared)
+    .Some(out)
+}
+
+/// Runs on another thread.
+@c_fn("remote_make_png")
+pub fn make_png(shared: u64) {
+    provide { Sys, App, Gpu, Cf, Image, std.Unsafe } {
+        let pool = Gpu.pool_push()
+        let p = std.ffi.MutPtr.from_raw<u64>(shared)
+        let from = p.read_at(0)
+        let made = to_png(from)
+        Cf.release(from)
+        Gpu.pool_pop(pool)
+        p.write_at(1, if made == 0 { 1 } else { made })
+    }
+}
+
+/// A new data object with the PNG, or 0.
+fn to_png(from: u64) -> u64 needs { Sys, App, Cf, Image, std.Unsafe } {
+    let source = Image.open(from, 0)
+    if source == 0 { return 0 }
+    defer Cf.release(source)
+    let out = Image.new_data(0, 0)
+    let w = Image.writer(out, text("public.png").raw, 1, 0)
+    if w == 0 { Cf.release(out); return 0 }
+    defer Cf.release(w)
+    Image.add(w, source, 0, 0)
+    if Image.finish(w) == 0 { Cf.release(out); return 0 }
+    out
+}

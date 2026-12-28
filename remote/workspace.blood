@@ -1,0 +1,5 @@
+/// Remote desktop: a Windows server that streams its screen, and a Mac viewer.
+Workspace {
+    members: ["core", "server", "viewer", "mouse"]
+    toolchain: "0.0.22"
+}

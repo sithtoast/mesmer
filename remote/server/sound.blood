@@ -1,0 +1,290 @@
+/// Records what the PC plays, for the viewer. A small program of its own does it, as the person who is signed
+/// in, and hands the sound straight to the network part, so that it never waits for a picture. Windows calls
+/// this loopback: it needs no driver, and gives nothing while nothing plays.
+namespace server
+
+pub extern service Tune {
+    /// Goes before ordinary programs, also when a game keeps the PC busy.
+    fn hurry(@ptr task: [u16], mut index: u32) -> u64 = "AvSetMmThreadCharacteristicsW";
+}
+
+/// AUDCLNT_E_DEVICE_INVALIDATED: unplugged, turned off, or set up differently.
+const DEVICE_GONE: u32 = 0x88890004
+/// There's no sound output.
+const NO_DEVICE: u32 = 0x80070490
+
+/// What it's recording from, or nothing if `client` is 0. `id` is Windows' name for the output, and `hushed`
+/// whether we silenced it.
+struct Recorder { client: u64, capture: u64, volume: u64, id: str, hushed: bool }
+
+fn no_recorder() -> Recorder { Recorder { client: 0, capture: 0, volume: 0, id: "", hushed: false } }
+
+fn output(finder: u64) -> u64 needs { Com, std.Unsafe } fails { WinError } {
+    let d: u64 = 0
+    // 0: something that plays, 0: the usual one
+    hr(Com.get2(slot(finder, 4), finder, 0, 0, mut d), "find a sound output")?
+    d
+}
+
+fn name_of(device: u64) -> str needs { Media, Com, std.Unsafe } {
+    let p: u64 = 0
+    if Com.get0(slot(device, 5), device, mut p) < 0 || p == 0 { return "" }
+    let s = text_at(p, 300)
+    Media.free_list(p)
+    s
+}
+
+fn activate(device: u64, id: [u8; 16], step: str) -> u64 needs { Sys, Com, std.Unsafe } fails { WinError } {
+    let at = Sys.calloc(2, 8)
+    defer Sys.free(at)
+    for i in 0..16u64 { std.ffi.MutPtr.from_raw<u8>(at).write_at(i, id[i]) }
+    let out: u64 = 0
+    // 23: wherever it runs
+    hr(Com.get3(slot(device, 3), device, at, 23, 0, mut out), step)?
+    out
+}
+
+fn open_recorder(finder: u64) -> Recorder needs { Sys, Media, Com, std.Unsafe } fails { WinError } {
+    let device = output(finder)?
+    defer drop(device)
+    let client = activate(device, guid(0x1cb9ad4cu32, 0xdbfau16, 0x4c32u16, 0xb178c2f568a703b2u64), "open the sound output")?
+    errdefer drop(client)
+    // WAVEFORMATEX: plain samples, two channels, 48000 a second, 16 bits. Windows converts if its own differ.
+    let f = Sys.calloc(3, 8)
+    defer Sys.free(f)
+    let (w, d) = (std.ffi.MutPtr.from_raw<u16>(f), std.ffi.MutPtr.from_raw<u32>(f))
+    w.write_at(0, 1)
+    w.write_at(1, 2)
+    d.write_at(1, remote.SOUND_RATE.to_u32())
+    d.write_at(2, (remote.SOUND_RATE * 4).to_u32())
+    w.write_at(6, 4)
+    w.write_at(7, 16)
+    // Shared with others. 0x20000: what's played, 0x88000000: convert, and well. Room for 200 ms.
+    hr(Com.call6(slot(client, 3), client, 0, 0x88020000, 2000000, 0, f, 0), "record what the PC plays")?
+    let id = Sys.calloc(2, 8)
+    defer Sys.free(id)
+    let service = guid(0xc8adbd64u32, 0xe71eu16, 0x48a0u16, 0xa4de185c395cd317u64)
+    for i in 0..16u64 { std.ffi.MutPtr.from_raw<u8>(id).write_at(i, service[i]) }
+    let capture: u64 = 0
+    hr(Com.get1(slot(client, 14), client, id, mut capture), "get at the recording")?
+    errdefer drop(capture)
+    hr(Com.call0(slot(client, 10), client), "start recording")?
+    // Without this one, only silencing doesn't work
+    let volume = activate(device, guid(0x5cdf2c82u32, 0x841eu16, 0x4546u16, 0x97220cf74078229au64), "open the volume") ?? 0
+    Recorder { client, capture, volume, id: name_of(device), hushed: false }
+}
+
+/// Silence the speakers, or not. `ours` means they're only silent because of us, from before a power cut.
+/// Returns whether that changed something.
+fn Recorder.hush(mut r: Recorder, quiet: bool, ours: bool) -> bool needs { Sys, Com, std.Unsafe } {
+    if r.volume == 0 || quiet == r.hushed { return false }
+    let silent = Sys.calloc(1, 8)
+    defer Sys.free(silent)
+    let _ = Com.call1(slot(r.volume, 15), r.volume, silent)
+    let now_silent = std.ffi.Ptr.from_raw<i32>(silent).read() != 0
+    // Someone wanted silence anyway, so leave it that way afterwards
+    if quiet && now_silent && !ours { return false }
+    if Com.call2(slot(r.volume, 14), r.volume, if quiet { 1 } else { 0 }, 0) < 0 { return false }
+    r.hushed = quiet
+    true
+}
+
+fn Recorder.close(r: Recorder) needs { Com, std.Unsafe } {
+    let _ = Com.call0(slot(r.client, 11), r.client)
+    for o in [r.capture, r.client, r.volume] { drop(o) }
+}
+
+/// Add what has been recorded to `all`. False if there was nothing.
+fn Recorder.take(r: Recorder, mut all: std.bytes.Bytes, mem: u64) -> bool needs { Com, std.Unsafe } fails { WinError } {
+    let any = false
+    loop {
+        // `mem` has room for the address, the number of moments and the flags
+        let at = std.ffi.Ptr.from_raw<u64>(mem)
+        let r1 = Com.call5(slot(r.capture, 3), r.capture, mem, mem + 8, mem + 16, 0, 0)
+        hr(r1, "read the recording")?
+        let n = std.ffi.Ptr.from_raw<u32>(mem + 8).read()
+        // 0x08890001: nothing there
+        if r1 == 0x08890001 || n == 0 { return any }
+        let flags = std.ffi.Ptr.from_raw<u32>(mem + 16).read()
+        // 2: silent, whatever the bytes say
+        if flags & 2 != 0 { for _ in 0..n.to_u64() { all.push_u32_le(0) } } else {
+            let from = std.ffi.Ptr.from_raw<u32>(at.read())
+            for i in 0..n.to_u64() { all.push_u32_le(from.read_at(i)) }
+        }
+        hr(Com.call1(slot(r.capture, 4), r.capture, n.to_u64()), "read on in the recording")?
+        any = true
+    }
+}
+
+/// Windows adds a faint noise when it converts, up to 2 of 32768.
+fn is_silent(b: [u8]) -> bool {
+    for i in 0..b.len / 2 { let v = std.bytes.load_u16_le(b, i * 2); if v > 2 && v < 65534 { return false } }
+    true
+}
+
+test "silence and sound" {
+    assert is_silent([0, 0, 2, 0, 255, 255, 254, 255]) && !is_silent([0, 0, 3, 0]) && !is_silent([253, 255])
+}
+
+/// The program that does the work, until the screen part closes `reader`. The sound goes to `out`, and
+/// everything else to `writer`. Orders are one byte: 1 for silencing the speakers, plus 2 if they still are
+/// from an earlier time.
+pub fn run_sound(out: u64, reader: u64, writer: u64) needs { Sys, Media, Com, Tune, std.Unsafe } {
+    let (to, from, tell) = (Pipe.new(out), Pipe.new(reader), Pipe.new(writer))
+    if Media.com_start(0, 0) < 0 { return }
+    let task: u32 = 0
+    let _ = Tune.hurry(wide("Pro Audio"), mut task)
+    let finder: u64 = 0
+    // The list of the PC's sound devices
+    if Media.create(guid(0xbcde0395u32, 0xe52fu16, 0x467cu16, 0x8e3dc4579291692eu64), 0, 23, guid(0xa95664d2u32, 0x9614u16, 0x4f35u16, 0xa746de8db63617e6u64), mut finder) < 0 { return }
+    let timer = Sys.new_timer(0, 0, 2, 0x1F0003)
+    let mem = Sys.calloc(4, 8)
+    let r = no_recorder()
+    let (quiet, ours) = (false, false)
+    let said = ""
+    let (try_at, looked, heard, fed): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    // Whether sound is on its way, and what doesn't fill a piece yet
+    let going = false
+    let left = std.bytes.Bytes.with_capacity(8192)
+    loop {
+        for n in from.take() { if n.kind == N_HEAR && n.body.len() == 1 { quiet = n.body[0] & 1 != 0; ours = n.body[0] & 2 != 0 } }
+        if from.broken || to.broken { break }
+        if r.client == 0 {
+            if now() < try_at { Sys.sleep(20); continue }
+            try { r = open_recorder(finder)?; said = "" } catch { WinError { step, code } => {
+                try_at = now() + 2000000
+                let why = if code == NO_DEVICE { "No sound for the viewer, because the PC has no sound output" } else { "No sound for the viewer: could not $step (code ${code_text(code)})" }
+                if why != said { tell.send(N_LOG, std.bytes.of_str(why)) }
+                said = why
+                continue
+            } }
+            left.clear()
+            going = false
+            looked = now()
+        }
+        let ended = false
+        // Left silent by a power cut, and not wanted any more
+        if ours && !quiet { r.hushed = true }
+        if r.hush(quiet, ours) { tell.send(N_HUSHED, [if r.hushed { 1 } else { 0 }]) }
+        ours = false
+        try {
+            if r.take(mut left, mem)? {
+                fed = now()
+                let n = left.len() / remote.PIECE_BYTES * remote.PIECE_BYTES
+                let some = left.view_of()[0..n].to_vec()
+                let rest = left.view_of()[n..left.len()].to_vec()
+                left.clear()
+                left.push_bytes(rest)
+                let t = now()
+                if !is_silent(some) { heard = t }
+                // Some programs play silence all day. Go on for a moment, because music has pauses.
+                if n > 0 && t < heard + 500000 && heard > 0 {
+                    let b = std.bytes.Bytes.with_capacity(n + 1)
+                    b.push_byte(if going { 0 } else { 1 })
+                    b.push_bytes(some)
+                    to.send(N_SOUND, b.view_of())
+                    going = true
+                } else if n > 0 { going = false }
+            } else if now() > fed + 50000 { going = false }
+            // Another output may have been chosen
+            if now() > looked + 1000000 {
+                looked = now()
+                let d = output(finder)?
+                if name_of(d) != r.id { ended = true }
+                drop(d)
+            }
+        } catch { WinError { step, code } => {
+            if code != DEVICE_GONE && code != NO_DEVICE { tell.send(N_LOG, std.bytes.of_str("The sound stopped for a moment: could not $step (code ${code_text(code)})")); try_at = now() + 1000000 }
+            ended = true
+        } }
+        if ended {
+            if r.hush(false, false) { tell.send(N_HUSHED, [0]) }
+            r.close()
+            r = no_recorder()
+            continue
+        }
+        // 2 milliseconds
+        let due: i64 = -20000
+        if timer == 0 || Sys.set_timer(timer, mut due, 0, 0, 0, 0) == 0 { Sys.sleep(1) } else { let _ = Sys.wait(timer, 10) }
+    }
+    if r.client != 0 { let _ = r.hush(false, false); r.close() }
+}
+
+/// The screen part's side. `out` is the line to the network part. `left_silent` is whether the speakers may still
+/// be silent because of us, from before a power cut or the like.
+pub struct Sound { out: u64, process: u64, to: Pipe, from: Pipe, told: u8, tried: u64, said: str, left_silent: bool }
+
+pub fn Sound.new(out: u64) -> Sound needs { Sys, std.sys.Fs } { Sound { out, left_silent: is_hushed(), process: 0, to: Pipe.new(0), from: Pipe.new(0), told: 255, tried: 0, said: "" } }
+
+/// Exists while the speakers are only silent because of us.
+fn hushed_file() -> str needs { Sys } fails { WinError } { "${folder_of(exe_path()?)}\\silenced.txt" }
+
+fn is_hushed() -> bool needs { Sys, std.sys.Fs } { std.sys.Fs.exists(hushed_file() ?? "") ?? false }
+
+fn note_hushed(yes: bool) needs { Sys, std.sys.Fs } {
+    let f = hushed_file() ?? return
+    if yes { std.sys.write_text(f, "The viewer silenced the speakers") ?? () } else { std.sys.Fs.remove(f) ?? () }
+}
+
+pub fn Sound.stop(mut s: Sound) needs { Sys, std.sys.Fs } {
+    if s.process == 0 { return }
+    let _ = Sys.close(s.to.h)
+    // It gives the speakers their sound back before it ends
+    if Sys.wait(s.process, 1000) == 0 {
+        let code: u32 = 1
+        let _ = Sys.exit_code(s.process, mut code)
+        if code == 0 && is_hushed() { note_hushed(false) }
+    }
+    // It may have been stopped before it could do that
+    s.left_silent = is_hushed()
+    for h in [s.from.h, s.process] { let _ = Sys.close(h) }
+    s.process = 0
+}
+
+/// Keep things going, and put speakers right that were left silent. Call often, also without a viewer.
+pub fn Sound.step(mut s: Sound, hear: remote.Hear) needs { Sys, Rights, Clip, std.sys.Fs, std.Unsafe } {
+    if (!hear.on && !s.left_silent) || s.out == NO_HANDLE { s.stop(); return }
+    if s.process != 0 && (s.to.broken || s.from.broken) {
+        let code: u32 = 0
+        if Sys.wait(s.process, 200) == 0 { let _ = Sys.exit_code(s.process, mut code) }
+        let why = "The sound part ended by itself (code ${code_text(code)}). Starting it again"
+        if why != s.said { log(why) }
+        s.said = why
+        s.stop()
+    }
+    if s.process == 0 {
+        if now() < s.tried + 2000000 { return }
+        s.tried = now()
+        try {
+            let token: u64 = 0
+            yes(Clip.user(Sys.console_session(), mut token), "find out who is signed in")?
+            defer { let _ = Sys.close(token) }
+            // Only this program gets the line to the network part
+            yes(Rights.set_handle(s.out, 1, 1), "hand over the sound line")?
+            defer { let _ = Rights.set_handle(s.out, 1, 0) }
+            let (process, to, from) = start_helper(token, "sound ${s.out}", 65536, "start the sound part")?
+            s.process = process
+            s.to = Pipe.new(to)
+            s.from = Pipe.new(from)
+            s.told = 255
+        } catch { WinError { step, code } => {
+            // Nobody is signed in yet, which is no problem
+            let why = if code == 1008 { "" } else { "No sound for the viewer: could not $step (code ${code_text(code)})" }
+            if why != s.said && !why.is_empty() { log(why) }
+            s.said = why
+            return
+        } }
+    }
+    for n in s.from.take() {
+        if n.kind == N_LOG { log(std.text.from_utf8_lossy(n.body)) }
+        if n.kind == N_HUSHED && n.body.len() == 1 { note_hushed(n.body[0] == 1); if n.body[0] == 0 { s.left_silent = false } }
+    }
+    let order: u8 = if hear.quiet { 1 } else { 0 }
+    if s.told & 1 != order || s.told == 255 {
+        // From before a power cut
+        let old: u8 = if s.told == 255 && s.left_silent { 2 } else { 0 }
+        if hear.on { s.left_silent = false }
+        s.told = order
+        s.to.send(N_HEAR, [order + old])
+    }
+}

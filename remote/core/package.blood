@@ -1,0 +1,5 @@
+/// What both sides share: encryption, packets and video framing.
+Package {
+    name: "remote"
+    version: "0.1.0"
+}

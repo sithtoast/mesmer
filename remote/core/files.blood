@@ -1,0 +1,377 @@
+/// Copied files. The side they were copied on offers a list. The other side asks for the contents piece by
+/// piece, so it decides the speed, and asks again for what got lost. Files are only known by their number in
+/// the list, so nothing that wasn't copied can be asked for.
+namespace remote
+
+/// Either way: the list, in pieces like copied text. Confirmed with the next number.
+pub const MSG_OFFER: u8 = 19
+pub const MSG_OFFER_OK: u8 = 20
+/// To the side that has the files: list, file, first block, how many blocks.
+pub const MSG_PULL: u8 = 21
+/// Back: list, file, block, and its bytes.
+pub const MSG_PIECE: u8 = 22
+/// Back: this file can't be read, or isn't as long as it was.
+pub const MSG_NO_FILE: u8 = 23
+pub const BLOCK: u64 = 1100
+/// Blocks in one request.
+const ASK: u64 = 32
+/// Blocks in one part of a file, about 280 KB. Whole parts are handed on.
+pub const PART: u64 = 256
+pub const MOST_FILES: u64 = 5000
+
+/// `name` has the folders it's in, separated by "/".
+pub struct FileInfo { name: str, size: u64, folder: bool }
+
+/// `picture` means that it's the picture on the clipboard, as a PNG: one file, to be pasted as a picture.
+/// Versions that don't know this take it for a picture file.
+pub struct Offer { id: u32, files: Vec<FileInfo>, picture: bool }
+
+/// The largest picture that's shared. Much more than any screenshot has.
+pub const MAX_PICTURE: u64 = 100000000
+
+/// Whether this starts like a PNG.
+pub fn is_png(b: [u8]) -> bool { b.len > 8 && b[0..8] == [137, 80, 78, 71, 13, 10, 26, 10] }
+
+/// Whether a text is nothing but a web address. Browsers copy one along with a picture, and then the picture is what's meant.
+pub fn only_link(t: [u8]) -> bool {
+    let s = std.text.from_utf8_lossy(t)
+    if !s.starts_with("https://") && !s.starts_with("http://") { return false }
+    for i in 0..s.len() { if s.byte(i) <= 32 { return false } }
+    true
+}
+
+test "a link alone is no text" {
+    assert only_link(std.bytes.of_str("https://a.b/c.png")) && !only_link(std.bytes.of_str("see https://a.b")) && !only_link(std.bytes.of_str("https://a.b c")) && !only_link([])
+}
+
+pub fn Offer.pack(o: Offer) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(o.files.len() * 60 + 8)
+    b.push_u32_le(o.id)
+    b.push_u32_le(o.files.len().to_u32())
+    for f in o.files {
+        b.push_u64_le(f.size)
+        b.push_byte(if o.picture { 2 } else if f.folder { 1 } else { 0 })
+        b.push_u16_le(f.name.len().to_u16())
+        b.push_bytes(std.bytes.of_str(f.name))
+    }
+    b.into_vec()
+}
+
+/// Whether a name from the other side stays inside the folder it's put in.
+pub fn safe_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 1000 { return false }
+    for i in 0..name.len() { if name.byte(i) < 32 || name.byte(i) == 127 { return false } }
+    for part in std.text.split(name, "/") { if part.is_empty() || part == "." || part == ".." { return false } }
+    true
+}
+
+/// Nothing if anything about it is wrong.
+pub fn unpack_offer(b: [u8]) -> Option<Offer> {
+    if b.len < 8 || b.len > MAX_CLIP { return .None }
+    let count = std.bytes.load_u32_le(b, 4).to_u64()
+    if count == 0 || count > MOST_FILES { return .None }
+    let o = Offer { id: std.bytes.load_u32_le(b, 0), files: [], picture: false }
+    let at: u64 = 8
+    for _ in 0..count {
+        if at + 11 > b.len { return .None }
+        let size = std.bytes.load_u64_le(b, at)
+        let n = std.bytes.load_u16_le(b, at + 9).to_u64()
+        if at + 11 + n > b.len || size > 1u64 << 42 { return .None }
+        let name = std.text.from_utf8(b[at + 11..at + 11 + n].to_vec()) ?? return .None
+        if !safe_name(name) { return .None }
+        o.files.push(FileInfo { name: name.clone(), size, folder: b[at + 8] == 1 })
+        if b[at + 8] == 2 {
+            if count != 1 || size > MAX_PICTURE { return .None }
+            o.picture = true
+        }
+        at += 11 + n
+    }
+    if at != b.len { return .None }
+    .Some(o)
+}
+
+pub fn Offer.total(o: Offer) -> u64 {
+    let n: u64 = 0
+    for f in o.files { n += f.size }
+    n
+}
+
+/// "report.pdf", or "12 files". A single folder goes by its own name.
+pub fn Offer.title(o: Offer) -> str {
+    if o.picture { return "Picture" }
+    let (n, tops): (u64, u64) = (0, 0)
+    for f in o.files { if !f.folder { n += 1 }; if !f.name.contains("/") { tops += 1 } }
+    if tops == 1 { return o.files[0].name.clone() }
+    if n == 1 { "1 file" } else { "$n files" }
+}
+
+/// "350 KB", "1.2 GB".
+pub fn size_text(n: u64) -> str {
+    if n < 1000000 { return "${(n + 999) / 1000} KB" }
+    let tenths = n / 100000
+    if tenths < 10000 { return if tenths < 100 { "${tenths / 10}.${tenths % 10} MB" } else { "${tenths / 10} MB" } }
+    "${tenths / 10000}.${tenths / 1000 % 10} GB"
+}
+
+/// How many blocks a file of this size has.
+pub fn blocks(size: u64) -> u64 { (size + BLOCK - 1) / BLOCK }
+
+/// One side's request for blocks, understood by the other.
+@derive(Copy, Eq)
+pub struct Ask { id: u32, file: u32, first: u32, count: u8 }
+
+pub fn Ask.pack(a: Ask) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(14)
+    b.push_byte(MSG_PULL)
+    b.push_u32_le(a.id)
+    b.push_u32_le(a.file)
+    b.push_u32_le(a.first)
+    b.push_byte(a.count)
+    b.into_vec()
+}
+
+pub fn unpack_ask(m: [u8]) -> Option<Ask> {
+    let a = unpack_read(m)?
+    if a.count.to_u64() > ASK { .None } else { .Some(a) }
+}
+
+/// The same between the PC's own programs, where one request can be for more.
+pub fn unpack_read(m: [u8]) -> Option<Ask> {
+    if m.len != 14 || m[0] != MSG_PULL || m[13] == 0 { return .None }
+    .Some(Ask { id: std.bytes.load_u32_le(m, 1), file: std.bytes.load_u32_le(m, 5), first: std.bytes.load_u32_le(m, 9), count: m[13] })
+}
+
+/// The answer to `a`, as messages. `data` starts at the first block.
+pub fn pieces(a: Ask, data: [u8]) -> Vec<Vec<u8>> { pieces_after(a, data, 0) }
+
+/// The same, when the answer took `ms` to find. The other side mustn't mistake that for a slow network.
+pub fn pieces_after(a: Ask, data: [u8], ms: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for i in 0..blocks(data.len) {
+        let b = std.bytes.Bytes.with_capacity(BLOCK + 14)
+        b.push_byte(MSG_PIECE)
+        b.push_u32_le(a.id)
+        b.push_u32_le(a.file)
+        b.push_u32_le(a.first + i.to_u32())
+        b.push_byte(std.num.min(ms, 255).to_u8())
+        b.push_bytes(data[i * BLOCK..std.num.min((i + 1) * BLOCK, data.len)])
+        out.push(b.into_vec())
+    }
+    out
+}
+
+pub fn no_file(id: u32, file: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(9)
+    b.push_byte(MSG_NO_FILE)
+    b.push_u32_le(id)
+    b.push_u32_le(file)
+    b.into_vec()
+}
+
+/// A part of a file on its way. `asked` is when each block was asked for: 0 for not yet, 1 for arrived.
+struct Part { file: u32, first: u64, size: u64, asked: Vec<u64>, left: u64, data: Vec<u8> }
+
+/// A part that has arrived. `at` is where it goes in the file.
+pub struct Got { file: u32, at: u64, data: Vec<u8> }
+
+/// The receiving side. `window` is how many blocks may be on their way, `flying` how many are.
+/// Speeds up until its own requests have to wait in line, so that the picture keeps its place.
+pub struct Puller { id: u32, parts: Vec<Part>, window: f64, flying: u64, best: u64, best_at: u64, usual: u64, cut_at: u64, starting: bool, newest: u64, heard: u64, failed: bool
+    lost: u64, came: u64
+}
+
+pub fn Puller.new(id: u32) -> Puller {
+    Puller { id, parts: [], window: 16.0, flying: 0, best: std.u64.MAX, best_at: 0, usual: 0, cut_at: 0, starting: true, newest: 0, heard: 0, failed: false, lost: 0, came: 0 }
+}
+
+/// Start over with another file or place, but remember how fast the network is.
+pub fn Puller.again(p: Puller, id: u32) -> Puller {
+    let q = Puller.new(id)
+    q.window = p.window
+    q.best = p.best
+    q.best_at = p.best_at
+    q.usual = p.usual
+    q.starting = p.starting
+    q
+}
+
+/// Parts that haven't been handed on yet.
+pub fn Puller.waiting(p: Puller) -> u64 { p.parts.len() }
+
+/// Fetch bytes from `at` on, at most a part. `at` must be at the start of a block, and `size` is the bytes to get.
+pub fn Puller.want(mut p: Puller, file: u32, at: u64, size: u64, now: u64) {
+    let n = blocks(size)
+    if p.parts.len() == 0 { p.heard = now }
+    p.parts.push(Part { file, first: at / BLOCK, size, asked: Vec.filled(n, 0u64), left: n, data: Vec.zeroed_u8(size) })
+}
+
+/// Extra waiting that's fine, in microseconds. The picture starts to suffer above 25 ms.
+const QUEUE: u64 = 15000
+
+/// Take a piece, and return the parts that are complete, in the order they were wanted.
+pub fn Puller.take(mut p: Puller, m: [u8], now: u64) -> Vec<Got> {
+    if m.len == 9 && m[0] == MSG_NO_FILE && std.bytes.load_u32_le(m, 1) == p.id { p.failed = true; return [] }
+    if m.len < 15 || m[0] != MSG_PIECE || std.bytes.load_u32_le(m, 1) != p.id { return [] }
+    let file = std.bytes.load_u32_le(m, 5)
+    let block = std.bytes.load_u32_le(m, 9).to_u64()
+    let since: u64 = 0
+    for q in mut p.parts {
+        if q.file != file || block < q.first || block >= q.first + q.asked.len() { continue }
+        let i = block - q.first
+        let from = i * BLOCK
+        let n = std.num.min(BLOCK, q.size - from)
+        if q.asked[i] == 1 || m.len - 14 != n { return [] }
+        since = q.asked[i]
+        for j in 0..n { q.data[from + j] = m[14 + j] }
+        q.asked[i] = 1
+        q.left -= 1
+        break
+    }
+    p.heard = now
+    p.came += 1
+    if since > 1 && now >= since { p.flying -= 1; p.pace(now - since, m[13].to_u64() * 1000, since, now) }
+    let out: Vec<Got> = []
+    while p.parts.len() > 0 && p.parts[0].left == 0 {
+        let q = p.parts.remove(0) ?? break
+        out.push(Got { file: q.file, at: q.first * BLOCK, data: q.data })
+    }
+    out
+}
+
+/// `all` is how long one block needed, from asking to arriving, and `held` how much of that it waited to be read.
+fn Puller.pace(mut p: Puller, all: u64, held: u64, since: u64, now: u64) {
+    p.newest = std.num.max(p.newest, since)
+    p.usual = if p.usual == 0 { all } else { (p.usual * 15 + all) / 16 }
+    let took = all - std.num.min(held, all)
+    // The quickest shows the way without a queue. Forget it after a while, because networks change.
+    if took <= p.best || now > p.best_at + 10000000 { p.best = took; p.best_at = now }
+    let queue = took - p.best
+    if p.starting && queue > QUEUE / 3 { p.starting = false; p.window = p.window * 0.7; p.cut_at = now }
+    if queue > QUEUE {
+        if queue > QUEUE * 3 / 2 && now > p.cut_at + p.usual { p.window = p.window * 0.75; p.cut_at = now }
+        else { p.window -= 1.0 / p.window }
+    } else {
+        // Twice as many per round trip at first. Later a few percent, and less as the line fills up.
+        let room = (QUEUE - queue).to_f64() / QUEUE.to_f64()
+        p.window += if p.starting { 1.0 } else { room * std.num.max(4.0 / p.window, 0.08) }
+    }
+    p.window = std.num.clamp(p.window, 4.0, 1500.0)
+}
+
+/// What to ask for now. Call often.
+pub fn Puller.requests(mut p: Puller, now: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if p.parts.len() == 0 || p.failed { return out }
+    if now > p.heard + 10000000 { p.failed = true; return out }
+    let patience = std.num.max(p.usual * 3 + 20000, 80000)
+    let missed: u64 = 0
+    for q in mut p.parts {
+        for i in 0..q.asked.len() {
+            let t = q.asked[i]
+            // Lost if it's far too late, or if something asked for well after it is already here
+            if t > 1 && (now > t + patience || t + 20000 < p.newest) { q.asked[i] = 0; missed += 1 }
+        }
+    }
+    p.flying -= missed
+    p.lost += missed
+    // Losing some is normal on Wi-Fi. Losing a lot means that something is full.
+    if missed * 5 > p.window.to_u64() && now > p.cut_at + p.usual + 20000 { p.window = std.num.max(p.window * 0.6, 4.0); p.cut_at = now; p.starting = false }
+    let most = p.window.to_u64()
+    for q in mut p.parts {
+        let i: u64 = 0
+        while i < q.asked.len() && p.flying < most {
+            if q.asked[i] != 0 { i += 1; continue }
+            let n: u64 = 0
+            while i + n < q.asked.len() && q.asked[i + n] == 0 && n < ASK && p.flying < most { q.asked[i + n] = now; p.flying += 1; n += 1 }
+            out.push(Ask { id: p.id, file: q.file, first: (q.first + i).to_u32(), count: n.to_u8() }.pack())
+            i += n
+        }
+    }
+    out
+}
+
+test "lists of files survive packing, and bad ones are refused" {
+    let o = Offer { id: 7, files: [FileInfo { name: "a", size: 0, folder: true }, FileInfo { name: "a/é b.txt", size: 5000000000, folder: false }], picture: false }
+    assert unpack_offer(o.pack()) is .Some(p) && p.id == 7 && p.files.len() == 2 && p.files[1].name == "a/é b.txt" && p.files[1].size == 5000000000 && p.files[0].folder && !p.picture
+    let whole = o.pack()
+    for n in 0..whole.len() { assert unpack_offer(whole.view_of()[0..n]) is .None }
+    for bad in ["", "/etc/x", "../x", "a/../../x", "a//b", "a/", ".", "a\nb"] {
+        assert unpack_offer(Offer { id: 1, files: [FileInfo { name: bad.clone(), size: 1, folder: false }], picture: false }.pack()) is .None
+    }
+    assert size_text(1) == "1 KB" && size_text(4500000) == "4.5 MB" && size_text(350000000) == "350 MB" && size_text(1250000000) == "1.2 GB"
+    assert unpack_ask(Ask { id: 1, file: 2, first: 3, count: 4 }.pack()) is .Some(a) && a == Ask { id: 1, file: 2, first: 3, count: 4 }
+    assert unpack_ask([MSG_PULL]) is .None
+}
+
+/// Fetch `data` through a pretend network: `delay` microseconds each way, `rate` blocks per millisecond, and
+/// `lose` of 100 packets lost. Returns what arrived, the milliseconds it took, and the longest queue in them.
+fn fetch(data: [u8], delay: u64, rate: u64, lose: u64) -> (Vec<u8>, u64, u64) {
+    let p = Puller.new(9)
+    let got: Vec<u8> = Vec.zeroed_u8(data.len)
+    let (wanted, done, dice, free, worst): (u64, u64, u64, u64, u64) = (0, 0, 7, 0, 0)
+    // Messages on their way: when they arrive, and which
+    let there: Vec<(u64, Vec<u8>)> = []
+    let back: Vec<(u64, Vec<u8>)> = []
+    for step in 1..60000u64 {
+        let now = step * 1000
+        while p.waiting() < 8 && wanted < data.len {
+            let n = std.num.min(PART * BLOCK, data.len - wanted)
+            p.want(3, wanted, n, now)
+            wanted += n
+        }
+        for m in p.requests(now) {
+            dice = (dice * 1103515245 + 12345) % 2147483648
+            if dice / 65536 % 100 >= lose { there.push((now + delay, m.clone())) }
+        }
+        let keep: Vec<(u64, Vec<u8>)> = []
+        for (at, m) in there {
+            if at > now { keep.push((at, m.clone())); continue }
+            let .Some(a) = unpack_ask(m) else { continue }
+            let from = a.first.to_u64() * BLOCK
+            let part = data[from..std.num.min(from + a.count.to_u64() * BLOCK, data.len)].to_vec()
+            for piece in pieces(a, part) {
+                free = std.num.max(free, now) + 1000 / rate
+                worst = std.num.max(worst, free - now)
+                dice = (dice * 1103515245 + 12345) % 2147483648
+                if dice / 65536 % 100 >= lose { back.push((free + delay, piece.clone())) }
+            }
+        }
+        there = keep
+        let n: u64 = 0
+        while n < back.len() && back[n].0 <= now {
+            for g in p.take(back[n].1, now) {
+                assert g.file == 3 && g.at == done
+                for i in 0..g.data.len() { got[g.at + i] = g.data[i] }
+                done += g.data.len()
+            }
+            n += 1
+        }
+        if n > 0 { back = back[n..back.len()].to_vec() }
+        assert !p.failed
+        if done == data.len { return (got, step, worst / 1000) }
+    }
+    (got, 60000, worst / 1000)
+}
+
+test "files arrive whole, quickly, and without a long queue" {
+    let data: Vec<u8> = [(i * 7919 % 251).to_u8() for i in 0..3000001u64]
+    // 20 blocks per millisecond are 176 Mbps, so 2728 blocks need 137 ms at best
+    for (delay, rate, lose, most) in [(2000u64, 20u64, 0u64, 400u64), (2000, 20, 2, 700), (30000, 20, 2, 2500), (5000, 1, 0, 4000)] {
+        let (got, took, queue) = fetch(data, delay, rate, lose)
+        assert got == data
+        assert took < most
+        assert queue < 60
+    }
+}
+
+test "a file that can't be read, or silence, ends it" {
+    let p = Puller.new(4)
+    p.want(0, 0, 10, 1000000)
+    assert p.requests(1000001).len() == 1 && p.requests(1000002).len() == 0
+    assert p.take(no_file(5, 0), 1000003).len() == 0 && !p.failed
+    assert p.take(no_file(4, 0), 1000003).len() == 0 && p.failed
+    let q = Puller.new(4)
+    q.want(0, 0, 10, 1000000)
+    assert q.requests(1000001).len() == 1 && q.requests(1200000).len() == 1
+    assert q.requests(12000000).len() == 0 && q.failed
+}

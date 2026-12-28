@@ -1,0 +1,233 @@
+/// The Windows service. It starts with the PC and keeps two helpers running: the screen part in the
+/// session at the PC, and the network part with almost no rights. It does nothing else.
+namespace server
+
+pub const NAME: str = "BloodRemote"
+const STOPPED: u32 = 1
+const RUNNING: u32 = 4
+const OWN_PROCESS: u32 = 0x10
+const ALL_TOKEN_RIGHTS: u32 = 0xF01FF
+const NO_WINDOW: u32 = 0x08000000
+/// Before ordinary programs. A game can keep every processor core busy.
+const HIGH: u32 = 0x80
+const NO_SESSION: u32 = 0xFFFFFFFF
+
+/// Entered when Windows starts this program as the service.
+pub fn serve() needs { Sys, Svc, std.Unsafe } fails { WinError } {
+    let table = std.ffi.MutPtr.from_raw<u64>(Sys.calloc(4, 8))
+    table.write_at(0, copy_wide(NAME))
+    table.write_at(1, Svc.main_fn().raw())
+    yes(Svc.dispatch(table.raw()), "connect to the service manager")?
+}
+
+/// `stop` is an event that ends the service.
+@c_fn("remote_service_control")
+pub fn service_control(code: u32, _kind: u32, _data: u64, stop: u64) -> u32 {
+    // 1 is stop, 5 is the PC shutting down
+    if code == 1 || code == 5 { provide { Sys } { let _ = Sys.set_event(stop) } }
+    0
+}
+
+@c_fn("remote_service_main")
+pub fn service_main(_argc: u32, _argv: u64) {
+    provide { std.sys.Host, Sys, Svc, Rights, std.Unsafe } {
+        let stop = Sys.new_event(0, 1, 0, 0)
+        let h = Svc.on_control(wide(NAME), Svc.control_fn(), stop)
+        let st = ServiceStatus { kind: OWN_PROCESS, state: RUNNING, accepts: 5, exit: 0, step: 0, checkpoint: 0, hint: 0 }
+        let _ = Svc.report(h, st)
+        log("Service started")
+        supervise(stop)
+        log("Service stopped")
+        st.state = STOPPED
+        st.accepts = 0
+        let _ = Svc.report(h, st)
+    }
+}
+
+/// The helpers. Closing `leash` tells the network part to end, and that ends the screen part.
+struct Pair { relay: u64, screen: u64, leash: u64, session: u32, orders: str }
+
+fn supervise(stop: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Env, Sys, Rights, std.Unsafe } {
+    let pair: Option<Pair> = .None
+    let problem = ""
+    let wait_until: u64 = 0
+    // Until the PC is paired there is nothing to run. Pairing again is noticed too.
+    let orders = load_orders() ?? ""
+    let looked = now()
+    while Sys.wait(stop, 200) != 0 {
+        if now() > looked + 1000000 { orders = load_orders() ?? ""; looked = now() }
+        let session = Sys.console_session()
+        if pair is .Some(p) {
+            let ended = Sys.wait(p.relay, 0) == 0 || Sys.wait(p.screen, 0) == 0
+            if !ended && p.session == session && p.orders == orders { continue }
+            if ended {
+                log("A helper ended (network ${ending(p.relay)}, screen ${ending(p.screen)}). Starting both again")
+                wait_until = now() + 1000000
+            }
+            end(p)
+            pair = .None
+        }
+        if session == NO_SESSION || orders.is_empty() || now() < wait_until { continue }
+        try { pair = .Some(begin(session, orders)?); problem = "" } catch {
+            WinError { step, code } => {
+                let p = "Could not $step (code ${code_text(code)})"
+                if p != problem { log(p) }
+                problem = p
+                wait_until = now() + 2000000
+            }
+        }
+    }
+    if pair is .Some(p) { end(p) }
+}
+
+fn ending(process: u64) -> str needs { Sys } {
+    let code: u32 = 0
+    let _ = Sys.exit_code(process, mut code)
+    if code == 259 { "still running" } else { "code ${code_text(code)}" }
+}
+
+/// Stop both, letting the screen part release what it holds down.
+fn end(p: Pair) needs { Sys } {
+    let _ = Sys.close(p.leash)
+    if Sys.wait(p.relay, 1000) != 0 { let _ = Sys.kill(p.relay, 1) }
+    if Sys.wait(p.screen, 2000) != 0 { let _ = Sys.kill(p.screen, 1) }
+    let _ = Sys.close(p.relay)
+    let _ = Sys.close(p.screen)
+}
+
+/// SECURITY_ATTRIBUTES. `rules` is a security descriptor, or 0 for the usual one.
+fn security(rules: u64, inherit: bool) -> u64 needs { Sys, std.Unsafe } {
+    let sa = Sys.calloc(3, 8)
+    let p = std.ffi.MutPtr.from_raw<u64>(sa)
+    p.write_at(0, 24)
+    p.write_at(1, rules)
+    p.write_at(2, if inherit { 1 } else { 0 })
+    sa
+}
+
+/// Who may use something, in Windows' own notation. SY is the system, BA administrators.
+pub fn rules(text: str) -> u64 needs { Sys, Rights } fails { WinError } {
+    let out: u64 = 0
+    yes(Rights.rules(wide(text), 1, mut out, 0), "write access rules")?
+    out
+}
+
+fn begin(session: u32, orders: str) -> Pair needs { std.sys.Random, std.sys.Env, Sys, Rights, std.Unsafe } fails { WinError } {
+    let exe = exe_path()?
+    let secret = std.sys.Random.bytes(16) ?? fail WinError { step: "get random numbers", code: 0 }
+    let name = "\\\\.\\pipe\\blood-remote-${remote.hex(secret)}"
+    // Only the system may open the pipe. The network part inherits its end, already open.
+    let sa = security(rules("D:P(A;;GA;;;SY)")?, true)
+    defer Sys.free(sa)
+    // 3: both ways, 0x80000: refuse if the name exists. 8: not over the network. One client, and room for
+    // a long text and more, so that both sides can always write.
+    let here = Rights.new_pipe(wide(name), 0x80003, 8, 1, 4194304, 4194304, 0, sa)
+    if here == NO_HANDLE { fail WinError { step: "create the pipe", code: Sys.last_error() } }
+    defer { let _ = Sys.close(here) }
+    // One more for sound, in one direction, from the screen part's helper to the network part
+    let sounds = Rights.new_pipe(wide("$name-sound"), 0x80001, 8, 1, 0, 262144, 0, sa)
+    if sounds == NO_HANDLE { fail WinError { step: "create the pipe for sound", code: Sys.last_error() } }
+    defer { let _ = Sys.close(sounds) }
+    let (reader, writer): (u64, u64) = (0, 0)
+    let plain = security(0, true)
+    defer Sys.free(plain)
+    yes(Rights.new_leash(mut reader, mut writer, plain, 0), "create the second pipe")?
+    defer { let _ = Sys.close(reader) }
+    errdefer { let _ = Sys.close(writer) }
+    // The helpers must not get this end, or it would never look closed
+    yes(Rights.set_handle(writer, 1, 0), "keep a pipe to ourselves")?
+    let own = own_token(session)?
+    defer { let _ = Sys.close(own) }
+    let weak = weak_token()?
+    defer { let _ = Sys.close(weak) }
+    let options = passed_on(std.os.args())
+    let screen = run_as(own, "\"$exe\" screen $name$options", "winsta0\\default", false, HIGH, "start the screen part")?
+    errdefer { let _ = Sys.kill(screen, 1); let _ = Sys.close(screen) }
+    let relay = run_as(weak, "\"$exe\" relay $here $reader $sounds", "", true, HIGH, "start the network part")?
+    errdefer { let _ = Sys.kill(relay, 1); let _ = Sys.close(relay) }
+    let b = std.bytes.of_str(orders)
+    let put: u32 = 0
+    yes(Sys.write(writer, b, b.len().to_u32(), mut put, 0), "give the orders")?
+    Pair { relay, screen, leash: writer, session, orders: orders.clone() }
+}
+
+/// Start this program again on the ordinary desktop, as `job`, with a pipe in each direction. Returns the
+/// process, the pipe to it and the pipe from it. `room` is how much fits, so that writing never waits.
+pub fn start_helper(token: u64, job: str, room: u32, step: str) -> (u64, u64, u64) needs { Sys, Rights, std.Unsafe } fails { WinError } {
+    let sa = security(0, true)
+    defer Sys.free(sa)
+    let (in_reader, in_writer, out_reader, out_writer): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    yes(Rights.new_leash(mut in_reader, mut in_writer, sa, room), "create a pipe")?
+    defer { let _ = Sys.close(in_reader) }
+    errdefer { let _ = Sys.close(in_writer) }
+    yes(Rights.new_leash(mut out_reader, mut out_writer, sa, room), "create a pipe")?
+    defer { let _ = Sys.close(out_writer) }
+    errdefer { let _ = Sys.close(out_reader) }
+    // Our ends stay ours, or the pipes would never look closed
+    yes(Rights.set_handle(in_writer, 1, 0), "keep a pipe to ourselves")?
+    yes(Rights.set_handle(out_reader, 1, 0), "keep a pipe to ourselves")?
+    let p = run_as(token, "\"${exe_path()?}\" $job $in_reader $out_writer", "winsta0\\default", true, 0, step)?
+    (p, in_writer, out_reader)
+}
+
+/// The settings after "service", for the screen part.
+fn passed_on(args: Vec<str>) -> str {
+    let out = ""
+    for i in 1..args.len() { out.push(" ${args[i]}") }
+    out
+}
+
+/// SYSTEM, but in the session at the PC.
+fn own_token(session: u32) -> u64 needs { Sys, Rights, std.Unsafe } fails { WinError } {
+    let mine: u64 = 0
+    yes(Rights.open(Sys.this_process(), ALL_TOKEN_RIGHTS, mut mine), "read our own rights")?
+    defer { let _ = Sys.close(mine) }
+    let t: u64 = 0
+    yes(Rights.copy(mine, ALL_TOKEN_RIGHTS, 0, 2, 1, mut t), "copy our own rights")?
+    errdefer { let _ = Sys.close(t) }
+    let v = Sys.calloc(1, 8)
+    defer Sys.free(v)
+    std.ffi.MutPtr.from_raw<u32>(v).write_at(0, session)
+    // 12: the session
+    yes(Rights.set(t, 12, v, 4), "move to the session at the PC")?
+    t
+}
+
+/// Windows' account for services that need little, minus all its privileges, at the lowest trust level.
+fn weak_token() -> u64 needs { Sys, Rights, std.Unsafe } fails { WinError } {
+    let full: u64 = 0
+    // 5: as a service
+    yes(Rights.log_on(wide("LocalService"), wide("NT AUTHORITY"), 0, 5, 0, mut full), "log on the network part")?
+    defer { let _ = Sys.close(full) }
+    let t: u64 = 0
+    // 1: drop every privilege that can be dropped
+    yes(Rights.restrict(full, 1, 0, 0, 0, 0, 0, 0, mut t), "take away privileges")?
+    errdefer { let _ = Sys.close(t) }
+    let low: u64 = 0
+    yes(Rights.sid(wide("S-1-16-4096"), mut low), "name the lowest trust level")?
+    let label = Sys.calloc(2, 8)
+    defer Sys.free(label)
+    std.ffi.MutPtr.from_raw<u64>(label).write_at(0, low)
+    std.ffi.MutPtr.from_raw<u32>(label).write_at(2, 0x20)
+    // 25: the trust level
+    yes(Rights.set(t, 25, label, 16), "lower the trust level")?
+    t
+}
+
+fn run_as(token: u64, command: str, desktop: str, inherit: bool, turn: u32, step: str) -> u64 needs { Sys, Rights, std.Unsafe } fails { WinError } {
+    // STARTUPINFOW: its size, and the desktop at byte 16. PROCESS_INFORMATION: process, thread.
+    let si = Sys.calloc(104, 1)
+    defer Sys.free(si)
+    let pi = Sys.calloc(24, 1)
+    defer Sys.free(pi)
+    let desk = copy_wide(desktop)
+    defer Sys.free(desk)
+    let cmd = copy_wide(command)
+    defer Sys.free(cmd)
+    std.ffi.MutPtr.from_raw<u32>(si).write_at(0, 104)
+    std.ffi.MutPtr.from_raw<u64>(si).write_at(2, desk)
+    yes(Rights.run(token, 0, cmd, 0, 0, if inherit { 1 } else { 0 }, NO_WINDOW | turn, 0, 0, si, pi), step)?
+    let got = std.ffi.Ptr.from_raw<u64>(pi)
+    let _ = Sys.close(got.read_at(1))
+    got.read_at(0)
+}
