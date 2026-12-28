@@ -194,6 +194,7 @@ fn Link.handle(mut l: Link, fd: std.os.Fd, mut screen: Pipe, p: [u8]) needs { st
         // The viewer repeats its message, so an answer that gets lost doesn't matter
         l.send(fd, [remote.MSG_MOUSE, l.mouse_is])?
     }
+    if m[0] == remote.MSG_ABOUT { l.send(fd, remote.pack_version())? }
     if m[0] == remote.MSG_WANT_SHAPE && m.len() == 9 {
         let id = std.bytes.load_u64_le(m, 1)
         for (have, packed) in l.shapes.clone() { if have == id { for part in remote.split_shape(packed) { l.send(fd, part)? } } }

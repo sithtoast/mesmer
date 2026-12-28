@@ -35,7 +35,7 @@ pub fn service_main(_argc: u32, _argv: u64) {
         let h = Svc.on_control(wide(NAME), Svc.control_fn(), stop)
         let st = ServiceStatus { kind: OWN_PROCESS, state: RUNNING, accepts: 5, exit: 0, step: 0, checkpoint: 0, hint: 0 }
         let _ = Svc.report(h, st)
-        log("Service started")
+        log("Service started, version ${remote.version()}")
         supervise(stop)
         log("Service stopped")
         st.state = STOPPED

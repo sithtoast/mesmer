@@ -1,0 +1,40 @@
+/// Which version this is. Both programs show it, and the Mac asks the PC for its own.
+namespace remote
+
+/// The version of both programs. Change it here only.
+pub const RELEASE: str = "0.6.0"
+/// `stamp.sh` puts the number of commits and the newest one here, in the copy that it makes.
+const BUILD: str = "test build"
+
+/// Viewer to PC: which version are you? PC to viewer: the same number, then the answer as text. Servers before 0.6.0
+/// say nothing.
+pub const MSG_ABOUT: u8 = 30
+const LONGEST: u64 = 80
+
+/// Such as "0.6.0 (12, a1b2c3d)".
+pub fn version() -> str { "$RELEASE ($BUILD)" }
+
+pub fn pack_version() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(LONGEST)
+    b.push_byte(MSG_ABOUT)
+    b.push_bytes(std.bytes.of_str(version()))
+    b.into_vec()
+}
+
+/// The version in an answer, if it is one. It's shown to the person, so only plain characters count.
+pub fn read_version(m: [u8]) -> Option<str> {
+    if m.len < 2 || m.len > LONGEST || m[0] != MSG_ABOUT { return .None }
+    for i in 1..m.len { if m[i] < 32 || m[i] > 126 { return .None } }
+    let s = std.text.from_utf8(m[1..m.len].to_vec()) ?? return .None
+    .Some(s)
+}
+
+/// The part of a version without the build, such as "0.6.0".
+pub fn release_of(version: str) -> str { std.text.split(version, " ")[0].clone() }
+
+test "a version arrives as it was sent" {
+    assert read_version(pack_version()) is .Some(v) && v == version()
+    assert release_of(version()) == RELEASE && release_of("1.2") == "1.2"
+    assert read_version([MSG_ABOUT]) is .None && read_version([MSG_ABOUT, 10]) is .None && read_version([28u8, 65]) is .None
+    assert read_version(Vec.filled(LONGEST + 1, MSG_ABOUT)) is .None
+}

@@ -215,13 +215,27 @@ Click the window to start. That first click only brings it to the front.
 
 The PC's key is readable only by the system and administrators. The Mac's key is encrypted to its Secure Enclave, which needs Touch ID or your password each time.
 
+## Which version is it
+
+A version looks like `0.6.0 (12, a1b2c3d)`: the release, the build number, and the commit it was built from. "changed" at the end means that it had changes that weren't committed yet.
+
+- **On the Mac:** **Mesmer > About Mesmer** shows the Mac's version and the PC's.
+- **On the PC:** `.\server.exe version`. Every command you type also starts with it, and so does the log each time the service starts.
+- **If the two releases differ,** the Mac says so once after connecting. They still work together. A different build of the same release isn't mentioned.
+
 ## Build it
 
-On the Mac, `./make-app.sh` builds `out/Mesmer.app`. On the PC, with the setup from the [lock-screen test](../experiments/a_lockscreen/README.md#set-up-the-pc-once):
+On the Mac, `./make-app.sh` builds `out/Mesmer.app`.
+
+The server has to be linked on a PC. `./stamp.sh FOLDER` on the Mac copies the source to an empty folder, with the build number filled in. Take that folder to the PC. With the setup from the [lock-screen test](../experiments/a_lockscreen/README.md#set-up-the-pc-once), run this in it:
 
 ```powershell
 blood build server.main --release --target windows-x64 -o server.exe
 ```
+
+Put that `server.exe` in `out` on the Mac, and `./pack-pc.sh` makes `out/mesmer-pc.zip`. It refuses a server that was built from another commit. Built without `stamp.sh`, a program calls itself "test build".
+
+**A new release:** change the number in `core/version.blood`, commit, build both programs, and tag that commit, such as `git tag v0.6.0`.
 
 `server.exe check` lists the PC's graphics cards and encoders and times them. `blood test` runs the tests. The encryption is checked against a published Noise test vector.
 

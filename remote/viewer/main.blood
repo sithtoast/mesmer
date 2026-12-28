@@ -276,6 +276,27 @@ fn Pointer.show(mut p: Pointer, mut win: Window) needs { Sys, Cf, App, Input, st
     win.set_pointer(if p.shows { shape } else { .None }, p.from_w)
 }
 
+/// What to say if the PC doesn't run the same release. `pc` is its version, or nothing if it never answered.
+fn mismatch(pc: Option<str>) -> Option<(str, str)> {
+    let here = remote.RELEASE.clone()
+    let .Some(v) = pc else { return .Some(("The PC runs an older version", "Update server.exe there to $here")) }
+    let there = remote.release_of(v)
+    if there == here { .None } else { .Some(("The PC and this Mac run different versions", "The PC has $there, this Mac has $here")) }
+}
+
+/// The second line under "About Mesmer".
+fn about_pc(pc: Option<str>, live: bool) -> str {
+    if !live { return "Not connected to the PC" }
+    if pc is .Some(v) { "The PC runs $v" } else { "The PC runs a version from before 0.6.0" }
+}
+
+test "only another release is worth a word" {
+    assert mismatch(.Some(remote.version())) is .None && mismatch(.Some("${remote.RELEASE} (1, abc)")) is .None
+    assert mismatch(.Some("0.5.9 (1, abc)")) is .Some((_, more)) && more == "The PC has 0.5.9, this Mac has ${remote.RELEASE}"
+    assert mismatch(.None) is .Some(_)
+    assert about_pc(.Some("0.6.0 (1, abc)"), true) == "The PC runs 0.6.0 (1, abc)" && about_pc(.None, false) == "Not connected to the PC"
+}
+
 /// `pc` is when the PC drew this picture, or 0 if it only sent the last one again to sharpen it.
 @derive(Copy)
 struct Shown { buffer: Obj, drawn: u64, pc: u64 }
@@ -336,6 +357,9 @@ fn watch(mut d: Door, fd: std.os.Fd, seconds: u64, lose: u64)
     let pad_test: u8 = 0
     // What the PC says about its own mouse. An older server says nothing.
     let mouse_is: Option<u8> = .None
+    // Which version the PC has, and whether a difference has been mentioned
+    let pc_version: Option<str> = .None
+    let compared = false
     tidy(clipboard.paths())
     let box = NoticeBox.new(win)
     let noticed: f64 = 0.0
@@ -366,6 +390,7 @@ fn watch(mut d: Door, fd: std.os.Fd, seconds: u64, lose: u64)
                 let (head, more) = choice.after(MOUSE).about_mouse(mouse_is)
                 referee.say(head, more, t)
             }
+            if win.picked == ABOUT { referee.say("Mesmer ${remote.version()}", about_pc(pc_version, d.live), t) }
             if win.picked == GATHER { gather = if gather == 255 { 0 } else { gather + 1 } }
             let shared = choice.share
             choice = choice.after(win.picked)
@@ -390,6 +415,7 @@ fn watch(mut d: Door, fd: std.os.Fd, seconds: u64, lose: u64)
             d.send(fd, [remote.MSG_MOUSE, if choice.mouse { 1 } else { 0 }])?
             if pad_test > 0 { d.send(fd, [remote.MSG_PAD_TEST, pad_test])? }
             d.send(fd, choice.wish(win.screen_size()).pack())?
+            if pc_version is .None { d.send(fd, [remote.MSG_ABOUT])? }
         }
         if d.live && choice.share && t > looked + 0.1 {
             looked = t
@@ -418,6 +444,11 @@ fn watch(mut d: Door, fd: std.os.Fd, seconds: u64, lose: u64)
             b.push_byte(remote.MSG_PING)
             b.push_u64_le(micros(Sys.now()))
             d.send(fd, b.view_of())?
+        }
+        // Once is enough, even if the connection comes and goes. A lost answer gets a few more chances.
+        if d.live && !compared && t > first_seen + 4.0 {
+            compared = true
+            if mismatch(pc_version) is .Some((head, more)) { say("$head. $more"); referee.say(head, more, t) }
         }
         if d.live && t > asked + 0.1 && asm.wants_key(micros(t)) {
             asked = t
@@ -457,6 +488,7 @@ fn watch(mut d: Door, fd: std.os.Fd, seconds: u64, lose: u64)
                 pace = Pace.new(Sys.now(), pace.words())
                 pad_test = 0
                 mouse_is = .None
+                pc_version = .None
                 clipboard.start()
                 files.start(Sys.now())
                 player.start()
@@ -469,6 +501,7 @@ fn watch(mut d: Door, fd: std.os.Fd, seconds: u64, lose: u64)
             if m.len() == 0 { continue }
             if m[0] == remote.MSG_PONG { clocks.pong(m, micros(Sys.now())) }
             if m[0] == remote.MSG_MOUSE && m.len() == 2 { mouse_is = .Some(m[1]) }
+            if remote.read_version(m) is .Some(v) { if pc_version is .None { say("The PC runs $v") }; pc_version = .Some(v) }
             pace.count(m)
             out.confirmed(m)
             pointer.hear(m)

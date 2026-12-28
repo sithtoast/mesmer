@@ -1,7 +1,6 @@
 /// The Windows server: captures, encodes and sends the screen.
 Package {
     name: "server"
-    version: "0.1.0"
     entry: "server.main"
     deps: [Dep { name: "remote", source: .Path { path: "../core" } }]
     ffi: Ffi {

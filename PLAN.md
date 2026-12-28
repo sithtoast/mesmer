@@ -4,6 +4,8 @@ Updated 24 December 2026. Milestones 1, 2 and 4 work on the real PC, over Wi-Fi,
 
 **Name:** Mesmer since 27 December 2026, before that Blood Remote. What you see has the new name. The folder in Program Files, the service `BloodRemote`, the mouse driver, `~/.blood-remote` and the app's identifier `local.blood-remote.viewer` keep the old one, so that updates find the pairing.
 
+**Versions:** in git since 28 December 2026, in `~/Dev/mesmer` and only on this Mac. The first commit is the state before version numbers. The release number is in `remote/core/version.blood`, and the build number is the number of commits. The [README](remote/README.md#which-version-is-it) has the rest.
+
 ## Goal
 
 Control a Windows PC from a Mac with a Parsec-like feel, while Windows' "only allow Windows Hello sign-in" setting stays on.

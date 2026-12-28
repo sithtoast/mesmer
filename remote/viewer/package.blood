@@ -1,7 +1,6 @@
 /// The Mac viewer: receives, decodes and shows the PC's screen.
 Package {
     name: "viewer"
-    version: "0.1.0"
     entry: "viewer.main"
     deps: [Dep { name: "remote", source: .Path { path: "../core" } }]
     ffi: Ffi {

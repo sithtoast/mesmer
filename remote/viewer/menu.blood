@@ -44,6 +44,7 @@ const MATCH: i64 = 11
 const PADS: i64 = 60
 pub const PAD_TEST: i64 = 61
 pub const MOUSE: i64 = 62
+pub const ABOUT: i64 = 63
 /// Resolutions to choose from. Their items count up from 20. The PC uses the closest it has.
 const SIZES: [(u16, u16); 6] = [(3840, 2160), (5120, 1440), (2560, 1600), (2560, 1440), (1920, 1200), (1920, 1080)]
 
@@ -81,6 +82,8 @@ pub fn open_menus(win: Window) -> Menus needs { Sys, App, Menu, std.Unsafe } {
     let target = App.init(App.alloc(Obj { raw: class })).raw
     let bar = Menu.init_menu(App.alloc(Menu.menu_class()), text(""))
     let main = add_menu(bar, "Mesmer")
+    add_item(main, "About Mesmer", ABOUT, action, target)
+    Menu.add(main, Menu.line(Menu.item_class()))
     add_item(main, "Close Mesmer", CLOSE, action, target)
     let sizes = add_menu(bar, "Resolution")
     add_item(sizes, "The PC's Own", OWN, action, target)
@@ -228,7 +231,7 @@ fn read_choice(s: str) -> Choice {
 test "choices are stored and understood" {
     let c = FIRST
     for item in [OWN, MATCH, SHARE, FIT, HUSH, PADS, MOUSE, 43i64, 20, 25] { c = c.after(item); assert read_choice(c.words()) == c }
-    assert c.after(26) == c && c.after(12) == c && c.after(46) == c && c.after(GATHER) == c && c.after(PAD_TEST) == c
+    assert c.after(26) == c && c.after(12) == c && c.after(46) == c && c.after(GATHER) == c && c.after(PAD_TEST) == c && c.after(ABOUT) == c
     assert c.view(3) == remote.View { zoom: 150, fit: false, gather: 3 }
     assert c.wish((1, 2)) == remote.Wish { w: 1920, h: 1080, share: false }
     assert c.after(MATCH).wish((3024, 1964)) == remote.Wish { w: 3024, h: 1964, share: false }

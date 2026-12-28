@@ -1,9 +1,15 @@
 #!/bin/zsh
-# Builds "out/Mesmer.app" from the Blood source. Run it in this folder.
+# Builds "out/Mesmer.app" from the Blood source.
 set -e
-A="out/Mesmer.app"
+cd "${0:A:h}"
+A="$PWD/out/Mesmer.app"
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+V=$(./stamp.sh "$T")
 rm -rf "$A"; mkdir -p "$A/Contents/MacOS"
-blood build viewer.main --release -o "$A/Contents/MacOS/viewer"
+(cd "$T" && blood build viewer.main --release -o "$A/Contents/MacOS/viewer")
 cp viewer/Info.plist "$A/Contents/Info.plist"
+# "0.6.0 (12, a1b2c3d)" is version 0.6.0, build 12
+plutil -replace CFBundleShortVersionString -string "${V%% *}" "$A/Contents/Info.plist"
+plutil -replace CFBundleVersion -string "${${V#*\(}%%,*}" "$A/Contents/Info.plist"
 codesign --force --sign - "$A"
-echo "Built $A"
+echo "Built $A, version $V"
