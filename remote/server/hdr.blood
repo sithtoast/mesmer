@@ -1,0 +1,358 @@
+/// HDR. With it on, Windows hands out the screen as light: numbers that say how bright each color is, where 1 is 80
+/// nits. Direct2D, which is part of Windows, turns that into what video needs.
+namespace server
+
+pub extern service Paint {
+    fn device(dxgi: u64, options: u64, mut out: u64) -> i32 = "D2D1CreateDevice";
+    fn paths(flags: u32, mut n: u32, paths: u64, mut m: u32, modes: u64, topology: u64) -> i32 = "QueryDisplayConfig";
+    fn path_sizes(flags: u32, mut n: u32, mut m: u32) -> i32 = "GetDisplayConfigBufferSizes";
+    fn about_path(request: u64) -> i32 = "DisplayConfigGetDeviceInfo";
+}
+
+/// Pixel formats: light as 16-bit numbers, 16 plain bits per color, 10, and the usual 8.
+pub const LIGHT: u32 = 10
+const WIDE: u32 = 11
+const TEN: u32 = 24
+pub const EIGHT: u32 = 87
+/// What the numbers mean, as Windows counts it: plain color, light, and HDR10 as pictures and as video.
+pub const S_PLAIN: u64 = 0
+pub const S_LIGHT: u64 = 1
+pub const S_TEN: u64 = 12
+pub const S_TEN_VIDEO: u64 = 13
+
+/// Which color the caller wants from the screen.
+@derive(Copy, Eq)
+pub enum Color {
+    /// Plain color, also if the screen is HDR.
+    Plain
+    /// HDR if the screen is.
+    Rich
+    /// HDR even if the screen isn't, to test one of the `WAYS` there.
+    Always(u64)
+}
+
+/// Ways to HDR video. Graphics cards differ in what their video conversion takes. The format that Direct2D draws
+/// HDR10 in, or 0 to give the card the screen's light directly.
+pub struct Way { name: str, paint: u32 }
+
+pub const WAYS: [Way; 3] = [Way { name: "Direct2D with 16 bits", paint: WIDE }, Way { name: "Direct2D with light's format", paint: LIGHT }, Way { name: "the card alone", paint: 0 }]
+
+/// Whether a screen is in HDR, how bright it shows plain white, and its brightest, both in nits.
+@derive(Copy, Eq)
+pub struct Light { hdr: bool, white: u32, peak: u32 }
+
+const NO_HDR: Light = Light { hdr: false, white: 80, peak: 80 }
+
+/// Ask Windows about one screen.
+pub fn light_of(output: u64) -> Light needs { Sys, Com, Paint, std.Unsafe } {
+    let o = query(output, guid(0x068346e8, 0xaaec, 0x4b84, 0xadd7137f513f77a1), "get the screen's colors") ?? return NO_HDR
+    defer drop(o)
+    // DXGI_OUTPUT_DESC1: 64 bytes of name, the meaning of its colors at byte 100, the brightest at byte 140
+    let desc = Sys.calloc(160, 1)
+    defer Sys.free(desc)
+    if Com.call1(slot(o, 27), o, desc) < 0 { return NO_HDR }
+    if std.ffi.Ptr.from_raw<u32>(desc).read_at(25).to_u64() != S_TEN { return NO_HDR }
+    let peak = std.ffi.Ptr.from_raw<f32>(desc).read_at(35).to_f64()
+    Light { hdr: true, white: white_of(text_at(desc, 32)), peak: std.num.clamp(peak, 80.0, 10000.0).to_u32() }
+}
+
+/// How bright a screen in HDR shows plain white, in nits. That's Windows' "SDR content brightness".
+fn white_of(name: str) -> u32 needs { Sys, Paint, std.Unsafe } {
+    let usual: u32 = 200
+    let (n, m): (u32, u32) = (0, 0)
+    // 2: only screens in use
+    if Paint.path_sizes(2, mut n, mut m) != 0 { return usual }
+    let paths = Sys.calloc(n.to_u64() + 1, 72)
+    defer Sys.free(paths)
+    let modes = Sys.calloc(m.to_u64() + 1, 64)
+    defer Sys.free(modes)
+    if Paint.paths(2, mut n, paths, mut m, modes, 0) != 0 { return usual }
+    // What to ask, the size of the question, the card's number, the screen's number, then the answer
+    let ask = Sys.calloc(84, 1)
+    defer Sys.free(ask)
+    let q = std.ffi.MutPtr.from_raw<u32>(ask)
+    for i in 0..n.to_u64() {
+        let p = std.ffi.Ptr.from_raw<u32>(paths + i * 72)
+        q.write_at(0, 1)
+        q.write_at(1, 84)
+        for k in 0..3u64 { q.write_at(2 + k, p.read_at(k)) }
+        if Paint.about_path(ask) != 0 || text_at(ask + 20, 32) != name { continue }
+        q.write_at(0, 11)
+        q.write_at(1, 24)
+        for k in 0..3u64 { q.write_at(2 + k, p.read_at(5 + k)) }
+        if Paint.about_path(ask) != 0 { return usual }
+        // In thousandths of 80 nits
+        return std.num.clamp(q.read_at(5) * 80 / 1000, 80, 2000)
+    }
+    usual
+}
+
+/// Redraws the screen's picture in other colors, on the graphics card. The result is in `picture`.
+@derive(Copy)
+pub struct Painter { dev: u64, ctx: u64, first: u64, last: u64, target: u64, from: u32, pub picture: u64 }
+
+fn effect(ctx: u64, id: [u8; 16]) -> u64 needs { Com, std.Unsafe } fails { WinError } {
+    let e: u64 = 0
+    hr(Com.query(slot(ctx, 63), ctx, id, mut e), "set up a color effect")?
+    e
+}
+
+/// Set one of an effect's values: 4 bytes of the given kind.
+fn set_value(e: u64, index: u64, kind: u64, v: u32) needs { Sys, Com, std.Unsafe } fails { WinError } {
+    let p = Sys.calloc(1, 8)
+    defer Sys.free(p)
+    std.ffi.MutPtr.from_raw<u32>(p).write(v)
+    hr(Com.call4(slot(e, 9), e, index, kind, p, 4), "adjust a color effect")?
+}
+
+fn set_space(ctx: u64, e: u64, index: u64, space: u64) needs { Sys, Com, std.Unsafe } fails { WinError } {
+    let s: u64 = 0
+    hr(Com.get1(slot(ctx, 117), ctx, space, mut s), "describe a color space")?
+    defer drop(s)
+    let p = Sys.calloc(1, 8)
+    defer Sys.free(p)
+    std.ffi.MutPtr.from_raw<u64>(p).write(s)
+    hr(Com.call4(slot(e, 9), e, index, 18, p, 8), "choose a color space")?
+}
+
+/// A picture that Direct2D can use. `options` is 0 to read it and 3 to draw on it.
+fn bitmap(ctx: u64, tex: u64, format: u32, options: u32) -> u64 needs { Sys, Com, std.Unsafe } fails { WinError } {
+    let surface = query(tex, guid(0xcafcb56c, 0x6ac3, 0x4889, 0xbf479e23bbd260ec), "open a picture for color effects")?
+    defer drop(surface)
+    // D2D1_BITMAP_PROPERTIES1: format, 3 for no transparency, twice 96 dots per inch, options
+    let about = Sys.calloc(32, 1)
+    defer Sys.free(about)
+    let a = std.ffi.MutPtr.from_raw<u32>(about)
+    a.write_at(0, format)
+    a.write_at(1, 3)
+    for i in 2..4u64 { a.write_at(i, 96.0f32.to_bits()) }
+    a.write_at(4, options)
+    let b: u64 = 0
+    hr(Com.get2(slot(ctx, 62), ctx, surface, about, mut b), "use a picture for color effects")?
+    b
+}
+
+/// `from` is the format of the pictures to come. The result is HDR10 in the format `rich`, or plain color if that's 0, where
+/// `white` nits become full white and anything brighter does too.
+pub fn open_painter(dev: u64, w: u32, h: u32, from: u32, rich: u32, white: u32) -> Painter needs { Sys, Com, Paint, std.Unsafe } fails { WinError } {
+    let p = Painter { dev: 0, ctx: 0, first: 0, last: 0, target: 0, from, picture: 0 }
+    errdefer p.close()
+    let dxgi = query(dev, guid(0x54ec77fa, 0x1377, 0x44e6, 0x8c3288fd5f44c84c), "share the card with color effects")?
+    defer drop(dxgi)
+    hr(Paint.device(dxgi, 0, mut p.dev), "start color effects")?
+    let plain: u64 = 0
+    hr(Com.get1(slot(p.dev, 4), p.dev, 0, mut plain), "start color effects")?
+    defer drop(plain)
+    p.ctx = query(plain, guid(0x7836d248, 0x68cc, 0x4df6, 0xb9e8de991bf62eb7), "get HDR color effects")?
+    let format = if rich != 0 { rich } else { EIGHT }
+    p.picture = texture(dev, w, h, format, 0x28)?
+    p.target = bitmap(p.ctx, p.picture, format, 3)?
+    let _ = Com.call1(slot(p.ctx, 74), p.ctx, p.target)
+    // Turns one meaning of colors into another
+    p.last = effect(p.ctx, guid(0x1a28524c, 0xfdd6, 0x4aa4, 0xae8f837eb8267b37))?
+    // 2, the best quality, keeps light above plain white
+    set_value(p.last, 5, 11, 2)?
+    set_space(p.ctx, p.last, 0, if from == LIGHT { S_LIGHT } else if from == TEN { S_TEN } else { S_PLAIN })?
+    set_space(p.ctx, p.last, 2, if rich != 0 { S_TEN } else { S_PLAIN })?
+    if rich != 0 || from != LIGHT || white <= 80 { return p }
+    // Plain white has to be 1 before that
+    p.first = effect(p.ctx, guid(0x44a1cadb, 0x6cdd, 0x4818, 0x8ff426c1cfe95bdb))?
+    set_value(p.first, 0, 5, 80.0f32.to_bits())?
+    set_value(p.first, 1, 5, white.to_f32().to_bits())?
+    let out: u64 = 0
+    let _ = Com.get0(slot(p.first, 18), p.first, mut out)
+    defer drop(out)
+    let _ = Com.call3(slot(p.last, 14), p.last, 0, out, 1)
+    p
+}
+
+pub fn Painter.close(p: Painter) needs { Com, std.Unsafe } {
+    if p.ctx != 0 { let _ = Com.call1(slot(p.ctx, 74), p.ctx, 0) }
+    for o in [p.target, p.first, p.last, p.ctx, p.dev, p.picture] { drop(o) }
+}
+
+pub fn Painter.paint(p: Painter, tex: u64) needs { Sys, Com, std.Unsafe } fails { WinError } {
+    let b = bitmap(p.ctx, tex, p.from, 0)?
+    defer drop(b)
+    let start = if p.first != 0 { p.first } else { p.last }
+    let _ = Com.call3(slot(start, 14), start, 0, b, 1)
+    let out: u64 = 0
+    let _ = Com.get0(slot(p.last, 18), p.last, mut out)
+    defer drop(out)
+    let _ = Com.call0(slot(p.ctx, 48), p.ctx)
+    // Pixel for pixel (0), replacing what was there (10)
+    let _ = Com.call5(slot(p.ctx, 83), p.ctx, out, 0, 0, 0, 10)
+    let r = Com.call2(slot(p.ctx, 49), p.ctx, 0, 0)
+    // Don't keep the screen's picture, because Windows wants it back
+    let _ = Com.call3(slot(start, 14), start, 0, 0, 1)
+    hr(r, "change the picture's colors")?
+}
+
+/// HDR10's scale for brightness, from nits to a number up to 1.
+pub fn pq(nits: f64) -> f64 {
+    let y = std.f64.pow(std.num.clamp(nits, 0.0, 10000.0) / 10000.0, 0.1593017578125)
+    std.f64.pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375)
+}
+
+/// What a color in Windows' light should be in HDR10, from 0 to 1: red, green and blue.
+fn ten(c: [f64; 3]) -> [f64; 3] {
+    let (r, g, b) = (c[0], c[1], c[2])
+    // From the usual primaries to the wide ones
+    let wide = [0.627404 * r + 0.329283 * g + 0.043313 * b, 0.069097 * r + 0.919541 * g + 0.011362 * b, 0.016391 * r + 0.088013 * g + 0.895595 * b]
+    [pq(wide[0] * 80.0), pq(wide[1] * 80.0), pq(wide[2] * 80.0)]
+}
+
+/// The same in 10-bit video: brightness, blueness and redness.
+fn ten_video(c: [f64; 3]) -> [f64; 3] {
+    let t = ten(c)
+    let (r, g, b) = (t[0], t[1], t[2])
+    let y = 0.2627 * r + 0.678 * g + 0.0593 * b
+    [64.0 + 876.0 * y, 512.0 + 896.0 * (b - y) / 1.8814, 512.0 + 896.0 * (r - y) / 1.4746]
+}
+
+test "brightness follows HDR10's scale" {
+    // From the standard: 100 nits are 0.508, 1000 nits are 0.752
+    assert std.f64.abs(pq(100.0) - 0.5081) < 0.0005 && std.f64.abs(pq(1000.0) - 0.7518) < 0.0005
+    assert pq(0.0) < 0.0001 && std.f64.abs(pq(10000.0) - 1.0) < 0.0001
+    let gray = ten_video([1.0, 1.0, 1.0])
+    assert std.f64.abs(gray[1] - 512.0) < 0.1 && std.f64.abs(gray[2] - 512.0) < 0.1
+}
+
+/// A 16-bit number as graphics cards use them. Only for sizes that light has.
+fn half(v: f64) -> u16 {
+    let size = std.f64.abs(v)
+    if size < 0.0001 { return 0 }
+    let power: i64 = 0
+    while size >= 2.0 { size = size / 2.0; power += 1 }
+    while size < 1.0 { size = size * 2.0; power -= 1 }
+    let bits = ((power + 15).to_u64() << 10) + ((size - 1.0) * 1024.0 + 0.5).to_u64()
+    (bits + (if v < 0.0 { 32768 } else { 0 })).to_u16()
+}
+
+test "light is written the way graphics cards read it" {
+    assert half(1.0) == 0x3C00 && half(0.5) == 0x3800 && half(12.5) == 0x4A40 && half(-2.0) == 0xC000 && half(0.0) == 0
+}
+
+/// Colors to test with: nits of gray, then primaries, and a green that plain color can't show.
+const PATCHES: [(str, [f64; 3]); 8] = [
+    ("black", [0.0, 0.0, 0.0]), ("80 nits", [1.0, 1.0, 1.0]), ("200 nits", [2.5, 2.5, 2.5]), ("1000 nits", [12.5, 12.5, 12.5]),
+    ("red", [2.5, 0.0, 0.0]), ("green", [0.0, 2.5, 0.0]), ("blue", [0.0, 0.0, 2.5]), ("wide green", [-1.4691, 2.8322, -0.2516])]
+const PATCH: u32 = 32
+
+/// The test colors side by side, as a picture made of light.
+fn patches(dev: u64) -> u64 needs { Sys, Com, std.Unsafe } fails { WinError } {
+    let (w, h) = (PATCH * 8, PATCH * 4)
+    let data = Sys.calloc((w * h).to_u64(), 8)
+    defer Sys.free(data)
+    let d = std.ffi.MutPtr.from_raw<u16>(data)
+    for y in 0..h.to_u64() { for x in 0..w.to_u64() {
+        let (_, c) = PATCHES[x / PATCH.to_u64()]
+        for i in 0..3u64 { d.write_at((y * w.to_u64() + x) * 4 + i, half(c[i])) }
+        d.write_at((y * w.to_u64() + x) * 4 + 3, 0x3C00)
+    } }
+    filled(dev, w, h, LIGHT, data, w * 8)?
+}
+
+/// Copy a picture out of the graphics card. Returns its address and row length to `see`, which must not keep them.
+fn read_back(dev: u64, ctx: u64, tex: u64, w: u32, h: u32, format: u32, at: Vec<u64>) -> Vec<u16> needs { Sys, Com, std.Unsafe } fails { WinError } {
+    let copy = copy_target(dev, w, h, format)?
+    defer drop(copy)
+    let _ = Com.call2(slot(ctx, 47), ctx, copy, tex)
+    let map = Sys.calloc(2, 8)
+    defer Sys.free(map)
+    hr(Com.call5(slot(ctx, 14), ctx, copy, 0, 1, 0, map), "read a picture back")?
+    let p = std.ffi.Ptr.from_raw<u16>(std.ffi.Ptr.from_raw<u64>(map).read())
+    let row = std.ffi.Ptr.from_raw<u32>(map).read_at(2).to_u64() / 2
+    // Places are given as row, then position in it
+    let out = [p.read_at((a >> 32) * row + (a & 0xFFFFFFFF)) for a in at]
+    let _ = Com.call2(slot(ctx, 15), ctx, copy, 0)
+    out
+}
+
+/// Write down one color, and return how far off it is at most.
+fn compare(name: str, is: [u64; 3], should: [f64; 3]) -> u64 needs { std.sys.Stdio } {
+    let line = "    $name:"
+    let worst: u64 = 0
+    for k in 0..3u64 {
+        let want = (should[k] + 0.5).to_u64()
+        worst = std.num.max(worst, if is[k] > want { is[k] - want } else { want - is[k] })
+        line.push(" ${is[k]}/$want")
+    }
+    say(line)
+    worst
+}
+
+fn verdict(worst: u64) -> str { if worst <= 6 { "All right, off by at most $worst of 1023" } else { "WRONG, off by up to $worst of 1023" } }
+
+/// Send known colors through the conversion, and compare. Each number is followed by what it should be. Returns the
+/// number of the best way to HDR, if there is one.
+pub fn check_colors(s: Screen) -> Option<u64> needs { std.sys.Stdio, Sys, Com, Paint, std.Unsafe } fails { WinError } {
+    let (w, h) = (PATCH * 8, PATCH * 4)
+    let tex = patches(s.dev)?
+    defer drop(tex)
+    // 200 nits should be full white in plain color, and 80 nits less
+    let q = open_painter(s.dev, w, h, LIGHT, 0, 200)?
+    defer q.close()
+    q.paint(tex)?
+    let row: u64 = 16 << 32
+    let plain = [v & 255 for v in read_back(s.dev, s.ctx, q.picture, w, h, EIGHT, [row | 32, row | 96, row | 160, row | 224])?]
+    let fine = plain[0] == 0 && plain[1] > 167 && plain[1] < 173 && plain[2] >= 254 && plain[3] >= 254
+    say("  HDR to plain color: black ${plain[0]}/0, 80 nits ${plain[1]}/170, 200 nits ${plain[2]}/255, 1000 nits ${plain[3]}/255${if fine { "" } else { ". WRONG" }}")
+    let best: Option<u64> = .None
+    let least: u64 = 100000
+    for i in 0..WAYS.len {
+        say("  Way ${i + 1} to HDR video, ${WAYS[i].name}:")
+        try {
+            let off = check_way(s, tex, i)?
+            if off < least { least = off; best = .Some(i) }
+        } catch { WinError { step, code } => say("    could not $step (code ${code_text(code)})") }
+    }
+    best
+}
+
+/// How far off the worst color is.
+fn check_way(s: Screen, tex: u64, way: u64) -> u64 needs { std.sys.Stdio, Sys, Com, Paint, std.Unsafe } fails { WinError } {
+    let (w, h) = (PATCH * 8, PATCH * 4)
+    let (step, row): (u64, u64) = (PATCH.to_u64(), 16 << 32)
+    let format = WAYS[way].paint
+    let painted = tex
+    let p: Option<Painter> = .None
+    defer { if p is .Some(p) { p.close() } }
+    if format != 0 {
+        let q = open_painter(s.dev, w, h, LIGHT, format, 80)?
+        p = .Some(q)
+        q.paint(tex)?
+        painted = q.picture
+        if format == WIDE {
+            let at: Vec<u64> = []
+            for i in 0..PATCHES.len { for k in 0..3u64 { at.push(row | ((i * step + step / 2) * 4 + k)) } }
+            let got = read_back(s.dev, s.ctx, painted, w, h, format, at)?
+            let worst: u64 = 0
+            for i in 0..PATCHES.len {
+                let (name, light) = PATCHES[i]
+                let t = ten(light)
+                worst = std.num.max(worst, compare(name, [got[i * 3].to_u64() / 64, got[i * 3 + 1].to_u64() / 64, got[i * 3 + 2].to_u64() / 64], [t[0] * 1023.0, t[1] * 1023.0, t[2] * 1023.0]))
+            }
+            say("    That was red, green and blue. ${verdict(worst)}. Now brightness, blueness and redness of the video:")
+        }
+    }
+    let c = open_converter(s.dev, s.vdev, s.vctx, (w, h), (w, h), 60, .Some(if format == 0 { S_LIGHT } else { S_TEN }))?
+    defer c.close()
+    c.convert(s.vdev, s.vctx, painted)?
+    let at: Vec<u64> = []
+    for i in 0..PATCHES.len {
+        let x = i * step + step / 2
+        at.push(row | x)
+        // Colors come after the brightness, at half the size and in pairs
+        at.push(((h + PATCH / 2).to_u64() << 32) | x)
+        at.push(((h + PATCH / 2).to_u64() << 32) | (x + 1))
+    }
+    let got = read_back(s.dev, s.ctx, c.now(), w, h, P010, at)?
+    let worst: u64 = 0
+    for i in 0..PATCHES.len {
+        let (name, light) = PATCHES[i]
+        worst = std.num.max(worst, compare(name, [(got[i * 3] >> 6).to_u64(), (got[i * 3 + 1] >> 6).to_u64(), (got[i * 3 + 2] >> 6).to_u64()], ten_video(light)))
+    }
+    say("    ${verdict(worst)}")
+    worst
+}

@@ -257,9 +257,9 @@ fn Seat.give_back(mut s: Seat) needs { Sys, Rights, std.sys.Fs, std.Unsafe } {
 }
 
 /// Stream until the viewer leaves, another desktop takes over, or something breaks.
-fn Seat.stream(mut s: Seat, mut o: Options, mut told: str) needs { Sys, Rights, Clip, Dev, Trace, std.sys.Fs, Media, Com, std.Unsafe } fails { WinError } {
+fn Seat.stream(mut s: Seat, mut o: Options, mut told: str) needs { Sys, Rights, Clip, Dev, Trace, std.sys.Fs, Media, Com, Paint, std.Unsafe } fails { WinError } {
     // A resolution that was asked for is worth sending in full
-    let screen = open_screen(o.max_w, if s.borrowed { 2304 } else { o.max_h })?
+    let screen = open_screen(o.max_w, if s.borrowed { 2304 } else { o.max_h }, .Plain)?
     defer screen.close()
     let notes: Vec<str> = []
     let share = s.share_now
@@ -337,7 +337,7 @@ fn Seat.stream(mut s: Seat, mut o: Options, mut told: str) needs { Sys, Rights, 
         for f in frames {
             let g = f.grab
             let info = remote.FrameInfo {
-                id: 0, key: remote.has_settings(f.data), w: screen.w.to_u16(), h: screen.h.to_u16(), at: g.drawn,
+                id: 0, key: remote.has_settings(f.data, screen.hdr), w: screen.w.to_u16(), h: screen.h.to_u16(), at: g.drawn,
                 capture: gap(g.drawn, g.got), convert: gap(g.got, g.converted), encode: gap(g.converted, done),
             }
             s.pipe.send(N_FRAME, pack_frame(info, f.data))
@@ -351,7 +351,7 @@ fn part_of(bitrate: u32, share: u64) -> u32 { (bitrate.to_u64() * share / 1000).
 fn gap(from: u64, to: u64) -> u32 { if to > from { (to - from).to_u32() } else { 0 } }
 
 /// Runs until the network part is gone. `name` is the pipe's.
-pub fn run_screen(name: str, mut o: Options) needs { Sys, Rights, std.sys.Fs, Media, Com, Clip, Dev, Trace, std.Unsafe } fails { WinError } {
+pub fn run_screen(name: str, mut o: Options) needs { Sys, Rights, std.sys.Fs, Media, Com, Paint, Clip, Dev, Trace, std.Unsafe } fails { WinError } {
     // Read and write. The last flags let whoever is at the other end learn nothing of our rights.
     let h = NO_HANDLE
     for _ in 0..50 {

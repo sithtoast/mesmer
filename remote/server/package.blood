@@ -35,6 +35,10 @@ Package {
             "SetEvent",
             "GetCurrentProcess",
             "D3DKMTSetProcessSchedulingPriorityClass",
+            "D2D1CreateDevice",
+            "QueryDisplayConfig",
+            "GetDisplayConfigBufferSizes",
+            "DisplayConfigGetDeviceInfo",
             "TerminateProcess",
             "GetExitCodeProcess",
             "WTSGetActiveConsoleSessionId",
@@ -198,6 +202,6 @@ Package {
             "MFCreateDXGISurfaceBuffer",
             "MFTEnum2",
         ]
-        windows: Link { libs: ["kernel32", "user32", "advapi32", "wtsapi32", "shell32", "ws2_32", "dxgi", "d3d11", "gdi32", "ole32", "mfplat", "dwmapi", "avrt", "runtimeobject", "swdevice", "crypt32", "bcrypt", "setupapi", "newdev"] }
+        windows: Link { libs: ["kernel32", "user32", "advapi32", "wtsapi32", "shell32", "ws2_32", "dxgi", "d3d11", "d2d1", "gdi32", "ole32", "mfplat", "dwmapi", "avrt", "runtimeobject", "swdevice", "crypt32", "bcrypt", "setupapi", "newdev"] }
     }
 }

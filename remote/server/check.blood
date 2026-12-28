@@ -17,13 +17,14 @@ fn list_cards() needs { std.sys.Stdio, Sys, Media, Com, std.Unsafe } fails { Win
     let factory: u64 = 0
     hr(Media.factory(guid(0x770aae78, 0xf26f, 0x4dba, 0xa829253c83d1b387), mut factory), "open graphics")?
     defer drop(factory)
-    say("Graphics cards and their H.264 encoders:")
+    say("Graphics cards and their encoders, H.264 first, then HEVC:")
     for i in 0..16u64 {
         let adapter: u64 = 0
         if Com.get1(slot(factory, 12), factory, i, mut adapter) < 0 { break }
         defer drop(adapter)
         let c = card(adapter)?
-        let found = card_encoders(c)?
+        let found = card_encoders(c, false)?
+        for f in card_encoders(c, true)? { found.push(f) }
         say("  ${c.name}${if found.len() == 0 { ": none" } else { "" }}")
         for f in found {
             say("    ${encoder_name(f)}")
@@ -33,7 +34,7 @@ fn list_cards() needs { std.sys.Stdio, Sys, Media, Com, std.Unsafe } fails { Win
 }
 
 /// Encode the screen for a few seconds and report. Returns whether a graphics card did it.
-fn measure(mut screen: Screen, bitrate: u32, soft: bool) -> bool needs { std.sys.Stdio, Sys, Media, Com, std.Unsafe } fails { WinError } {
+fn measure(mut screen: Screen, bitrate: u32, soft: bool) -> bool needs { std.sys.Stdio, Sys, Media, Com, Paint, std.Unsafe } fails { WinError } {
     let notes: Vec<str> = []
     let e = open_encoder(screen, bitrate, soft, mut notes)?
     defer e.close()
@@ -52,7 +53,7 @@ fn measure(mut screen: Screen, bitrate: u32, soft: bool) -> bool needs { std.sys
         for f in out {
             times.push(now() - f.grab.converted)
             bytes += f.data.len()
-            if remote.is_complete(f.data) { keys += 1; if !remote.has_settings(f.data) { lost_settings += 1 } }
+            if remote.is_complete(f.data, e.hdr) { keys += 1; if !remote.has_settings(f.data, e.hdr) { lost_settings += 1 } }
         }
     }
     if times.len() == 0 { say("  FAILED: no frames came out"); return e.hard }
@@ -63,11 +64,42 @@ fn measure(mut screen: Screen, bitrate: u32, soft: bool) -> bool needs { std.sys
     e.hard
 }
 
-pub fn check_pc(o: Options) needs { std.sys.Stdio, Sys, Media, Com, std.Unsafe } fails { WinError } {
+pub fn check_pc(o: Options) needs { std.sys.Stdio, Sys, Media, Com, Paint, std.Unsafe } fails { WinError } {
     list_cards()?
-    let screen = open_screen(o.max_w, o.max_h)?
+    // One after the other, because a program can only capture a screen once at a time
+    check_plain(o)?
+    check_hdr(o)
+}
+
+fn check_plain(o: Options) needs { std.sys.Stdio, Sys, Media, Com, Paint, std.Unsafe } fails { WinError } {
+    let screen = open_screen(o.max_w, o.max_h, .Plain)?
     defer screen.close()
     say("Main screen: ${screen.from_w}x${screen.from_h}, planned for ${screen.fps} frames per second, on ${screen.card.name}")
     // Then the software encoder, to compare
     if !o.soft && measure(mut screen, o.bitrate, false)? || o.soft { let _ = measure(mut screen, o.bitrate, true)? }
+}
+
+/// Whether HDR would work, also if the screen isn't in HDR right now. Every step says for itself how it went.
+fn check_hdr(o: Options) needs { std.sys.Stdio, Sys, Media, Com, Paint, std.Unsafe } {
+    try {
+        let best = check_light(o)?
+        if best is .Some(way) { check_rich(o, way)? } else { say("  So this card can't make HDR video") }
+    } catch { WinError { step, code } => say("  FAILED: could not $step (code ${code_text(code)})") }
+}
+
+fn check_light(o: Options) -> Option<u64> needs { std.sys.Stdio, Sys, Media, Com, Paint, std.Unsafe } fails { WinError } {
+    let screen = open_screen(o.max_w, o.max_h, .Plain)?
+    defer screen.close()
+    let l = screen.light
+    say(if l.hdr { "HDR is on. Plain white is ${l.white} nits, the brightest is ${l.peak}" } else { "HDR is off on this screen. Testing it anyway" })
+    check_colors(screen)?
+}
+
+fn check_rich(o: Options, way: u64) needs { std.sys.Stdio, Sys, Media, Com, Paint, std.Unsafe } fails { WinError } {
+    say("The screen as HDR video, way ${way + 1}:")
+    let screen = open_screen(o.max_w, o.max_h, .Always(way))?
+    defer screen.close()
+    let _ = measure(mut screen, o.bitrate, false)?
+    let format = screen.source
+    say("  Windows gave the screen in format $format${if format == LIGHT { ", which is HDR" } else if format == EIGHT { ", which is plain color" } else { "" }}")
 }

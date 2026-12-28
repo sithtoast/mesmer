@@ -64,7 +64,7 @@ test "gaps are found, but not when we looked too late" {
     assert g.tens == [111, 1] && g.lengths(0) == "1: 83" && g.words(20).len() == 3
 }
 
-pub fn watch_gaps(name: str, seconds: u64) needs { std.sys.Stdio, Sys, Media, Com, std.Unsafe } fails { WinError } {
+pub fn watch_gaps(name: str, seconds: u64) needs { std.sys.Stdio, Sys, Media, Com, Paint, std.Unsafe } fails { WinError } {
     start_windows()?
     say("--- Pictures \"$name\": starts in 10 seconds and takes $seconds. Go to the game and keep moving. ---")
     Sys.sleep(10000)
@@ -74,7 +74,7 @@ pub fn watch_gaps(name: str, seconds: u64) needs { std.sys.Stdio, Sys, Media, Co
     while now() < begin + seconds * 1000000 {
         // The size only matters for sending, which doesn't happen here
         try {
-            let screen = open_screen(640, 360)?
+            let screen = open_screen(640, 360, .Plain)?
             defer screen.close()
             opened += 1
             if opened == 1 { say("Screen ${screen.from_w}x${screen.from_h}, ${screen.fps} a second at most, on ${screen.card.name}") }

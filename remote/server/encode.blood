@@ -22,6 +22,8 @@ pub struct Encoder {
     out_size: u32, own_samples: bool, fps: u64
     /// Frames given, frames it still has, frames it asks for, and frames it has ready.
     count: u64, inside: u64, wants: u64, ready: u64
+    /// Whether it makes HEVC, for HDR.
+    pub hdr: bool
     grabs: [Grab; 16]
     /// Since when we've been waiting for it, or 0.
     since: u64
@@ -30,7 +32,7 @@ pub struct Encoder {
 /// A finished frame, with the times of the screen picture it shows.
 pub struct Encoded { data: Vec<u8>, grab: Grab }
 
-fn frame_type(subtype: [u8; 16], w: u32, h: u32, fps: u32) -> u64 needs { Media, Com, std.Unsafe } fails { WinError } {
+fn frame_type(subtype: [u8; 16], w: u32, h: u32, fps: u32, hdr: bool) -> u64 needs { Media, Com, std.Unsafe } fails { WinError } {
     let t: u64 = 0
     hr(Media.new_type(mut t), "describe the video")?
     errdefer drop(t)
@@ -42,9 +44,14 @@ fn frame_type(subtype: [u8; 16], w: u32, h: u32, fps: u32) -> u64 needs { Media,
     hr(Com.set_number(set64, t, guid(0x1652c33d, 0xd6b2, 0x4012, 0xb83472030849a37d), (w.to_u64() << 32) | h.to_u64()), "set video size")?
     hr(Com.set_number(set64, t, guid(0xc459a2e8, 0x3d2c, 0x4e44, 0xb132fee5156c7bb0), (fps.to_u64() << 32) | 1), "set video speed")?
     hr(Com.set_number(set64, t, guid(0xc6376a1e, 0x8d0a, 0x4027, 0xbe456d9a0ad39bb6), (1u64 << 32) | 1), "set pixel shape")?
-    // Whole frames, BT.709 color, video range
+    if hdr {
+        // The colors of BT.2020 on HDR10's scale
+        hr(Com.set_number(set, t, guid(0xdbfbe4d7, 0x0740, 0x4ee0, 0x8192850ab0e21935), 9), "set wide color")?
+        hr(Com.set_number(set, t, guid(0x5fb0fce9, 0xbe5c, 0x4935, 0xa811ec838f8eed93), 15), "set HDR brightness")?
+    }
+    // Whole frames, BT.709 color or BT.2020, video range
     hr(Com.set_number(set, t, guid(0xe2724bb8, 0xe676, 0x4806, 0xb4b2a8d6efb44ccd), 2), "set whole frames")?
-    hr(Com.set_number(set, t, guid(0x3e23d450, 0x2c75, 0x4d25, 0xa00eb91670d12327), 1), "set color")?
+    hr(Com.set_number(set, t, guid(0x3e23d450, 0x2c75, 0x4d25, 0xa00eb91670d12327), if hdr { 4 } else { 1 }), "set color")?
     hr(Com.set_number(set, t, guid(0xc21b8ee5, 0xb956, 0x4071, 0x8daf325edf5cab11), 2), "set color range")?
     t
 }
@@ -53,14 +60,17 @@ fn fourcc(code: u32) -> [u8; 16] { guid(code, 0, 0x10, 0x800000aa00389b71) }
 
 fn transform_id() -> [u8; 16] { guid(0xbf94c121, 0x5b05, 0x4e6f, 0x8000ba598961414d) }
 
-/// The H.264 encoders built into one graphics card. The caller drops them.
-pub fn card_encoders(card: Card) -> Vec<u64> needs { Media, Com, std.Unsafe } fails { WinError } {
+const H264: u32 = 0x34363248
+const HEVC: u32 = 0x43564548
+
+/// The encoders built into one graphics card: HEVC for HDR, and otherwise H.264. The caller drops them.
+pub fn card_encoders(card: Card, hdr: bool) -> Vec<u64> needs { Media, Com, std.Unsafe } fails { WinError } {
     let filter: u64 = 0
     hr(Media.new_attributes(mut filter, 1), "look for encoders")?
     defer drop(filter)
     hr(Com.set_bytes(slot(filter, 26), filter, guid(0x1d39518c, 0xe220, 0x4da8, 0xa07fba172552d6b1), card.id, 8), "pick the graphics card")?
     let kind: [u8; 32] = [0; 32]
-    let (video, h264) = (fourcc(0x73646976), fourcc(0x34363248))
+    let (video, h264) = (fourcc(0x73646976), fourcc(if hdr { HEVC } else { H264 }))
     for i in 0..16u64 {
         kind[i] = video[i]
         kind[16 + i] = h264[i]
@@ -101,9 +111,9 @@ pub fn Encoder.speed(e: Encoder, bitrate: u32) -> bool needs { Sys, Com, std.Uns
 
 /// The best encoder that works for this screen. `notes` gets the reasons why others didn't.
 pub fn open_encoder(screen: Screen, bitrate: u32, soft: bool, mut notes: Vec<str>) -> Encoder needs { Sys, Media, Com, std.Unsafe } fails { WinError } {
-    let found: Vec<u64> = if soft { [] } else { card_encoders(screen.card) ?? [] }
+    let found: Vec<u64> = if soft { [] } else { card_encoders(screen.card, screen.hdr) ?? [] }
     defer drop_all(found)
-    if !soft && found.len() == 0 { notes.push("${screen.card.name} has no H.264 encoder that Windows can use") }
+    if !soft && found.len() == 0 { notes.push("${screen.card.name} has no ${if screen.hdr { "HEVC" } else { "H.264" }} encoder that Windows can use") }
     for f in found {
         let e = try { Option.Some(start_encoder(screen, bitrate, f)?) } catch {
             WinError { step, code } => {
@@ -113,6 +123,8 @@ pub fn open_encoder(screen: Screen, bitrate: u32, soft: bool, mut notes: Vec<str
         }
         if e is .Some(e) { return e }
     }
+    // Windows has none of its own for HDR
+    if screen.hdr { fail WinError { step: "encode HDR on the graphics card", code: 0 } }
     let e = start_encoder(screen, bitrate, 0)?
     e.too_big = found.len() > 0
     e
@@ -124,7 +136,7 @@ fn start_encoder(screen: Screen, bitrate: u32, source: u64) -> Encoder needs { S
         name: "Windows' software encoder", hard: source != 0, refused: [], too_big: false, made: 0, held: 0, padding: 0,
         source: 0, t: 0, api: 0, events: 0, manager: 0, timer: 0,
         out_size: 0, own_samples: false, fps: screen.fps.to_u64(),
-        count: 0, inside: 0, wants: 0, ready: 0, grabs: [Grab { drawn: 0, got: 0, converted: 0 }; 16], since: 0,
+        count: 0, inside: 0, wants: 0, ready: 0, hdr: screen.hdr, grabs: [Grab { drawn: 0, got: 0, converted: 0 }; 16], since: 0,
     }
     errdefer e.close()
     if e.hard { e.connect(screen, source)? }
@@ -140,13 +152,13 @@ fn start_encoder(screen: Screen, bitrate: u32, source: u64) -> Encoder needs { S
     // Complete pictures are big, so only send them when asked
     if !e.set(guid(0x95f31b26, 0x95a4, 0x41aa, 0x9303246a7fc6eef1), 36000, false) { e.refused.push("rare complete pictures") }
 
-    let out = frame_type(fourcc(0x34363248), screen.w, screen.h, screen.fps)?
+    let out = frame_type(fourcc(if screen.hdr { HEVC } else { H264 }), screen.w, screen.h, screen.fps, screen.hdr)?
     defer drop(out)
     hr(Com.set_number(slot(out, 21), out, guid(0x20332624, 0xfb0d, 0x4d9e, 0xbd0dcbf6786c102e), bitrate.to_u64()), "set bitrate")?
-    // 100 is the High profile
-    hr(Com.set_number(slot(out, 21), out, guid(0xad76a80b, 0x2d5c, 0x4e0b, 0xb37564e520137036), 100), "set profile")?
+    // 100 is H.264's High profile, 2 is HEVC's with 10 bits
+    hr(Com.set_number(slot(out, 21), out, guid(0xad76a80b, 0x2d5c, 0x4e0b, 0xb37564e520137036), if screen.hdr { 2 } else { 100 }), "set profile")?
     hr(Com.call3(slot(t, 16), t, 0, out, 0), "accept the video's output format")?
-    let input = frame_type(fourcc(0x3231564E), screen.w, screen.h, screen.fps)?
+    let input = frame_type(fourcc(if screen.hdr { 0x30313050 } else { 0x3231564E }), screen.w, screen.h, screen.fps, screen.hdr)?
     defer drop(input)
     hr(Com.call3(slot(t, 15), t, 0, input, 0), "accept the video's input format")?
     e.read_output_needs()?
@@ -333,10 +345,10 @@ fn Encoder.take(mut e: Encoder) -> Option<Encoded> needs { Sys, Media, Com, std.
     let data = std.bytes.Bytes.with_capacity(65536)
     append_bytes(buf, mut data)?
     let full = data.len()
-    let v = remote.without_padding(data.into_vec())
+    let v = remote.without_padding(data.into_vec(), e.hdr)
     e.padding += full - v.len()
     // The viewer needs the video's settings with every complete picture. Some encoders keep them apart.
-    if remote.is_complete(v) && !remote.has_settings(v) { v = e.with_settings(v)? }
+    if remote.is_complete(v, e.hdr) && !remote.has_settings(v, e.hdr) { v = e.with_settings(v)? }
     e.inside = std.num.max(e.inside, 1) - 1
     e.made += 1
     .Some(Encoded { data: v, grab: e.grabs[(time * e.fps + 5000000) / 10000000 % 16] })

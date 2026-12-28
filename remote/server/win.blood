@@ -124,6 +124,7 @@ pub extern service Com {
     @indirect fn get1(f: u64, o: u64, a: u64, mut out: u64) -> i32;
     @indirect fn get2(f: u64, o: u64, a: u64, b: u64, mut out: u64) -> i32;
     @indirect fn get3(f: u64, o: u64, a: u64, b: u64, c: u64, mut out: u64) -> i32;
+    @indirect fn get4(f: u64, o: u64, a: u64, b: u64, c: u64, d: u64, mut out: u64) -> i32;
     @indirect fn query(f: u64, o: u64, @ptr id: [u8], mut out: u64) -> i32;
     @indirect fn set_number(f: u64, o: u64, @ptr key: [u8], v: u64) -> i32;
     @indirect fn set_id(f: u64, o: u64, @ptr key: [u8], @ptr v: [u8]) -> i32;
