@@ -484,7 +484,20 @@ A strip like the one in Mac OS 9, with a menu for each icon (`viewer/strip.blood
 - **The picture keeps moving while a menu is open.** macOS's own menus stop our loop until they close.
 - **Measured:** the time from drawn to shown, at about 85 pictures a second, 350 or more pictures each. In a window the middle was 19.8 ms without the strip, 19.9 folded, 20.1 open and 19.9 with a menu. In full screen it was 20.0, 19.6, 19.6 and 19.9. The differences are noise.
 - **Checked with real mouse events:** clicks on the strip and the one that closes a menu never reach the PC, and those beside it do. In the VM, choosing a resolution in the strip switched the PC.
-- **Only the Mac app changed,** so the release stays 0.7.0 and the PC needs no update.
+- **Only the Mac app changed** for it, so the PC needed no update.
+
+#### HDR on AMD cards (0.7.1, 28 December 2026)
+
+On the real PC (Radeon RX 7900 XTX) 0.7.0 fell back to plain color, because none of its three ways to HDR video passed the color test. The new control strip showed it. `server.exe check` said why:
+
+- **HDR10 in 16 bits:** refused.
+- **HDR10 in light's format:** all colors wrong. The numbers match, to within 1 of 1023, a card that takes them for plain light in HDR's range of colors.
+- **Light:** exact, except for a green that plain color can't show. The card cuts off numbers below zero. Direct2D doesn't, as the VM shows.
+
+So there's a fourth way: light in HDR's range of colors, where nothing is below zero, declared as HDR10. If no way is fully right, the server now takes one that gets all the colors right that plain color can show as well, instead of giving up on HDR.
+
+- **Tested in the VM:** Direct2D's part, to within 1 of 1023, also with plain white at 240 nits. The VM's card can't do the rest.
+- **Still to be seen on the real PC:** the conversion to video with the new way, and AMD's HEVC encoder in 10 bits, which 0.7.0 never got to.
 
 ## Security
 

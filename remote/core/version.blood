@@ -2,7 +2,7 @@
 namespace remote
 
 /// The version of both programs. Change it here only.
-pub const RELEASE: str = "0.7.0"
+pub const RELEASE: str = "0.7.1"
 /// `stamp.sh` puts the number of commits and the newest one here, in the copy that it makes.
 const BUILD: str = "test build"
 

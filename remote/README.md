@@ -167,12 +167,12 @@ Some games, such as Fortnite, ignore the pointer in their 3D scenes if the PC ha
 
 ## HDR
 
-If the PC's screen is in HDR, Mesmer sends HDR, and the Mac shows it. There's nothing to set up. It needs 0.7.0 or later on both sides, a graphics card in the PC that can encode HEVC with 10 bits, and a Mac screen that can show HDR.
+If the PC's screen is in HDR, Mesmer sends HDR, and the Mac shows it. There's nothing to set up. It needs 0.7.0 or later on both sides (0.7.1 if the PC has an AMD card), a graphics card in the PC that can encode HEVC with 10 bits, and a Mac screen that can show HDR.
 
 - **White matches.** What Windows shows as plain white is the Mac's plain white, however bright "SDR content brightness" is set in Windows. Games and films go above that, as far as the Mac's screen can.
 - **Turn it off** with **Resolution > HDR if the PC Uses It**. The PC then sends plain color, also from a screen in HDR: everything up to plain white looks as it should, and what's brighter becomes plain white.
 - **If HDR doesn't work on the PC,** it sends plain color by itself, and its log says why. The software encoder never sends HDR.
-- **To see what the graphics card can do,** run `.\server.exe check` on the PC. It sends known colors through every way to HDR video and compares what comes out. While connected, the server uses the first way that gets them right.
+- **To see what the graphics card can do,** run `.\server.exe check` on the PC. It sends known colors through every way to HDR video and compares what comes out. While connected, the server uses the first way that gets them all right. If there's none, it uses one that is only wrong for colors that plain color can't show either.
 
 ## Smooth motion
 
