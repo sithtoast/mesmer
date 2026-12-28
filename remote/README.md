@@ -42,6 +42,24 @@ You don't have to pair again. The Mac's window shows its current addresses while
 
 Open **Mesmer**, and use Touch ID or your Mac password. If the PC is locked, press Space and type your PIN on its own sign-in page.
 
+## The control strip
+
+At the bottom left of the picture is a strip like the one in Mac OS 9. Each icon shows how something is, and has a menu:
+
+| Icon | Shows | Menu |
+|---|---|---|
+| Monitor | A green light while connected, a red one if not | The PC's version, close Mesmer |
+| Bars | Pictures a second. 0 means that nothing moves on the PC | What the PC draws and sends, and how long encoding and the network take |
+| Frame | | Resolution |
+| Sun | Bright while you see HDR | HDR on or off, and why you don't see it |
+| Speaker, clipboard, controller | Crossed out while off | Their switches |
+| Crosshair | A red dot in Game Mode | Game Mode, and the mouse for games |
+
+- **Fold it** with the tab at its right end or the box at its left. Click the tab to unfold it. Mesmer remembers which it was, and folds it by itself while a game has the mouse.
+- **Take it away** with **Mesmer > Show Control Strip**. Everything in it is also in the menus at the top of the screen.
+- **Clicks on it stay on the Mac.** With a menu open, the next click elsewhere only closes that menu, and so does Escape.
+- **It adds no delay** that we could measure, in a window or in full screen.
+
 ## Resolution
 
 The **Resolution** menu at the top of the Mac's screen has three kinds of choices. The Mac remembers yours.

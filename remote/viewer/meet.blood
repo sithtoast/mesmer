@@ -30,10 +30,11 @@ pub fn meet(fd: std.os.Fd) -> Option<Secrets>
     say(how)
     let hands = Hands.new()
     let out = remote.InputOut.new()
+    let grip = Grip.new()
     let packet = std.bytes.Bytes.with_capacity(2048)
     let since: f64 = 0.0
     loop {
-        if !win.pump(mut hands, mut out) { return .None }
+        if !win.pump(mut hands, mut out, mut grip) { return .None }
         packet.clear()
         let from = std.sys.Net.recv_from(fd, mut packet, 2048) ?? {
             // Stay a moment after the last message, in case the PC missed our answer

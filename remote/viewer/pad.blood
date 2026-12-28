@@ -45,9 +45,12 @@ pub extern service Play {
 }
 
 /// The controller in use, or 0, and its parts. `buttons` go with what the PC calls them.
-pub struct Gamepad { device: u64, buttons: Vec<(Obj, u32)>, sticks: Vec<Obj>, triggers: Vec<Obj>, looked: f64, said: Option<Notice>, said_at: f64 }
+pub struct Gamepad { device: u64, buttons: Vec<(Obj, u32)>, sticks: Vec<Obj>, triggers: Vec<Obj>, looked: f64, said: Option<Notice>, said_at: f64
+    /// What macOS calls the controller, or nothing.
+    name: str
+}
 
-pub fn Gamepad.new() -> Gamepad { Gamepad { device: 0, buttons: [], sticks: [], triggers: [], looked: 0.0, said: .None, said_at: 0.0 } }
+pub fn Gamepad.new() -> Gamepad { Gamepad { device: 0, buttons: [], sticks: [], triggers: [], looked: 0.0, said: .None, said_at: 0.0, name: "" } }
 
 /// Controllers of the PlayStation have shapes for letters.
 fn has_shapes(name: str) -> bool { std.text.contains(name, "DualS") || std.text.contains(name, "PlayStation") }
@@ -71,6 +74,7 @@ fn Gamepad.look(mut g: Gamepad, t: f64) needs { Play, Menu, Board, Cf, App, Sys,
     g.sticks = []
     g.triggers = []
     g.said_at = t
+    g.name = ""
     let .Some(c) = found else { g.said = .Some(Notice { head: "Controller disconnected", more: "", part: -1.0 }); return }
     let .Some(p) = pad else { return }
     // Its parts live as long as it does
@@ -79,6 +83,7 @@ fn Gamepad.look(mut g: Gamepad, t: f64) needs { Play, Menu, Board, Cf, App, Sys,
     let name = words(Play.vendor(c))
     let kind = words(Play.category(c))
     let more = if has_shapes("$name $kind") { "Games see Xbox buttons:   ✕ A    ○ B    □ X    △ Y" } else { "Games on the PC can use it" }
+    g.name = if name.is_empty() { "Controller connected" } else { name.clone() }
     g.said = .Some(Notice { head: if name.is_empty() { "Controller connected" } else { name }, more, part: -1.0 })
 }
 

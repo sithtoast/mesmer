@@ -8,6 +8,8 @@ pub struct Pace { ahead: u64, shown: u64, since: f64, start: f64, lines: Vec<str
     there: Vec<u64>, here: Vec<u64>, off: Vec<u64>, encode: Vec<u64>, network: Vec<u64>, total: Vec<u64>
     /// Pictures that macOS never showed, and what the PC counted: pictures drawn, and pictures sent.
     unseen: u64, drawn: u64, sent: u64
+    /// The PC's latest count.
+    rate: (u64, u64)
 }
 
 /// Longer than this, and the PC's screen was simply still.
@@ -20,7 +22,7 @@ pub fn Pace.new(t: f64, before: str) -> Pace {
     let lines: Vec<str> = []
     for l in std.text.split(before, "\n") { if l != HEAD && l.len() > 0 && l.len() < 500 { lines.push(l.clone()) } }
     if lines.len() > 0 && !std.text.starts_with(lines[lines.len() - 1], "--") { lines.push("-- connected again") }
-    Pace { ahead: 0, shown: 0, since: t, start: t, lines, there: [], here: [], off: [], encode: [], network: [], total: [], unseen: 0, drawn: 0, sent: 0 }
+    Pace { ahead: 0, shown: 0, since: t, start: t, lines, there: [], here: [], off: [], encode: [], network: [], total: [], unseen: 0, drawn: 0, sent: 0, rate: (0, 0) }
 }
 
 /// A picture that the PC drew at `drawn` appeared at `shown`, or never if that's 0. Each by its own clock.
@@ -45,8 +47,9 @@ pub fn Pace.timed(mut p: Pace, encode: u64, network: u64, total: u64) {
 /// The PC counts once a second.
 pub fn Pace.count(mut p: Pace, m: [u8]) {
     if m.len != 5 || m[0] != remote.MSG_PACE { return }
-    p.drawn += std.bytes.load_u16_le(m, 1).to_u64()
-    p.sent += std.bytes.load_u16_le(m, 3).to_u64()
+    p.rate = (std.bytes.load_u16_le(m, 1).to_u64(), std.bytes.load_u16_le(m, 3).to_u64())
+    p.drawn += p.rate.0
+    p.sent += p.rate.1
 }
 
 /// The middle and what 99 of 100 stay below.

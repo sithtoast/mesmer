@@ -1,0 +1,464 @@
+/// The control strip in the corner of the window: what's going on as small pictures, with a menu for each. It looks like
+/// the one in Mac OS 9, and is drawn here dot by dot. The picture keeps moving while one of its menus is open, which it
+/// doesn't with those at the top of the screen.
+namespace viewer
+
+pub extern service Art {
+    @objc("setContents:") fn show(l: Obj, img: u64);
+    @objc("setMagnificationFilter:") fn enlarge(l: Obj, how: Obj);
+    @objc("setHidden:") fn hidden(l: Obj, yes: bool);
+    @objc("fontWithName:size:") fn font(c: Obj, name: Obj, size: f64) -> Option<Obj>;
+}
+
+const BLACK: u32 = 0x000000
+const WHITE: u32 = 0xffffff
+const DARK: u32 = 0x888888
+const LIGHT: u32 = 0xcccccc
+const FACE: u32 = 0xdddddd
+const SHADE: u32 = 0x999999
+const BLUE: u32 = 0x3366cc
+const YELLOW: u32 = 0xffcc00
+const ORANGE: u32 = 0xff9900
+const RED: u32 = 0xcc0000
+const GREEN: u32 = 0x009933
+const LILAC: u32 = 0x9999ff
+const TAN: u32 = 0xcc9966
+/// Behind the item under the mouse.
+const CHOSEN: u32 = 0x333399
+
+/// A small picture, from the top left.
+struct Dots { w: u64, h: u64, px: Vec<u32> }
+
+fn Dots.new(w: u64, h: u64, color: u32) -> Dots { Dots { w, h, px: Vec.filled(w * h, color) } }
+
+fn Dots.fill(mut d: Dots, x: u64, y: u64, w: u64, h: u64, color: u32) {
+    for j in y..std.num.min(y + h, d.h) { for i in x..std.num.min(x + w, d.w) { d.px[j * d.w + i] = color } }
+}
+
+/// Raised, or pressed in.
+fn Dots.bevel(mut d: Dots, x: u64, y: u64, w: u64, h: u64, raised: bool) {
+    let (up, down, face): (u32, u32, u32) = if raised { (WHITE, SHADE, FACE) } else { (0x666666, LIGHT, SHADE) }
+    d.fill(x, y, w, h, down)
+    d.fill(x, y, w - 1, 1, up)
+    d.fill(x, y, 1, h - 1, up)
+    d.fill(x + 1, y + 1, w - 2, h - 2, face)
+}
+
+/// Digits, 4 dots wide and 7 high. The last one is a dash.
+const DIGITS: [[u8; 7]; 11] = [[6, 9, 9, 9, 9, 9, 6], [2, 6, 2, 2, 2, 2, 7], [6, 9, 1, 2, 4, 8, 15], [6, 9, 1, 6, 1, 9, 6], [2, 6, 10, 10, 15, 2, 2],
+    [15, 8, 14, 1, 1, 9, 6], [6, 8, 8, 14, 9, 9, 6], [15, 1, 1, 2, 2, 4, 4], [6, 9, 9, 6, 9, 9, 6], [6, 9, 9, 7, 1, 1, 6], [0, 0, 0, 15, 0, 0, 0]]
+
+fn Dots.digit(mut d: Dots, x: u64, y: u64, n: u64) {
+    for j in 0..7u64 { for i in 0..4u64 { if (DIGITS[n][j] >> (3 - i).to_u8()) & 1 != 0 { d.fill(x + i, y + j, 1, 1, BLACK) } } }
+}
+
+/// The strip's parts, from the left.
+const NET: u64 = 0
+const SPEED: u64 = 1
+const SIZE: u64 = 2
+const GLOW: u64 = 3
+const SOUND: u64 = 4
+const COPY: u64 = 5
+const GAMES: u64 = 6
+const PAD: u64 = 7
+const PARTS: u64 = 8
+
+/// What the strip shows. `fps` is how many pictures a second appear here, `drawn` and `sent` what the PC counted.
+/// `encode` and `network` are in microseconds. `shining` is whether the picture is in HDR now, `can_glow` whether this
+/// screen can show it, and `lit` whether the PC's is in it.
+@derive(Eq)
+pub struct Facts { choice: Choice, live: bool, about: str, fps: u64, drawn: u64, sent: u64, encode: u64, network: u64,
+    shining: bool, can_glow: bool, lit: bool, game: bool, pad: str }
+
+/// One part's picture, 16 dots wide and high.
+fn icon(part: u64, f: Facts) -> Vec<(u64, u64, u64, u64, u32)> {
+    let c = f.choice
+    let v: Vec<(u64, u64, u64, u64, u32)> = match part {
+        NET => [(1, 1, 14, 11, BLACK), (2, 2, 12, 9, LIGHT), (3, 3, 10, 6, BLACK), (4, 4, 8, 4, if f.live { BLUE } else { DARK }), (5, 5, 2, 1, WHITE),
+            (11, 10, 2, 1, if f.live { GREEN } else { RED }), (5, 12, 6, 1, DARK), (3, 13, 10, 2, BLACK), (4, 13, 8, 1, LIGHT)]
+        SPEED => {
+            let color = if f.live { GREEN } else { DARK }
+            [(1, 13, 14, 1, BLACK), (2, 9, 2, 4, color), (5, 6, 2, 7, color), (8, 8, 2, 5, color), (11, 3, 2, 10, color)]
+        }
+        SIZE => [(1, 2, 14, 12, BLACK), (2, 3, 12, 10, WHITE), (3, 4, 3, 1, BLACK), (3, 4, 1, 3, BLACK), (10, 11, 3, 1, BLACK), (12, 9, 1, 3, BLACK),
+            (5, 6, 1, 1, BLACK), (6, 7, 1, 1, BLACK), (7, 8, 1, 1, BLACK), (8, 9, 1, 1, BLACK), (9, 10, 1, 1, BLACK)]
+        GLOW => {
+            let (sun, ray) = if f.shining { (YELLOW, ORANGE) } else { (LIGHT, DARK) }
+            [(5, 5, 6, 6, BLACK), (6, 5, 4, 6, sun), (5, 6, 6, 4, sun), (7, 1, 2, 2, ray), (7, 13, 2, 2, ray), (1, 7, 2, 2, ray), (13, 7, 2, 2, ray),
+                (3, 3, 1, 1, ray), (12, 3, 1, 1, ray), (3, 12, 1, 1, ray), (12, 12, 1, 1, ray)]
+        }
+        SOUND => {
+            let s: Vec<(u64, u64, u64, u64, u32)> = [(2, 6, 3, 4, BLACK), (5, 5, 1, 6, BLACK), (6, 4, 1, 8, BLACK), (7, 3, 1, 10, BLACK), (3, 7, 2, 2, LIGHT), (5, 6, 1, 4, LIGHT), (6, 5, 1, 6, LIGHT)]
+            if c.hear { for w in [(9u64, 6u64, 1u64, 4u64, BLUE), (11, 4, 1, 8, BLUE), (13, 2, 1, 12, BLUE)] { s.push(w) } }
+            s
+        }
+        COPY => [(3, 2, 10, 13, BLACK), (4, 3, 8, 11, TAN), (5, 4, 6, 9, WHITE), (6, 1, 4, 2, BLACK), (7, 2, 2, 1, DARK), (6, 6, 4, 1, DARK), (6, 8, 4, 1, DARK), (6, 10, 3, 1, DARK)]
+        GAMES => [(7, 1, 2, 4, BLACK), (7, 11, 2, 4, BLACK), (1, 7, 4, 2, BLACK), (11, 7, 4, 2, BLACK), (7, 7, 2, 2, if f.game { RED } else { DARK }),
+            (4, 4, 2, 1, BLACK), (4, 4, 1, 2, BLACK), (10, 4, 2, 1, BLACK), (11, 4, 1, 2, BLACK), (4, 11, 2, 1, BLACK), (4, 10, 1, 2, BLACK), (10, 11, 2, 1, BLACK), (11, 10, 1, 2, BLACK)]
+        _ => {
+            let body = if c.pads && !f.pad.is_empty() { LILAC } else { LIGHT }
+            [(3, 5, 10, 6, BLACK), (1, 7, 3, 6, BLACK), (12, 7, 3, 6, BLACK), (4, 6, 8, 4, body), (2, 8, 2, 4, body), (12, 8, 2, 4, body),
+                (4, 8, 3, 1, BLACK), (5, 7, 1, 3, BLACK), (10, 7, 1, 1, RED), (11, 8, 1, 1, GREEN), (9, 8, 1, 1, ORANGE), (10, 9, 1, 1, BLUE)]
+        }
+    }
+    let off = match part { GLOW => !c.hdr, SOUND => !c.hear, COPY => !c.share, PAD => !c.pads, _ => false }
+    if off { for i in 0..5u64 { v.push((10 + i, 9 + i, 1, 1, RED)); v.push((14 - i, 9 + i, 1, 1, RED)) } }
+    v
+}
+
+/// In dots: the strip's height with its border, and how wide the box at the left and the tab at the right are.
+const TALL: u64 = 24
+const END: u64 = 11
+
+fn part_w(part: u64) -> u64 { if part == SPEED { 47 } else { 30 } }
+
+/// Where a part begins. The one after the last is where the tab does.
+fn part_x(part: u64) -> u64 { let x = END; for i in 0..part { x += part_w(i) }; x }
+
+fn draw_strip(f: Facts, folded: bool, open: Option<u64>) -> Dots {
+    let tab = if folded { 0u64 } else { part_x(PARTS) }
+    let d = Dots.new(tab + END + 1, TALL, BLACK)
+    d.bevel(tab, 1, END, TALL - 2, true)
+    for i in 0..3u64 { d.fill(tab + 3 + i * 2, 6, 1, TALL - 12, 0x666666) }
+    if folded { return d }
+    d.bevel(0, 1, END, TALL - 2, true)
+    d.fill(3, 9, 6, 6, BLACK)
+    d.fill(4, 10, 4, 4, WHITE)
+    for part in 0..PARTS {
+        let x = part_x(part)
+        d.bevel(x, 1, part_w(part), TALL - 2, !(open is .Some(o) && o == part))
+        for (ix, iy, w, h, color) in icon(part, f) { d.fill(x + 4 + ix, 4 + iy, w, h, color) }
+        let mark = x + part_w(part) - 8
+        for i in 0..3u64 { d.fill(mark + i, 11 + i, 5 - i * 2, 1, BLACK) }
+        if part != SPEED { continue }
+        if !f.live { d.digit(x + 26, 9, 10); continue }
+        let n = std.num.min(f.fps, 999)
+        let at = x + 32
+        loop { d.digit(at, 9, n % 10); n = n / 10; if n == 0 { break }; at -= 5 }
+    }
+    d
+}
+
+/// A line in a menu. `tag` is what it chooses, or 0 if it only tells something, or `LINE`.
+@derive(Eq)
+struct Row { words: str, tag: i64, on: bool }
+
+const LINE: i64 = -1
+
+fn info(words: str) -> Row { Row { words: words.clone(), tag: 0, on: false } }
+fn pick(tag: i64, on: bool) -> Row { Row { words: title_of(tag), tag, on } }
+
+fn rows_of(part: u64, f: Facts) -> Vec<Row> {
+    let c = f.choice
+    let line = Row { words: "", tag: LINE, on: false }
+    match part {
+        NET => [info(if f.live { "Connected" } else { "Waiting for the PC to call" }), info(f.about), line, pick(ABOUT, false), pick(FOLD, false), pick(CLOSE, false)]
+        SPEED => if !f.live { [info("No pictures are coming in")] } else {
+            [info(if f.fps == 0 { "Nothing is moving on the PC" } else { "${f.fps} pictures a second here" }), info("On the PC: ${f.drawn} drawn, ${f.sent} sent"), info("Encoding ${ms(f.encode)} ms, network ${ms(f.network)} ms")]
+        }
+        SIZE => {
+            let v: Vec<Row> = [pick(OWN, c.pick == OWN), pick(MATCH, c.pick == MATCH), line]
+            for i in 0..SIZES.len.to_i64() { v.push(pick(20 + i, c.pick == 20 + i)) }
+            v
+        }
+        GLOW => {
+            let now = if !f.live { "Not connected" } else if !c.hdr { "Showing plain color" } else if f.shining { "Showing HDR" } else if !f.can_glow { "This screen can't show HDR" } else if !f.lit { "The PC's screen isn't in HDR" } else { "The PC sends plain color" }
+            [info(now), line, pick(HDR, c.hdr)]
+        }
+        SOUND => [pick(HEAR, c.hear), pick(HUSH, c.hush)]
+        COPY => [pick(SHARE, c.share), line, pick(FETCH, false), pick(HALT, false)]
+        GAMES => [pick(GAME, f.game), pick(MOUSE, c.mouse)]
+        _ => [info(if f.pad.is_empty() { "No controller here" } else { f.pad }), line, pick(PADS, c.pads), pick(PAD_TEST, false)]
+    }
+}
+
+/// In dots: how wide a menu is, how high a row, and a line between rows.
+const MENU: u64 = 172
+const ROW: u64 = 14
+const THIN: u64 = 6
+
+fn Row.tall(r: Row) -> u64 { if r.tag == LINE { THIN } else { ROW } }
+fn Row.top(rows: Vec<Row>, i: u64) -> u64 { let y: u64 = 3; for k in 0..i { y += rows[k].tall() }; y }
+
+fn draw_menu(rows: Vec<Row>, over: Option<u64>) -> Dots {
+    let d = Dots.new(MENU, Row.top(rows, rows.len()) + 3, BLACK)
+    d.bevel(1, 1, MENU - 2, d.h - 2, true)
+    for i in 0..rows.len() {
+        let y = Row.top(rows, i)
+        if rows[i].tag == LINE { d.fill(2, y + 2, MENU - 4, 1, SHADE); d.fill(2, y + 3, MENU - 4, 1, WHITE); continue }
+        let here = over is .Some(o) && o == i
+        if here { d.fill(2, y, MENU - 4, ROW, CHOSEN) }
+        // A check mark
+        if rows[i].on { for (x, up) in [(5u64, 7u64), (6, 8), (7, 7), (8, 6), (9, 5), (10, 4)] { d.fill(x, y + up - 1, 1, 2, if here { WHITE } else { BLACK }) } }
+    }
+    d
+}
+
+/// What's under the mouse.
+@derive(Eq)
+enum Spot { Away, Fold, Part(u64), Item(u64), Panel }
+
+pub enum Act { Down, Up, Move }
+
+/// Where the strip and its menu are, in dots from the window's bottom left, and what the mouse is doing there.
+pub struct Grip { there: bool, folded: bool, low: f64, menu_x: f64, open: Option<u64>, over: Option<u64>, rows: Vec<Row>
+    /// Whether a button went down here, so that the PC mustn't hear of it going up either, and whether that opened a menu.
+    held: bool, opening: bool
+    /// Something changed that isn't drawn yet.
+    stale: bool
+    /// Mac points per dot, or 0 before the strip was ever drawn.
+    unit: f64
+}
+
+pub fn Grip.new() -> Grip { Grip { unit: 0.0, there: false, folded: false, low: 0.0, menu_x: 0.0, open: .None, over: .None, rows: [], held: false, opening: false, stale: true } }
+
+fn Grip.spot(g: Grip, x: f64, y: f64) -> Spot {
+    if !g.there || x < 0.0 || y < g.low { return .Away }
+    let up = y - g.low
+    if up < TALL.to_f64() {
+        let at = x.to_u64()
+        if g.folded { return if at <= END { .Fold } else { .Away } }
+        if at < END { return .Fold }
+        for p in 0..PARTS { if at < part_x(p + 1) { return .Part(p) } }
+        return if at <= part_x(PARTS) + END { .Fold } else { .Away }
+    }
+    if g.open is .None || x < g.menu_x || x >= g.menu_x + MENU.to_f64() { return .Away }
+    let tall = Row.top(g.rows, g.rows.len()) + 3
+    let above = (up - TALL.to_f64()).to_u64()
+    if above >= tall { return .Away }
+    let down = tall - 1 - above
+    for i in 0..g.rows.len() {
+        let y = Row.top(g.rows, i)
+        if down >= y && down < y + g.rows[i].tall() { return if g.rows[i].tag > 0 { .Item(i) } else { .Panel } }
+    }
+    .Panel
+}
+
+/// Close an open menu. False if there was none.
+pub fn Grip.close(mut g: Grip) -> bool { let was = g.open is .Some(_); g.shut(); was }
+
+pub fn Grip.shut(mut g: Grip) { if g.open is .Some(_) { g.open = .None; g.over = .None; g.stale = true } }
+
+/// The mouse did something at a place. The answer is whether that was meant for the strip and not for the PC, and what was
+/// chosen, or 0. Menus work both ways: click twice, or press, drag and let go.
+fn Grip.touch(mut g: Grip, x: f64, y: f64, act: Act, left: bool) -> (bool, i64) {
+    let spot = g.spot(x, y)
+    let ours = g.held || spot != .Away || g.open is .Some(_)
+    if !ours { return (false, 0) }
+    let over: Option<u64> = if spot is .Item(i) { .Some(i) } else { .None }
+    if over != g.over { g.over = over; g.stale = true }
+    match act {
+        .Move => (true, 0)
+        .Down => {
+            g.held = true
+            g.opening = false
+            if !left { return (true, 0) }
+            match spot {
+                .Fold => { g.shut(); return (true, FOLD) }
+                .Part(p) => {
+                    let again = g.open is .Some(o) && o == p
+                    g.shut()
+                    if !again { g.open = .Some(p); g.opening = true }
+                    g.stale = true
+                }
+                .Away => g.shut()
+                _ => {}
+            }
+            (true, 0)
+        }
+        .Up => {
+            if !g.held { return (false, 0) }
+            g.held = false
+            if spot is .Item(i) && left { let tag = g.rows[i].tag; g.shut(); return (true, tag) }
+            // Pressed, dragged away and let go
+            if spot == .Away && g.opening { g.shut() }
+            (true, 0)
+        }
+    }
+}
+
+/// Where a menu begins, so that it fits in a window this many dots wide.
+fn menu_left(part: u64, wide: f64) -> f64 {
+    let x = part_x(part).to_f64()
+    let most = wide - MENU.to_f64()
+    if x <= most { x } else if most > 0.0 { most } else { 0.0 }
+}
+
+pub struct Strip { on: Obj, base: Obj, menu: Obj, words: Vec<Obj>, grip: Grip, facts: Option<Facts>, wide: f64 }
+
+pub fn Strip.new(w: Window) -> Strip needs { App, Box, Art, Sys, std.Unsafe } {
+    let (base, menu) = (App.init(App.alloc(Box.plain())), App.init(App.alloc(Box.plain())))
+    for l in [base, menu] { Art.enlarge(l, text("nearest")) }
+    let font: Obj = match Art.font(Box.font_class(), text("Geneva"), 12.0) { .Some(f) => f, .None => Box.digits(Box.font_class(), 12.0, 0.0) }
+    let words: Vec<Obj> = []
+    // As many as the longest menu has rows
+    for _ in 0..10 {
+        let l = App.init(App.alloc(Box.words()))
+        Box.font(l, font)
+        Box.size(l, 12.0)
+        Box.shorten(l, text("end"))
+        Box.add(menu, l)
+        words.push(l)
+    }
+    Strip { on: w.layer, base, menu, words, grip: Grip.new(), facts: .None, wide: 0.0 }
+}
+
+/// Mac points per dot: whole pixels on every screen, so that dots stay sharp.
+fn unit_for(dots: f64) -> f64 { if dots >= 2.0 { 1.5 } else { 2.0 } }
+
+/// The mouse did something at a place in the window. See `touch`.
+pub fn Grip.mouse(mut g: Grip, at: Size, act: Act, left: bool) -> (bool, i64) {
+    if g.unit == 0.0 { return (false, 0) }
+    g.touch(at.w / g.unit, at.h / g.unit, act, left)
+}
+
+/// Draw what changed. Call it often. Not `wanted` takes it off the picture.
+pub fn Strip.show(mut s: Strip, move f: Facts, wanted: bool, w: Window) needs { App, Box, Art, Cf, Input, Sys, std.Unsafe } {
+    if !wanted {
+        s.grip.stale = false
+        if s.grip.there { s.grip.shut(); s.grip.there = false; Box.remove(s.base); Box.remove(s.menu); s.facts = .None }
+        return
+    }
+    let whole = App.bounds(App.view(w.window))
+    let dots = if App.screen(w.window) is .Some(d) { App.dots(d) } else { 2.0 }
+    let same = s.facts is .Some(old) && old == f && s.grip.unit == unit_for(dots) && s.wide == whole.w
+    if same && s.grip.there && !s.grip.stale { return }
+    s.grip.unit = unit_for(dots)
+    s.wide = whole.w
+    let u = s.grip.unit
+    s.grip.folded = !f.choice.open
+    if s.grip.folded { s.grip.shut() }
+    s.grip.low = 18.0 / u
+    s.grip.stale = false
+    // macOS would let everything glide into place
+    let t = App.transaction_class()
+    Box.begin(t)
+    Box.at_once(t, true)
+    let strip = draw_strip(f, s.grip.folded, s.grip.open)
+    put(s.base, strip, w.rgb)
+    Box.place(s.base, Rect { x: 0.0, y: 18.0, w: strip.w.to_f64() * u, h: TALL.to_f64() * u })
+    if !s.grip.there { Box.add(s.on, s.base); s.grip.there = true }
+    if s.grip.open is .Some(part) {
+        s.grip.rows = rows_of(part, f)
+        s.grip.menu_x = menu_left(part, whole.w / u)
+        let menu = draw_menu(s.grip.rows, s.grip.over)
+        put(s.menu, menu, w.rgb)
+        Box.place(s.menu, Rect { x: s.grip.menu_x * u, y: 18.0 + TALL.to_f64() * u, w: MENU.to_f64() * u, h: menu.h.to_f64() * u })
+        for i in 0..s.words.len() {
+            let l = s.words[i]
+            Art.hidden(l, i >= s.grip.rows.len())
+            if i >= s.grip.rows.len() { continue }
+            let r = s.grip.rows[i]
+            Box.dots(l, dots)
+            let below = (menu.h - Row.top(s.grip.rows, i) - r.tall()).to_f64() * u
+            Box.place(l, Rect { x: 15.0 * u, y: below + (ROW.to_f64() * u - 17.0) / 2.0, w: (MENU - 20).to_f64() * u, h: 17.0 })
+            let here = s.grip.over is .Some(o) && o == i
+            Box.ink(l, Box.cg(Box.gray(App.color_class(), if here { 1.0 } else if r.tag == 0 { 0.35 } else { 0.0 }, 1.0)))
+            Box.words_are(l, text(r.words))
+        }
+        Box.add(s.on, s.menu)
+    } else { Box.remove(s.menu) }
+    Box.commit(t)
+    s.facts = .Some(move f)
+}
+
+fn put(l: Obj, d: Dots, space: u64) needs { Art, Cf, Input, Sys, std.Unsafe } {
+    let data = Sys.calloc(d.w * d.h, 4)
+    defer Sys.free(data)
+    let to = std.ffi.MutPtr.from_raw<u32>(data)
+    // Red comes first in memory
+    for i in 0..d.px.len() { let c = d.px[i]; to.write_at(i, 0xff000000 | (c & 255) << 16 | c & 0xff00 | c >> 16) }
+    let canvas = Input.canvas(data, d.w, d.h, 8, d.w * 4, space, 1)
+    if canvas == 0 { return }
+    defer Cf.release(canvas)
+    let img = Input.canvas_image(canvas)
+    if img == 0 { return }
+    Art.show(l, img)
+    Cf.release(img)
+}
+
+fn test_facts() -> Facts {
+    Facts { choice: read_choice(""), live: true, about: "The PC runs 1", fps: 82, drawn: 84, sent: 84, encode: 3000, network: 4000, shining: true, can_glow: true, lit: true, game: true, pad: "" }
+}
+
+fn test_grip() -> Grip {
+    let g = Grip.new()
+    g.there = true
+    g.low = 12.0
+    g
+}
+
+test "a click opens a menu and another one chooses" {
+    let g = test_grip()
+    let f = test_facts()
+    let x = part_x(SOUND).to_f64() + 5.0
+    assert g.touch(x, 20.0, .Down, true) == (true, 0) && g.open is .Some(SOUND)
+    g.rows = rows_of(SOUND, f)
+    g.menu_x = menu_left(SOUND, 1000.0)
+    assert g.touch(x, 20.0, .Up, true) == (true, 0) && g.open is .Some(SOUND)
+    // The upper row is the first one
+    let top = 12.0 + TALL.to_f64() + (3 + ROW * 2 + 3).to_f64() - 5.0
+    let _ = g.touch(x, top, .Move, true)
+    assert g.over is .Some(0)
+    assert g.touch(x, top, .Down, true) == (true, 0)
+    assert g.touch(x, top, .Up, true) == (true, HEAR) && g.open is .None
+}
+
+test "pressing, dragging and letting go chooses too" {
+    let g = test_grip()
+    let x = part_x(GLOW).to_f64() + 5.0
+    let _ = g.touch(x, 20.0, .Down, true)
+    g.rows = rows_of(GLOW, test_facts())
+    g.menu_x = menu_left(GLOW, 1000.0)
+    // The lowest row, above the strip
+    assert g.touch(x, 12.0 + TALL.to_f64() + 8.0, .Up, true) == (true, HDR)
+    // What only tells something can't be chosen
+    let _ = g.touch(x, 20.0, .Down, true)
+    assert g.spot(x, 12.0 + TALL.to_f64() + (Row.top(g.rows, 3) + 3).to_f64() - 5.0) == .Panel
+    assert g.touch(900.0, 500.0, .Up, true) == (true, 0) && g.open is .None
+}
+
+test "the PC gets every click that isn't on the strip" {
+    let g = test_grip()
+    for act in [Act.Down, Act.Move, Act.Up] { assert g.touch(500.0, 20.0, act, true) == (false, 0) && g.touch(20.0, 5.0, act, true) == (false, 0) && g.touch(20.0, 60.0, act, true) == (false, 0) }
+    // A press that began on the strip ends there, wherever the mouse is by then
+    let _ = g.touch(part_x(NET).to_f64() + 5.0, 20.0, .Down, true)
+    g.rows = rows_of(NET, test_facts())
+    assert g.touch(500.0, 300.0, .Move, true).0 && g.touch(500.0, 300.0, .Up, true).0
+    assert !g.touch(500.0, 300.0, .Up, true).0 && !g.touch(500.0, 300.0, .Down, true).0
+    // Both ends fold it, and then only the tab is left
+    assert g.touch(3.0, 20.0, .Down, true) == (true, FOLD) && g.touch(3.0, 20.0, .Up, true) == (true, 0)
+    assert g.spot(part_x(PARTS).to_f64() + 2.0, 20.0) == .Fold
+    g.folded = true
+    assert g.spot(3.0, 20.0) == .Fold && g.spot(30.0, 20.0) == .Away
+    g.there = false
+    assert g.spot(3.0, 20.0) == .Away
+}
+
+test "a click beside an open menu only closes it" {
+    let g = test_grip()
+    let x = part_x(PAD).to_f64() + 5.0
+    let _ = g.touch(x, 20.0, .Down, true)
+    g.rows = rows_of(PAD, test_facts())
+    let _ = g.touch(x, 20.0, .Up, true)
+    assert g.touch(900.0, 500.0, .Down, true) == (true, 0) && g.open is .None && g.touch(900.0, 500.0, .Up, true).0
+    assert !g.touch(900.0, 500.0, .Down, true).0
+    // The menu stays inside the window
+    assert menu_left(PAD, 300.0) == 300.0 - MENU.to_f64() && menu_left(PAD, 50.0) == 0.0
+}
+
+test "every part has a picture and a menu that fits" {
+    for live in [true, false] {
+        let f = test_facts()
+        f.live = live
+        for p in 0..PARTS {
+            for (x, y, w, h, _) in icon(p, f) { assert x + w <= 16 && y + h <= 16 }
+            let rows = rows_of(p, f)
+            assert rows.len() > 0 && rows.len() <= 10
+            for r in rows { assert r.words.len() <= 40 }
+        }
+    }
+    let d = draw_strip(test_facts(), false, .None)
+    assert d.w == part_x(PARTS) + END + 1 && d.px.len() == d.w * TALL
+    assert draw_strip(test_facts(), true, .None).w == END + 1
+}

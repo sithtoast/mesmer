@@ -244,7 +244,7 @@ pub fn open_window(title: str) -> Window needs { Sys, Gpu, App, Cf, Queue, std.U
 
 /// Handle keys, clicks, moves and so on without waiting. What's meant for the PC goes into `hands` and
 /// `out`. False once the window is closed.
-pub fn Window.pump(mut s: Window, mut hands: Hands, mut out: remote.InputOut) -> bool needs { App, Input, Sys } {
+pub fn Window.pump(mut s: Window, mut hands: Hands, mut out: remote.InputOut, mut grip: Grip) -> bool needs { App, Input, Sys } {
     let place: (u16, u16) = (out.x, out.y)
     loop {
         let .Some(e) = App.next_event(s.app, 0xFFFFFFFFFFFFFFFFu64, 0, s.mode, true) else { break }
@@ -255,6 +255,8 @@ pub fn Window.pump(mut s: Window, mut hands: Hands, mut out: remote.InputOut) ->
         // 10 and 11 are a key going down and up, 12 is for the modifiers
         if kind >= 10 && kind <= 12 {
             if front {
+                // Escape
+                if kind == 10 && Input.code(e) == 53 && grip.close() { continue }
                 // Control-Option-Command-G. While a game has the mouse, the menu is out of reach.
                 if kind == 10 && Input.code(e) == 5 && Input.flags(e) & 0x1C0000 == 0x1C0000 { s.picked = GAME; hands.let_go(); continue }
                 // 1 is the hardware, 10 a key going down
@@ -279,6 +281,17 @@ pub fn Window.pump(mut s: Window, mut hands: Hands, mut out: remote.InputOut) ->
                 continue
             }
             let at = Input.place(e)
+            // A drag that began on the PC's screen stays there
+            if front && hands.buttons.len() == 0 {
+                let act: Act = if down { .Down } else if up { .Up } else { .Move }
+                let (ours, tag) = grip.mouse(at, act, kind < 3 || kind == 6)
+                if ours {
+                    if tag != 0 { s.picked = tag }
+                    s.enter(false)
+                    App.send(s.app, e)
+                    continue
+                }
+            }
             let pic = s.picture()
             let (px, py) = (at.w - pic.x, at.h - pic.y)
             s.enter(px >= 0.0 && py >= 0.0 && px < pic.w && py < pic.h)

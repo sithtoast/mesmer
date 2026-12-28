@@ -476,6 +476,16 @@ With HDR on in Windows, the picture looked washed out: the old way to capture sq
 - **Checked in the VM:** switching to HDR and back while connected, going back to plain color when the card can't do it, and HDR to plain color exactly.
 - **Not checked yet:** a real screen in HDR, and the Radeon's conversion and HEVC encoder. The VM's graphics card has neither. `server.exe check` on the PC answers both.
 
+#### Control strip (28 December 2026)
+
+A strip like the one in Mac OS 9, with a menu for each icon (`viewer/strip.blood`). Every choice goes the same way as one from the menu bar.
+
+- **Drawn dot by dot in Blood,** without image files: one layer for the strip and one for the open menu, over the picture. Only the words are text layers. A dot is 3 pixels on a Retina screen, so it stays sharp.
+- **The picture keeps moving while a menu is open.** macOS's own menus stop our loop until they close.
+- **Measured:** the time from drawn to shown, at about 85 pictures a second, 350 or more pictures each. In a window the middle was 19.8 ms without the strip, 19.9 folded, 20.1 open and 19.9 with a menu. In full screen it was 20.0, 19.6, 19.6 and 19.9. The differences are noise.
+- **Checked with real mouse events:** clicks on the strip and the one that closes a menu never reach the PC, and those beside it do. In the VM, choosing a resolution in the strip switched the PC.
+- **Only the Mac app changed,** so the release stays 0.7.0 and the PC needs no update.
+
 ## Security
 
 This program can see the lock screen and type on it, so a flaw could hand over the whole PC.
