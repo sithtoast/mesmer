@@ -392,7 +392,7 @@ Checked with [experiment D](experiments/d_rdp/README.md), which goes as far as t
 **Done when** the RDP app on this Mac can connect, show the screen and control the PC, with Hello-only on.
 
 ### 6. Extras
-Multiple monitors, then AV1 and sharper color. Standard H.264 video softens colored text, which matters more for desktop work than for games.
+Decoding with [angiogram](https://github.com/sithtoast/angiogram) instead of our own code, once it can give 10-bit pictures and hand them over without copying them. Then multiple monitors, AV1 and sharper color. Standard H.264 video softens colored text, which matters more for desktop work than for games.
 
 **Pictures on the clipboard. Built and tested in the VM on 26 December 2026. Not yet tried on the real PC.**
 
