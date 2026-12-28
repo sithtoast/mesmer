@@ -271,8 +271,20 @@ Loss recovery, automatic bitrate, smooth frame timing, 120 Hz, and relative mous
 - **Tried and dropped:** holding pictures back to match the PC's rhythm, with `presentDrawable:atTime:`. No better at 60, and at 120 macOS dropped 92 to 144 of about 1200 pictures in 10 seconds.
 - **Fortnite on the real PC, 25 minutes of timing.txt:** 82 pictures a second drawn, 88 sent, 67 shown. Encoding 4.7 ms and network 3.7 ms in the middle. About 1.3 gaps of around 83 ms every second (75 to 92), already there in the times at which the PC drew. Gaps over 100 ms aren't counted.
 - **Compared in the VM:** with an animation that pauses 83 ms once a second, "sent" stays at or above "drawn". With our own loop stalled as long, it falls 8 a second below. In Fortnite it's 5 to 7 above, so real pauses in what Windows draws are likelier than a stall of ours. In the VM none of the loop's regular steps (mice, sound, clipboard, pointer) made such gaps. Its software encoder and virtual screen can't show how a busy Radeon behaves.
-- **Next:** `server.exe gaps NAME` watches the screen independently of the stream. In the VM it counted the animation's pauses and not our stalls. To run on the real PC in Fortnite, once with Mesmer and once with Parsec. Gaps in both: the game or Windows. Only with Mesmer: something we do to the game, such as the priority on the graphics card. In neither: our capture.
-- **Also open:** about 14 pictures a second are drawn but not shown on the Mac. In the VM it's about 1.
+- **Found with `server.exe gaps NAME`,** which watches the screen independently of the stream (28 December 2026): in Fortnite the game drew evenly, with 1 pause in 50 seconds, while the Mac counted 14 to 16 pauses every 10 seconds. The Mac's Wi-Fi has them too, without Mesmer's video: up to 75 ms, every 0.5 seconds. That's Apple's device link again (see milestone 1), so not our capture.
+- **The pause when entering the lodge** is probably Fortnite itself: 25 pauses of about 33 ms on the PC. The user sees it in Parsec too, finds Mesmer very playable, and will lower the game's settings.
+- **Tried and not used:** sending only as many pictures as the Mac's screen can show (branch `even-rate`). A pretend game in the VM drew 175 a second for a 120 Hz screen:
+
+| | Shown a second | Delay, middle | Delay, 99% |
+|---|---|---|---|
+| Good network, all sent | 120 | 9.2 ms | 13.4 ms |
+| Good network, limited to 120 | 120 | 10.2 ms | 14.0 ms |
+| Imitated Wi-Fi pauses, all sent | 103 | 9.2 ms | 13.8 ms |
+| Imitated Wi-Fi pauses, limited to 120 | 101 | 10.1 ms | 17.7 ms |
+
+  The delays leave out the wait for the screen. The Mac already shows the newest picture at each refresh, so extra ones do no harm and fill holes. The limit saved about a quarter of the packets. Whether a busy Radeon would gain from encoding less isn't known.
+- **A limit in the game does help:** when the pretend game itself drew 120 a second, pictures were 0.4 ms off their rhythm in the middle, not 2.4.
+- **Not explained:** in Fortnite the Mac showed about 90 a second of 150 sent. Pauses alone would leave about 103.
 
 ### 4. Hello and daily use
 - Windows service that starts at boot and follows the screen between desktop, lock screen and admin prompts.
