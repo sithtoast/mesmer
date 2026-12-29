@@ -517,7 +517,7 @@ Built on 28 December 2026. Only the Mac app changed.
 
 - **One list, one Touch ID.** `pcs` holds a key pair and a name for each PC, locked by one key in the Secure Enclave. A new key locks it each time it changes, so adding a PC needs no further Touch ID. The older file `paired` is read if there's no list yet, and is only deleted when you forget a PC.
 - **PCs can't mix.** Each has its own secret on the Mac. Only the chosen PC's call fits the keys in use, and the others go on calling without an answer.
-- **Questions don't stop the picture.** Pairing, naming and forgetting run beside the connection, so the PC you see stays connected.
+- **One window for all of it.** Pairing, naming, forgetting and the list itself are pages of one ordinary window. Its buttons report like menu items, so the picture goes on and the PC you see stays connected. At first these were macOS's alerts, kept open without `runModal`. That call also lays an alert out, so the pairing one came up empty and cut off on the user's Mac. Alerts can't be photographed, which is why the tests missed it. The window can.
 - **Tested** with the VM and a pretend PC in it: 15 switches took 0.1 to 0.7 seconds, and both PCs got input every time. Also taking over a pairing made by the old version, a first start, cancelling, renaming, forgetting, and waiting for a PC that's off.
 - **Not tested:** two real PCs with somebody signed in, and Touch ID on a list with more than one PC. The test key asks for no fingerprint, and everything else about it is the same.
 

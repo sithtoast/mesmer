@@ -1,0 +1,131 @@
+/// Small windows with words and buttons, beside the picture. A button's number arrives like that of a menu item.
+namespace viewer
+
+pub extern service Kit {
+    @objc_class("NSView") fn view_class() -> Obj;
+    @objc_class("NSButton") fn button_class() -> Obj;
+    @objc_class("NSTextField") fn field_class() -> Obj;
+    @objc_class("NSImageView") fn picture_class() -> Obj;
+    @objc("initWithFrame:") fn init(v: Obj, move r: Rect) -> Obj;
+    @objc("setFrame:") fn place(v: Obj, move r: Rect);
+    @objc("addSubview:") fn add(v: Obj, part: Obj);
+    @objc("setContentView:") fn fill(w: Obj, v: Obj);
+    @objc("makeFirstResponder:") fn type_in(w: Obj, v: Obj) -> bool;
+    @objc("setCollectionBehavior:") fn spaces(w: Obj, how: u64);
+    @objc("buttonWithTitle:target:action:") fn button(c: Obj, title: Obj, target: u64, action: u64) -> Obj;
+    @objc("setAction:") fn action(f: Obj, a: u64);
+    @objc("setKeyEquivalent:") fn key(b: Obj, k: Obj);
+    @objc("wrappingLabelWithString:") fn words(c: Obj, t: Obj) -> Obj;
+    @objc("setSelectable:") fn selectable(f: Obj, yes: bool);
+    @objc("setAlignment:") fn align(f: Obj, how: u64);
+    @objc("setTextColor:") fn ink(f: Obj, c: Obj);
+    @objc("secondaryLabelColor") fn dim(c: Obj) -> Obj;
+    @objc("monospacedSystemFontOfSize:weight:") fn mono(c: Obj, size: f64, weight: f64) -> Obj;
+    @objc("systemFontOfSize:weight:") fn plain(c: Obj, size: f64, weight: f64) -> Obj;
+    @objc("setStringValue:") fn put(f: Obj, t: Obj);
+    @objc("stringValue") fn typed(f: Obj) -> Obj;
+    @objc("applicationIconImage") fn icon(app: Obj) -> Obj;
+    @objc("imageViewWithImage:") fn picture(c: Obj, i: Obj) -> Obj;
+}
+
+@derive(Copy, Eq)
+pub enum Look { Title, Body, Small, Code, Huge }
+
+/// `target` and `action` are what the menus use. `view` is the page that's being put together, `tall` its height, and
+/// `field` where a name is typed.
+@derive(Copy)
+pub struct Panel { target: u64, action: u64, window: Option<Obj>, view: Obj, wide: f64, tall: f64, field: Option<Obj> }
+
+pub fn Panel.new(m: Menus, w: Window) -> Panel { Panel { target: m.target, action: m.action, window: .None, view: w.window, wide: 0.0, tall: 0.0, field: .None } }
+
+/// Begin a page. Places count from its upper left corner.
+pub fn Panel.begin(mut p: Panel, wide: f64, tall: f64) needs { App, Kit } {
+    p.view = Kit.init(App.alloc(Kit.view_class()), Rect { x: 0.0, y: 0.0, w: wide, h: tall })
+    p.wide = wide
+    p.tall = tall
+    p.field = .None
+}
+
+fn Panel.put(p: Panel, part: Obj, r: Rect) needs { Kit } {
+    // The Mac counts from the bottom
+    Kit.place(part, Rect { x: r.x, y: p.tall - r.y - r.h, w: r.w, h: r.h })
+    Kit.add(p.view, part)
+}
+
+pub fn Panel.words(p: Panel, s: str, look: Look, r: Rect) needs { Sys, App, Box, Kit, std.Unsafe } {
+    let l = Kit.words(Kit.field_class(), text(s))
+    let f = Box.font_class()
+    Box.font(l, match look { .Title => Kit.plain(f, 15.0, 0.4), .Body => Kit.plain(f, 13.0, 0.0), .Small => Kit.plain(f, 11.0, 0.0), .Code => Kit.mono(f, 12.0, 0.0), .Huge => Kit.mono(f, 40.0, 0.3) })
+    if look == .Small { Kit.ink(l, Kit.dim(App.color_class())) }
+    if look == .Huge { Kit.align(l, 1) }
+    Kit.selectable(l, look == .Code)
+    p.put(l, r)
+}
+
+/// `key` presses it too: a line break for Return, or an escape.
+pub fn Panel.button(p: Panel, title: str, tag: i64, key: str, r: Rect) needs { Sys, App, Menu, Kit, std.Unsafe } {
+    let b = Kit.button(Kit.button_class(), text(title), p.target, p.action)
+    Menu.set_tag(b, tag)
+    if !key.is_empty() { Kit.key(b, text(key)) }
+    p.put(b, r)
+}
+
+/// Return in it counts as a click on the button `tag`.
+pub fn Panel.entry(mut p: Panel, s: str, tag: i64, r: Rect) needs { Sys, App, Cf, Menu, Kit, std.Unsafe } {
+    let f = Kit.init(App.alloc(Kit.field_class()), r)
+    Kit.put(f, text(s))
+    Menu.set_tag(f, tag)
+    Menu.target(f, p.target)
+    Kit.action(f, p.action)
+    p.put(f, r)
+    // The page keeps it from here
+    Cf.release(f.raw())
+    p.field = .Some(f)
+}
+
+pub fn Panel.app_icon(p: Panel, r: Rect) needs { App, Kit } {
+    p.put(Kit.picture(Kit.picture_class(), Kit.icon(App.shared(App.app_class()))), r)
+}
+
+/// Show the page that was begun. A new window comes to the front with the keyboard.
+pub fn Panel.show(mut p: Panel, title: str) needs { Sys, App, Cf, Kit, std.Unsafe } {
+    let was = p.is_open()
+    let w = if p.window is .Some(w) { w } else {
+        // Title bar and close
+        let made = App.init_window(App.alloc(App.window_class()), Rect { x: 0.0, y: 0.0, w: p.wide, h: p.tall }, 3, 2, false)
+        App.free_on_close(made, false)
+        // Come to the space that's in use, also beside a picture in full screen
+        Kit.spaces(made, 0x102)
+        p.window = .Some(made)
+        made
+    }
+    App.title(w, text(title))
+    App.resize(w, Size { w: p.wide, h: p.tall })
+    Kit.fill(w, p.view)
+    Cf.release(p.view.raw())
+    if !was { App.center(w); App.activate(App.shared(App.app_class()), true); App.show(w, 0) }
+    if p.field is .Some(f) { let _ = Kit.type_in(w, f) }
+}
+
+pub fn Panel.front(p: Panel) needs { App } { if p.window is .Some(w) { App.activate(App.shared(App.app_class()), true); App.show(w, 0) } }
+
+pub fn Panel.is_open(p: Panel) -> bool needs { App } { if p.window is .Some(w) { App.is_open(w) || App.is_minimized(w) } else { false } }
+
+pub fn Panel.close(p: Panel) needs { App } { if p.window is .Some(w) { App.hide(w, 0) } }
+
+pub fn Panel.typed(p: Panel) -> str needs { Kit, Board, std.Unsafe } {
+    if p.field is .Some(f) { std.text.from_utf8_lossy(text_bytes(Kit.typed(f))) } else { "" }
+}
+
+/// What "About Mesmer" shows. `pc` says what the PC runs.
+pub fn Panel.about(mut p: Panel, pc: str) needs { Sys, App, Cf, Menu, Box, Kit, std.Unsafe } {
+    p.begin(420.0, 176.0)
+    p.app_icon(Rect { x: 20.0, y: 20.0, w: 96.0, h: 96.0 })
+    p.words("Mesmer", .Title, Rect { x: 136.0, y: 22.0, w: 264.0, h: 20.0 })
+    p.words("Version ${remote.version()}", .Body, Rect { x: 136.0, y: 46.0, w: 264.0, h: 18.0 })
+    p.words(pc, .Body, Rect { x: 136.0, y: 66.0, w: 264.0, h: 18.0 })
+    p.words(remote.built_with(), .Small, Rect { x: 136.0, y: 92.0, w: 264.0, h: 32.0 })
+    p.button("OK", CLOSE_ABOUT, "\r", Rect { x: 316.0, y: 132.0, w: 88.0, h: 28.0 })
+    p.show("About Mesmer")
+    p.front()
+}

@@ -54,6 +54,13 @@ pub fn Clipboard.new() -> Clipboard needs { Board, Cf, Queue } {
     Clipboard { board, seen: -1, newest: -1, last: [], front: 0.0, files: [], picture: .None, making: [], thread: Queue.new(0, 0) }
 }
 
+/// Copy words, as if with Command-C.
+pub fn copy_text(s: str) needs { Sys, App, Board, std.Unsafe } {
+    let board = Board.general(Board.class())
+    let _ = Board.clear(board)
+    let _ = Board.write(board, text(s), text(TEXT))
+}
+
 /// The PC is new, so it may not have what we have.
 pub fn Clipboard.start(mut c: Clipboard) { c.seen = -1; c.last = [] }
 

@@ -308,7 +308,7 @@ fn mismatch(pc: Option<str>) -> Option<(str, str)> {
     if there == here { .None } else { .Some(("The PC and this Mac run different versions", "The PC has $there, this Mac has $here")) }
 }
 
-/// The second line under "About Mesmer".
+/// What the PC runs, for "About Mesmer".
 fn about_pc(pc: Option<str>, live: bool) -> str {
     if !live { return "Not connected to the PC" }
     if pc is .Some(v) { "The PC runs $v" } else { "The PC runs a version from before 0.6.0" }
@@ -328,12 +328,14 @@ struct Shown { buffer: Obj, drawn: u64, pc: u64 }
 /// Show the stream until the window closes, or for `seconds` if that isn't 0. `pair` is whether to begin with pairing.
 ///
 /// `lose` throws away that many of every 1000 packets, to test recovery.
-fn watch(mut book: Book, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
-    needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.Unsafe, Sys, Cf, Vt, Gpu, App, Input, Queue, Vault, Menu, Board, Box, Audio, Image, Play, Art }
+fn watch(all: Vec<Pairing>, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.Unsafe, Sys, Cf, Vt, Gpu, App, Input, Queue, Vault, Menu, Board, Box, Audio, Image, Play, Art, Kit }
     fails { AppleError, std.NotFound, std.sys.IoError, std.os.Errno, remote.BadPacket } {
     let first = Gpu.pool_push()
     let win = open_window("Mesmer")?
     let menus = open_menus(win)
+    let book = Book.new(all, Panel.new(menus, win))
+    let about = Panel.new(menus, win)
     let d = Door.new()
     let choice = load_choice(book.id())
     // Another PC is shown as soon as this has its number. The last one is opened the same way.
@@ -408,9 +410,11 @@ fn watch(mut book: Book, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
     loop {
         let pool = Gpu.pool_push()
         defer Gpu.pool_pop(pool)
-        let open = if book.asks() { win.rest(mut hands) } else { win.pump(mut hands, mut out, mut strip.grip) }
+        let open = win.pump(mut hands, mut out, mut strip.grip)
         let t = Sys.now()
-        match book.go_on()? {
+        let news = book.go_on(d.live)
+        if win.picked >= RENAMES { news = book.pick(win.picked)? }
+        match news {
             .Quit => { say("Not paired."); break }
             .Go(i) => next = .Some(i)
             .Changed => { menus.list(book.names(), book.now); if !d.live { win.set_title(waiting(book.name())) } }
@@ -420,7 +424,7 @@ fn watch(mut book: Book, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
         // it. Then nothing would reach the PC until a click. Ask for it back, once, unless someone chose that.
         if !settled {
             if t > turned + 2.0 { settled = true }
-            if win.has_keys() { had_keys = true } else if had_keys && !book.asks() { settled = true; if untouched(t - turned) { win.front() } }
+            if win.has_keys() { had_keys = true } else if had_keys && !book.is_open() { settled = true; if untouched(t - turned) { win.front() } }
         }
         if next is .Some(to) {
             next = .None
@@ -455,10 +459,13 @@ fn watch(mut book: Book, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
                 game = !game
                 if game { referee.say("Game Mode is on", "Games get the mouse when they hide the pointer", t) } else { referee.say("Game Mode is off", "Control-Option-Command-G turns it on again", t) }
             }
-            if win.picked >= PCS && win.picked < PCS + book.all.len().to_i64() && win.picked != PCS + book.now.to_i64() { next = .Some((win.picked - PCS).to_u64()) }
+            if win.picked >= PCS && win.picked < PCS + book.all.len().to_i64() {
+                if win.picked != PCS + book.now.to_i64() { next = .Some((win.picked - PCS).to_u64()) }
+                book.close()
+                win.front()
+            }
             if win.picked == PAIR { if book.all.len() < MOST_PCS { book.pair()? } else { referee.say("There's no room for another PC", "Forget one of them first", t) } }
-            if win.picked == RENAME { book.rename() }
-            if win.picked == FORGET { if book.all.len() > 1 { book.forget() } else { referee.say("This is the only PC", "Pair another one before you forget it", t) } }
+            if win.picked == MANAGE { book.manage() }
             if win.picked == FETCH { files.fetch(t) }
             if win.picked == HALT { files.stop(t) }
             if win.picked == PAD_TEST { pad_test = if pad_test == 255 { 1 } else { pad_test + 1 } }
@@ -467,7 +474,8 @@ fn watch(mut book: Book, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
                 let (head, more) = choice.after(MOUSE).about_mouse(mouse_is)
                 referee.say(head, more, t)
             }
-            if win.picked == ABOUT { referee.say("Mesmer ${remote.version()}", about_pc(pc_version, d.live), t) }
+            if win.picked == ABOUT { about.about(about_pc(pc_version, d.live)) }
+            if win.picked == CLOSE_ABOUT { about.close() }
             if win.picked == HDR {
                 let (head, more) = if choice.hdr { ("HDR is off", "The PC sends plain color") } else if !win.can_glow() { ("This screen can't show HDR", "The PC keeps sending plain color") } else if d.live && !glow.on { ("HDR is on", "The PC's screen isn't in HDR right now") } else { ("HDR is on", "It shows when the PC's screen is in HDR") }
                 referee.say(head, more, t)
@@ -700,7 +708,7 @@ fn show_frame(mut dec: Option<Decoder>, f: remote.Frame) -> u64 needs { Sys, Cf,
 }
 
 fn run(args: Vec<str>) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Net, std.Unsafe, Sys, Cf, Vt, Gpu, App, Input, Queue, Vault, Menu, Board, Box, Audio, Image, Play, Art }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Net, std.Unsafe, Sys, Cf, Vt, Gpu, App, Input, Queue, Vault, Menu, Board, Box, Audio, Image, Play, Art, Kit }
     fails { AppleError, std.NotFound, std.sys.IoError, std.os.Errno, std.Malformed, remote.BadPacket } {
     if args.len() > 0 && args[0] == "pads" { list_pads(); return 0 }
     let paired = is_paired()?
@@ -725,9 +733,8 @@ fn run(args: Vec<str>) -> u8
     // Room for a burst: a complete picture arrives as hundreds of packets at once
     let room: i32 = 4194304
     let _ = Sys.set_option(fd.borrow().raw_fd(), 0xffff, 0x1002, mut room, 4)
-    let book = Book.new(all)
     let lose = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
-    watch(mut book, fd, seconds, lose, pairing)?
+    watch(all, fd, seconds, lose, pairing)?
     0
 }
 
@@ -743,7 +750,7 @@ fn problem(what: str) needs { std.sys.Stdio, Sys, Cf, Gpu, App, std.Unsafe } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.Unsafe, Sys, Cf, Vt, Gpu, App, Input, Queue, Vault, Menu, Board, Box, Audio, Image, Play, Art } {
+    provide { std.sys.Host, std.Unsafe, Sys, Cf, Vt, Gpu, App, Input, Queue, Vault, Menu, Board, Box, Audio, Image, Play, Art, Kit } {
         try { run(std.os.args())? } catch {
             AppleError { step, status } => { problem("Could not $step ($status)."); 1 }
             std.sys.IoError { path, .. } => { problem("A problem with a file or the network: $path. Is another viewer open?"); 1 }

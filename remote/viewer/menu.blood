@@ -50,10 +50,16 @@ pub const HDR: i64 = 64
 pub const STRIP: i64 = 65
 pub const FOLD: i64 = 66
 pub const PAIR: i64 = 67
-pub const RENAME: i64 = 68
-pub const FORGET: i64 = 69
-/// The PCs count up from here.
+pub const MANAGE: i64 = 68
+/// The PCs count up from here, and so do the buttons that rename and forget each.
 pub const PCS: i64 = 70
+pub const RENAMES: i64 = 80
+pub const FORGETS: i64 = 90
+/// The other buttons in the windows: go back, do what's asked, copy the command, and close "About Mesmer".
+pub const BACK: i64 = 100
+pub const DO: i64 = 101
+pub const COPY_THAT: i64 = 102
+pub const CLOSE_ABOUT: i64 = 103
 /// Resolutions to choose from. Their items count up from 20. The PC uses the closest it has.
 pub const SIZES: [(u16, u16); 6] = [(3840, 2160), (5120, 1440), (2560, 1600), (2560, 1440), (1920, 1200), (1920, 1080)]
 
@@ -101,8 +107,7 @@ pub fn title_of(tag: i64) -> str {
         GAME => "Game Mode"
         FOLD => "Fold This Strip"
         PAIR => "Pair Another PC…"
-        RENAME => "Rename This PC…"
-        FORGET => "Forget This PC…"
+        MANAGE => "Manage PCs…"
         _ => ""
     }
 }
@@ -178,7 +183,7 @@ pub fn Menus.list(m: Menus, names: Vec<str>, now: u64) needs { Sys, App, Menu, s
     for i in 0..names.len() { add_item(m.pcs, names[i], PCS + i.to_i64(), m.action, m.target) }
     if Menu.find(m.pcs, PCS + now.to_i64()) is .Some(i) { Menu.check(i, 1) }
     Menu.add(m.pcs, Menu.line(Menu.item_class()))
-    for tag in [PAIR, RENAME, FORGET] { add_item(m.pcs, title_of(tag), tag, m.action, m.target) }
+    for tag in [MANAGE, PAIR] { add_item(m.pcs, title_of(tag), tag, m.action, m.target) }
 }
 
 /// Put the check marks where they belong.

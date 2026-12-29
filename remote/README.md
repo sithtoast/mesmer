@@ -16,8 +16,8 @@ That copies it to `C:\Program Files\Blood Remote` and starts it as a service, no
 
 ## Pair, once
 
-1. Open **Mesmer** on the Mac. It shows what to run on the PC.
-2. Run that on the PC, in the same administrator window, such as `.\server.exe pair 192.168.1.20`. If the Mac has several addresses, it lists them all.
+1. Open **Mesmer** on the Mac. A window shows what to run on the PC, with a button that copies it.
+2. Run that on the PC, in the same administrator window. It ends with the Mac's addresses, such as `pair 192.168.1.20`.
 3. Both show a 6-digit code. If they're the same, say yes on both.
 4. Give the PC a name, such as "Gaming PC". Only your Mac uses it.
 
@@ -28,7 +28,7 @@ The Mac remembers up to 8 PCs. You see one at a time, and one Touch ID when you 
 - **To add one,** install the server on it, choose **PC > Pair Another PC** and follow the steps above.
 - **To switch,** choose a PC in the **PC** menu or under the monitor icon in the control strip. The PC you leave gets its resolution and windows back, as if you had closed Mesmer. If the other one is off, Mesmer waits for it, and you can switch back meanwhile.
 - **Each PC has its own settings,** such as resolution, windows, sound and HDR. Mesmer opens the PC you used last.
-- **Rename** or **forget** the PC you see in the same menu. A PC you paired before there was a list is called "My PC" at first.
+- **To rename or forget one,** choose **PC > Manage PCs**. That window lists them all, and you can switch and pair there too. The only PC can't be forgotten. A PC you paired before there was a list is called "My PC" at first.
 - **If the list can't be opened,** run `"out/Mesmer.app/Contents/MacOS/viewer" pair` to start a new one.
 
 ## More than one address
@@ -255,7 +255,7 @@ The PC's key is readable only by the system and administrators. The Mac's key is
 
 A version looks like `0.6.0 (12, a1b2c3d)`: the release, the build number, and the commit it was built from. "changed" at the end means that it had changes that weren't committed yet.
 
-- **On the Mac:** **Mesmer > About Mesmer** shows the Mac's version and the PC's.
+- **On the Mac:** **Mesmer > About Mesmer** shows the Mac's version and the PC's, which Blood built it, and the packages of others that are in it. So far there are none: Mesmer decodes, draws and plays with macOS itself.
 - **On the PC:** `.\server.exe version`. Every command you type also starts with it, and so does the log each time the service starts.
 - **If the two releases differ,** the Mac says so once after connecting. They still work together. A different build of the same release isn't mentioned.
 
@@ -279,4 +279,5 @@ Put that `server.exe` in `out` on the Mac, and `./pack-pc.sh` makes `out/mesmer-
 |---|---|
 | `core` | Encryption, pairing, packets, video frames, input and controllers that survive lost packets, sound, pointer pictures. Shared by both sides |
 | `server` | Windows: the service, screen capture, encoding, recording sound, sending, pressing keys, moving the mouse and showing a controller |
+| `icon` | Draws the app's icon while `make-app.sh` runs |
 | `viewer` | Mac: key storage, receiving, decoding, drawing, playing sound, reading the keyboard, mouse and controllers |

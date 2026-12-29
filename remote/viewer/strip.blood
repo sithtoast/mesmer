@@ -160,6 +160,7 @@ fn rows_of(part: u64, f: Facts) -> Vec<Row> {
             let name = if f.now < f.pcs.len() { f.pcs[f.now].clone() } else { "the PC" }
             let v = [info(if f.live { "Connected to $name" } else { "Waiting for $name" }), info(f.about), line.clone()]
             for i in 0..f.pcs.len() { v.push(Row { words: f.pcs[i].clone(), tag: PCS + i.to_i64(), on: i == f.now }) }
+            v.push(pick(MANAGE, false))
             v.push(pick(PAIR, false))
             v.push(line)
             for tag in [ABOUT, FOLD, CLOSE] { v.push(pick(tag, false)) }

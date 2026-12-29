@@ -1,0 +1,5 @@
+/// Draws Mesmer's icon while the app is built.
+Package {
+    name: "icon"
+    entry: "icon.main"
+}

@@ -99,18 +99,6 @@ pub extern service App {
     @objc("setInformativeText:") fn detail(a: Obj, t: Obj);
     @objc("addButtonWithTitle:") fn add_button(a: Obj, t: Obj) -> Obj;
     @objc("runModal") fn run(a: Obj) -> i64;
-    @objc("window") fn window_of(a: Obj) -> Obj;
-    @objc("layout") fn arrange(a: Obj);
-    @objc("setAccessoryView:") fn add_field(a: Obj, f: Obj);
-    @objc_class("NSTextField") fn field_class() -> Obj;
-    @objc("initWithFrame:") fn init_field(f: Obj, move r: Rect) -> Obj;
-    @objc("setStringValue:") fn fill(f: Obj, t: Obj);
-    @objc("stringValue") fn typed(f: Obj) -> Obj;
-    @objc("setInitialFirstResponder:") fn start_in(w: Obj, f: Obj);
-    /// A question that doesn't stop everything else. `go_on` handles what happened since the last time.
-    @objc("beginModalSessionForWindow:") fn begin_talk(a: Obj, w: Obj) -> u64;
-    @objc("runModalSession:") fn go_on(a: Obj, session: u64) -> i64;
-    @objc("endModalSession:") fn end_talk(a: Obj, session: u64);
     @objc("setContentsGravity:") fn gravity(l: Obj, g: Obj);
     @objc_class("NSColor") fn color_class() -> Obj;
     @objc("blackColor") fn black(c: Obj) -> Obj;
@@ -141,13 +129,6 @@ pub fn ask(headline: str, detail: str, first: str, second: str) -> bool needs { 
 
 /// Bring the window to the front, with the keyboard.
 pub fn Window.front(s: Window) needs { App } { App.activate(s.app, true); App.show(s.window, 0) }
-
-/// For while a question is open and gets everything the hands do.
-pub fn Window.rest(s: Window, mut hands: Hands) -> bool needs { App } {
-    hands.let_go()
-    App.flush(App.transaction_class())
-    App.is_open(s.window) || App.is_minimized(s.window)
-}
 
 /// Whether nothing was clicked for some seconds. 1 and 3 are the left and right button.
 pub fn untouched(seconds: f64) -> bool needs { Input } { Input.quiet(1, 1) > seconds && Input.quiet(1, 3) > seconds }
@@ -285,8 +266,8 @@ pub fn Window.pump(mut s: Window, mut hands: Hands, mut out: remote.InputOut, mu
                 // 1 is the hardware, 10 a key going down
                 hands.modifiers(Input.flags(e), Sys.now(), Input.quiet(1, 10))
                 if kind != 12 { hands.key(Input.code(e), kind == 10) } else if Input.code(e) == 57 { hands.caps() }
-            }
-            // macOS would beep, since no part of the window takes keys
+            } else if App.number(e) != App.number(s.window) { App.send(s.app, e) }
+            // macOS would beep, since no part of the picture's window takes keys
             continue
         }
         // Down and up for left, right and other buttons, moves, moves with each held, and scrolling
