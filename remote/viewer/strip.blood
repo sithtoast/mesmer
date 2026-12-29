@@ -61,7 +61,8 @@ const SOUND: u64 = 4
 const COPY: u64 = 5
 const GAMES: u64 = 6
 const PAD: u64 = 7
-const PARTS: u64 = 8
+const LOCK: u64 = 8
+const PARTS: u64 = 9
 
 /// The numbers about the last half second: the picture's size, how many a second appear here, the time for each step in
 /// microseconds, how much arrives in tenths of a megabit a second, and how much of every 1000 packets is lost.
@@ -83,7 +84,12 @@ pub struct Facts { choice: Choice, live: bool, about: str, now: Figures, drawn: 
     /// The names of the PCs, and which one this is.
     pcs: Vec<str>, which: u64,
     /// How much the picture is magnified, in tenths.
-    zoom: u64 }
+    zoom: u64
+    /// Whether the PC's PIN is kept here, and whether the PC is locked, if that's known.
+    pin: bool, locked: Option<bool> }
+
+/// Whether a click on the lock unlocks the PC at once. Otherwise it opens a menu like the others.
+fn Facts.ready(f: Facts) -> bool { f.live && f.pin && f.locked is .Some(true) }
 
 /// One part's picture, 16 dots wide and high.
 fn icon(part: u64, f: Facts) -> Vec<(u64, u64, u64, u64, u32)> {
@@ -110,13 +116,19 @@ fn icon(part: u64, f: Facts) -> Vec<(u64, u64, u64, u64, u32)> {
         COPY => [(3, 2, 10, 13, BLACK), (4, 3, 8, 11, TAN), (5, 4, 6, 9, WHITE), (6, 1, 4, 2, BLACK), (7, 2, 2, 1, DARK), (6, 6, 4, 1, DARK), (6, 8, 4, 1, DARK), (6, 10, 3, 1, DARK)]
         GAMES => [(7, 1, 2, 4, BLACK), (7, 11, 2, 4, BLACK), (1, 7, 4, 2, BLACK), (11, 7, 4, 2, BLACK), (7, 7, 2, 2, if f.game { RED } else { DARK }),
             (4, 4, 2, 1, BLACK), (4, 4, 1, 2, BLACK), (10, 4, 2, 1, BLACK), (11, 4, 1, 2, BLACK), (4, 11, 2, 1, BLACK), (4, 10, 1, 2, BLACK), (10, 11, 2, 1, BLACK), (11, 10, 1, 2, BLACK)]
+        LOCK => {
+            // Yellow when there's something to unlock. One side of an open one is short.
+            let shut = !(f.locked is .Some(false))
+            let v: Vec<(u64, u64, u64, u64, u32)> = [(5, 1, 6, 2, BLACK), (4, 2, 2, if shut { 5 } else { 3 }, BLACK), (10, 2, 2, 5, BLACK), (3, 7, 10, 8, BLACK), (4, 8, 8, 6, if f.ready() { YELLOW } else { LIGHT }), (7, 9, 2, 2, BLACK), (7, 11, 2, 2, DARK)]
+            v
+        }
         _ => {
             let body = if c.pads && !f.pad.is_empty() { LILAC } else { LIGHT }
             [(3, 5, 10, 6, BLACK), (1, 7, 3, 6, BLACK), (12, 7, 3, 6, BLACK), (4, 6, 8, 4, body), (2, 8, 2, 4, body), (12, 8, 2, 4, body),
                 (4, 8, 3, 1, BLACK), (5, 7, 1, 3, BLACK), (10, 7, 1, 1, RED), (11, 8, 1, 1, GREEN), (9, 8, 1, 1, ORANGE), (10, 9, 1, 1, BLUE)]
         }
     }
-    let off = match part { GLOW => !c.hdr, SOUND => !c.hear, COPY => !c.share, PAD => !c.pads, _ => false }
+    let off = match part { GLOW => !c.hdr, SOUND => !c.hear, COPY => !c.share, PAD => !c.pads, LOCK => !f.pin, _ => false }
     if off { for i in 0..5u64 { v.push((10 + i, 9 + i, 1, 1, RED)); v.push((14 - i, 9 + i, 1, 1, RED)) } }
     v
 }
@@ -144,7 +156,8 @@ fn draw_strip(f: Facts, folded: bool, open: Option<u64>) -> Dots {
         d.bevel(x, 1, part_w(part), TALL - 2, !(open is .Some(o) && o == part))
         for (ix, iy, w, h, color) in icon(part, f) { d.fill(x + 4 + ix, 4 + iy, w, h, color) }
         let mark = x + part_w(part) - 8
-        for i in 0..3u64 { d.fill(mark + i, 11 + i, 5 - i * 2, 1, BLACK) }
+        // Not on a button that opens no menu
+        if part != LOCK || !f.ready() { for i in 0..3u64 { d.fill(mark + i, 11 + i, 5 - i * 2, 1, BLACK) } }
         if part != SPEED { continue }
         if !f.live { d.digit(x + 26, 9, 10); continue }
         let n = std.num.min(f.now.fps, 999)
@@ -205,6 +218,10 @@ fn rows_of(part: u64, f: Facts) -> Vec<Row> {
         SOUND => [pick(HEAR, c.hear), pick(HUSH, c.hush)]
         COPY => [pick(SHARE, c.share), line, pick(FETCH, false), pick(HALT, false)]
         GAMES => [pick(GAME, f.game), pick(MOUSE, c.mouse)]
+        LOCK => {
+            let now = if !f.live { "Not connected" } else if !f.pin { "You type the PIN on the PC" } else { match f.locked { .Some(true) => "The PC is locked", .Some(false) => "The PC isn't locked", .None => "The PC doesn't say if it's locked" } }
+            [info(now), line, pick(UNLOCK, false), pick(KEEP_PIN, f.pin)]
+        }
         _ => [info(if f.pad.is_empty() { "No controller here" } else { f.pad }), line, pick(PADS, c.pads), pick(PAD_TEST, false)]
     }
 }
@@ -291,8 +308,8 @@ enum Spot { Away, Fold, Part(u64), Item(u64), Panel, Sheet, Shut }
 pub enum Act { Down, Up, Move }
 
 /// Where the strip and its menu are, in dots from the window's bottom left, and what the mouse is doing there. `sheet` is
-/// whether "Stats for Nerds" is shown, which sits on the strip.
-pub struct Grip { there: bool, sheet: bool, folded: bool, low: f64, menu_x: f64, open: Option<u64>, over: Option<u64>, rows: Vec<Row>
+/// whether "Stats for Nerds" is shown, which sits on the strip, and `ready` whether a click on the lock unlocks the PC.
+pub struct Grip { there: bool, sheet: bool, ready: bool, folded: bool, low: f64, menu_x: f64, open: Option<u64>, over: Option<u64>, rows: Vec<Row>
     /// Whether a button went down here, so that the PC mustn't hear of it going up either, and whether that opened a menu.
     held: bool, opening: bool
     /// Something changed that isn't drawn yet.
@@ -301,7 +318,7 @@ pub struct Grip { there: bool, sheet: bool, folded: bool, low: f64, menu_x: f64,
     unit: f64
 }
 
-pub fn Grip.new() -> Grip { Grip { unit: 0.0, there: false, sheet: false, folded: false, low: 0.0, menu_x: 0.0, open: .None, over: .None, rows: [], held: false, opening: false, stale: true } }
+pub fn Grip.new() -> Grip { Grip { unit: 0.0, there: false, sheet: false, ready: false, folded: false, low: 0.0, menu_x: 0.0, open: .None, over: .None, rows: [], held: false, opening: false, stale: true } }
 
 /// Where the sheet begins, from the bottom.
 fn Grip.sheet_low(g: Grip) -> f64 { g.low + (if g.there { TALL.to_f64() - 1.0 } else { 0.0 }) }
@@ -359,6 +376,7 @@ fn Grip.touch(mut g: Grip, x: f64, y: f64, act: Act, left: bool) -> (bool, i64) 
             match spot {
                 .Fold => { g.shut(); return (true, FOLD) }
                 .Shut => { g.shut(); return (true, NERDS) }
+                .Part(LOCK) if g.ready => { g.shut(); return (true, UNLOCK) }
                 .Part(p) => {
                     let again = g.open is .Some(o) && o == p
                     g.shut()
@@ -442,6 +460,7 @@ pub fn Strip.show(mut s: Strip, move f: Facts, wanted: bool, w: Window) needs { 
     s.wide = whole.w
     let u = s.grip.unit
     s.grip.folded = !f.choice.open
+    s.grip.ready = f.ready()
     if s.grip.folded { s.grip.shut() }
     s.grip.low = 18.0 / u
     s.grip.stale = false
@@ -522,7 +541,7 @@ fn put(l: Obj, d: Dots, space: u64) needs { Art, Cf, Input, Sys, std.Unsafe } {
 }
 
 fn test_facts() -> Facts {
-    Facts { choice: read_choice(""), live: true, about: "The PC runs 1", now: Figures { w: 1920, h: 1200, fps: 82, times: [400, 300, 3000, 4000, 2000, 500, 13800], speed: 123, lost: 4 }, drawn: 84, sent: 84, shining: true, can_glow: true, lit: true, game: true, pad: "", pcs: ["Gaming PC", "VM"], which: 0, zoom: 23 }
+    Facts { choice: read_choice(""), live: true, about: "The PC runs 1", now: Figures { w: 1920, h: 1200, fps: 82, times: [400, 300, 3000, 4000, 2000, 500, 13800], speed: 123, lost: 4 }, drawn: 84, sent: 84, shining: true, can_glow: true, lit: true, game: true, pad: "", pcs: ["Gaming PC", "VM"], which: 0, zoom: 23, pin: true, locked: .Some(false) }
 }
 
 fn test_grip() -> Grip {
@@ -602,6 +621,32 @@ test "the PC gets every click that isn't on the strip" {
     assert g.spot(3.0, 20.0) == .Fold && g.spot(30.0, 20.0) == .Away
     g.there = false
     assert g.spot(3.0, 20.0) == .Away
+}
+
+test "one click on the lock is enough while the PC is locked" {
+    let g = test_grip()
+    let f = test_facts()
+    let x = part_x(LOCK).to_f64() + 5.0
+    assert !f.ready()
+    let _ = g.touch(x, 20.0, .Down, true)
+    assert g.open is .Some(LOCK)
+    g.shut()
+    let _ = g.touch(x, 20.0, .Up, true)
+    f.locked = .Some(true)
+    assert f.ready()
+    g.ready = true
+    // Only the left button, and once
+    assert g.touch(x, 20.0, .Down, false) == (true, 0) && g.touch(x, 20.0, .Up, false) == (true, 0)
+    assert g.touch(x, 20.0, .Down, true) == (true, UNLOCK) && g.open is .None && g.touch(x, 20.0, .Up, true) == (true, 0)
+    // The others still have their menus
+    let _ = g.touch(part_x(PAD).to_f64() + 5.0, 20.0, .Down, true)
+    assert g.open is .Some(PAD)
+    // Without the PIN or the PC there's nothing to do at once
+    f.pin = false
+    assert !f.ready() && rows_of(LOCK, f)[0].words == "You type the PIN on the PC"
+    f.pin = true
+    f.live = false
+    assert !f.ready()
 }
 
 test "a click beside an open menu only closes it" {

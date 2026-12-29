@@ -497,13 +497,14 @@ Multiple monitors, AV1 and sharper color. Standard H.264 video softens colored t
 
 **Done when** a controller plugged into the Mac plays a game on the real PC.
 
-**Unlock with Touch ID (optional, off by default). Built on 29 December 2026. It works in the VM: the user saved the PIN, touched the sensor, and Windows unlocked on the first try. Not yet tried on the real PC.** The Mac keeps the Hello PIN and has the PC type it after you approve with Touch ID. Without it, you type the PIN on the PC's lock screen as usual.
+**Unlock with Touch ID (optional, off by default). Built on 29 December 2026. It works in the VM and on the real PC: the user saved the PIN, touched the sensor, and Windows unlocked.** The Mac keeps the Hello PIN and has the PC type it after you approve with Touch ID. Without it, you type the PIN on the PC's lock screen as usual.
 
 - **What it costs:** this Mac could then unlock the PC by itself. The window that asks for the PIN says so.
 - **Where the PIN is:** in a file of its own, encrypted to a key in the Secure Enclave, like the pairing keys. It only opens for the fingers that Touch ID knew when it was saved, not for the Mac's password. The plan said Keychain, but as far as I know that protection needs a signed app there.
 - **When it's sent:** only while the PC says that the PIN box has the keyboard. If the clock is showing, the Mac presses Escape first. The finger comes before the sending, and the PC is asked again after it.
 - **One attempt per approval.** Each has a random number, and the PC types a number once at most. If Windows says no, the Mac deletes the PIN. If it isn't clear how it went, the PIN stays and nothing is repeated.
 - Turning it off or forgetting the PC deletes the PIN. The PC never stores it, and neither side logs it.
+- **A lock in the control strip,** as the user asked. It's yellow while the PC is locked and its PIN is saved, and then one click is enough. Otherwise it opens a menu like the other icons.
 
 How the PC does it (`server/asking.blood` looks, `server/unlock.blood` types):
 
@@ -515,7 +516,7 @@ How the PC does it (`server/asking.blood` looks, `server/unlock.blood` types):
 
 **Checked in the VM:** every place the keyboard can be on the sign-in page, a PIN that Windows rejects (a single 0, too short to be a real one), leftovers in the box, the box losing the keyboard, 30% of packets lost (3 of 3 passed on exactly once), and 5 connections in a row to a locked PC. That last one found a mistake: after three, the PC stopped watching.
 
-**Not checked yet:** a finger that Touch ID refuses, fingers added after the PIN was saved, an admin prompt on the protected desktop, the page after a restart, several accounts, Windows in another language, and the real PC.
+**Not checked yet:** a finger that Touch ID refuses, fingers added after the PIN was saved, an admin prompt on the protected desktop, the page after a restart, several accounts, and Windows in another language.
 
 #### HDR (28 December 2026)
 

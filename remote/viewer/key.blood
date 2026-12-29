@@ -51,6 +51,11 @@ pub fn Key.news(mut k: Key) -> Option<(str, str)> { let n = k.said.clone(); k.sa
 /// Whether keys shouldn't go to the PC now, because they'd get between those of the PIN.
 pub fn Key.busy(k: Key) -> bool { k.step == .Sent }
 
+/// Whether the PC is locked, if that's known.
+pub fn Key.locked(k: Key) -> Option<bool> {
+    match k.lock { .Some(remote.LOCK_OPEN) => .Some(false), .Some(remote.LOCK_CLOCK) | .Some(remote.LOCK_PIN) | .Some(remote.LOCK_OTHER) => .Some(true), _ => .None }
+}
+
 /// Keep a PIN for this PC.
 pub fn Key.keep(mut k: Key, pin: str) needs { std.sys.Env, std.sys.Fs, Sys, Cf, Vault, std.Unsafe } fails { AppleError, std.NotFound, std.sys.IoError } {
     write_ours(pin_file(k.id), seal(std.bytes.of_str(pin), THESE_FINGERS)?)?
@@ -79,7 +84,7 @@ pub fn Key.hear(mut k: Key, m: [u8], t: f64) needs { std.sys.Env, std.sys.Fs } {
         k.lock = .Some(m[1])
         let locked = m[1] == remote.LOCK_CLOCK || m[1] == remote.LOCK_PIN
         let before = was is .Some(w) && (w == remote.LOCK_CLOCK || w == remote.LOCK_PIN || w == remote.LOCK_OTHER)
-        if locked && !before && k.step == .Idle { k.said = .Some(("The PC is locked", "Control-Option-Command-U unlocks it with Touch ID")) }
+        if locked && !before && k.step == .Idle { k.said = .Some(("The PC is locked", "Press Control-Option-Command-U, or click the lock")) }
     }
     if k.step == .Sent && remote.unpack_pin_news(m) is .Some((number, how)) && number == k.number {
         k.got_it = true
@@ -87,9 +92,9 @@ pub fn Key.hear(mut k: Key, m: [u8], t: f64) needs { std.sys.Env, std.sys.Fs } {
         match how {
             remote.PIN_TRYING => {}
             remote.PIN_GOOD => k.quit()
-            remote.PIN_BAD => { k.drop_pin(); k.end("Windows didn't accept the PIN", "It's deleted here, so it won't be tried again. Save the right one to go on") }
-            remote.PIN_UNUSED => k.end("The PIN wasn't entered", "Windows didn't take it. Look at what it says there, or try again")
-            _ => k.end("It isn't clear whether that worked", "If the PC is still locked, look at what Windows says there")
+            remote.PIN_BAD => { k.drop_pin(); k.end("Windows didn't accept the PIN", "It's deleted here. Save the right one to try again") }
+            remote.PIN_UNUSED => k.end("The PIN wasn't entered", "Look at what Windows says there, or try again")
+            _ => k.end("It isn't clear whether that worked", "If it's still locked, look at what Windows says")
         }
     }
 }
@@ -114,14 +119,14 @@ pub fn Key.go_on(mut k: Key, live: bool, t: f64) -> (Vec<Vec<u8>>, bool) needs {
         } else if k.lock is .Some(remote.LOCK_CLOCK) && t > k.asked + 1.5 { k.asked = t; escape = true }
         else if t > k.since + 5.0 {
             if k.lock is .None { k.end("This needs a newer server", "Update server.exe on the PC") }
-            else { k.end("Windows isn't asking for the PIN", "Choose the PIN under Sign-in options there, then try again") }
+            else { k.end("Windows isn't asking for the PIN", "Choose the PIN under Sign-in options there first") }
         }
     }
     if k.step == .Touching && answer is .Some(a) {
         match a {
             .Pin(p) => { k.pin = p; k.go(.Again, t) }
-            .No => k.end("The PC stays locked", "Touch ID didn't approve it. If fingers were added to it since, save the PIN again")
-            .Broken(code) => k.end("The saved PIN can't be opened ($code)", "Fingers may have been added to Touch ID since. Save the PIN again")
+            .No => k.end("The PC stays locked", "No Touch ID. After adding fingers, save the PIN again")
+            .Broken(code) => k.end("The saved PIN can't be opened ($code)", "Save the PIN again, for example after adding a finger")
         }
     }
     if k.step == .Sent && t > k.asked + 0.25 {

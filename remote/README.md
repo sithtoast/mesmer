@@ -53,13 +53,13 @@ Open **Mesmer**, and use Touch ID or your Mac password. If the PC is locked, pre
 
 ## Unlocking with Touch ID
 
-This is off unless you turn it on. Choose **PC > Keep This PC's PIN for Touch ID** and type the PIN of Windows Hello. From then on, when the PC is locked, press **Control-Option-Command-U** and touch the sensor. Mesmer opens the sign-in page and types the PIN.
+This is off unless you turn it on. Choose **PC > Keep This PC's PIN for Touch ID** and type the PIN of Windows Hello. From then on, when the PC is locked, click the lock in the control strip or press **Control-Option-Command-U**, and touch the sensor. Mesmer opens the sign-in page and types the PIN.
 
 **What it means:** this Mac can then unlock the PC with one touch. If that's too much, leave it off and type the PIN yourself.
 
 - The PIN is stored only on this Mac, encrypted to its Secure Enclave. It opens only for the fingers that Touch ID knew when you saved it. After adding a finger, save the PIN again.
 - It's sent only while Windows asks for the PIN, and once for each touch. If Windows doesn't accept it, Mesmer deletes it, so it can't use up your tries.
-- Choose the menu item again to delete the PIN. Forgetting the PC deletes it too.
+- Choose the menu item under **PC** again to delete the PIN. Forgetting the PC deletes it too.
 - If Windows shows the password box or something else, choose the PIN under **Sign-in options** first.
 - Both sides need a version that has this.
 
@@ -75,6 +75,7 @@ At the bottom left of the picture is a strip like the one in Mac OS 9. Each icon
 | Sun | Bright while you see HDR | HDR on or off, and why you don't see it |
 | Speaker, clipboard, controller | Crossed out while off | Their switches |
 | Crosshair | A red dot in Game Mode | Game Mode, and the mouse for games |
+| Lock | Yellow while the PC is locked and you saved its PIN. Then a click unlocks it with Touch ID. Open while the PC isn't locked, crossed out without a PIN | Unlock with Touch ID, and keeping the PIN |
 
 - **Fold it** with the tab at its right end or the box at its left. Click the tab to unfold it. Mesmer remembers which it was, and folds it by itself while a game has the mouse.
 - **Stats for Nerds** opens a small window on the strip: the picture's size and speed, the delay at each step, how much arrives, and how much gets lost on the way. The delays stay as they were while nothing moves. It stays open in games and in full screen, until you click its box or choose it again. It's also under **Mesmer**, and works without the strip.
