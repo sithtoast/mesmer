@@ -530,7 +530,7 @@ So there's a fourth way: light in HDR's range of colors, where nothing is below 
 - **Tested in the VM:** Direct2D's part, to within 1 of 1023, also with plain white at 240 nits. The VM's card can't do the rest.
 - **Works on the real PC:** the new way gets all the test colors right, to within 1 of 1023, and the server uses it. The control strip says "Showing HDR". AMD's encoder takes 3.2 ms per picture for HDR in HEVC (middle, 1920x1200), and 4.6 ms for plain color in H.264.
 
-#### Several PCs
+#### Several PCs (0.8.0, 28 December 2026)
 
 Built on 28 December 2026. Only the Mac app changed.
 
