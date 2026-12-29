@@ -160,7 +160,7 @@ struct Row { words: str, tag: i64, on: bool }
 
 const LINE: i64 = -1
 /// Enough for the longest menu, with as many PCs as there can be.
-const MOST_ROWS: u64 = 16
+const MOST_ROWS: u64 = 21
 
 fn info(words: str) -> Row { Row { words: words.clone(), tag: 0, on: false } }
 fn pick(tag: i64, on: bool) -> Row { Row { words: title_of(tag), tag, on } }
@@ -191,6 +191,8 @@ fn rows_of(part: u64, f: Facts) -> Vec<Row> {
         SIZE => {
             let v: Vec<Row> = [pick(OWN, c.pick == OWN), pick(MATCH, c.pick == MATCH), line.clone()]
             for i in 0..SIZES.len.to_i64() { v.push(pick(20 + i, c.pick == 20 + i)) }
+            v.push(line.clone())
+            for i in 0..ZOOMS.len { v.push(pick(40 + i.to_i64(), c.zoom == ZOOMS[i])) }
             v.push(line)
             if f.zoom > 10 { v.push(info("Magnified ${f.zoom / 10}.${f.zoom % 10} times")) }
             for tag in [NEARER, FARTHER, WHOLE] { v.push(pick(tag, false)) }
@@ -205,6 +207,22 @@ fn rows_of(part: u64, f: Facts) -> Vec<Row> {
         GAMES => [pick(GAME, f.game), pick(MOUSE, c.mouse)]
         _ => [info(if f.pad.is_empty() { "No controller here" } else { f.pad }), line, pick(PADS, c.pads), pick(PAD_TEST, false)]
     }
+}
+
+/// The rows that fit into so many dots. In a low window, how large Windows shows things is left to the menu at the top of
+/// the Mac's screen.
+fn rows_in(part: u64, f: Facts, room: f64) -> Vec<Row> {
+    let all = rows_of(part, f)
+    if (Row.top(all, all.len()) + 3).to_f64() <= room { return all }
+    let v: Vec<Row> = []
+    let last: i64 = LINE
+    for r in all {
+        // Nor two lines in a row
+        if is_zoom(r.tag) || (r.tag == LINE && last == LINE) { continue }
+        last = r.tag
+        v.push(r.clone())
+    }
+    v
 }
 
 /// In dots: how wide a menu is, how high a row, and a line between rows.
@@ -439,7 +457,7 @@ pub fn Strip.show(mut s: Strip, move f: Facts, wanted: bool, w: Window) needs { 
     }
     if nerds { s.show_sheet(f, dots, w) }
     if s.grip.open is .Some(part) {
-        s.grip.rows = rows_of(part, f)
+        s.grip.rows = rows_in(part, f, (whole.h - 18.0) / u - TALL.to_f64())
         s.grip.menu_x = menu_left(part, whole.w / u)
         let menu = draw_menu(s.grip.rows, s.grip.over)
         put(s.menu, solid(menu), w.rgb)
@@ -542,6 +560,31 @@ test "pressing, dragging and letting go chooses too" {
     let _ = g.touch(x, 20.0, .Down, true)
     assert g.spot(x, 12.0 + TALL.to_f64() + (Row.top(g.rows, 3) + 3).to_f64() - 5.0) == .Panel
     assert g.touch(900.0, 500.0, .Up, true) == (true, 0) && g.open is .None
+}
+
+test "Windows' zoom is in the menu if there's room" {
+    let f = test_facts()
+    f.choice = f.choice.after(43)
+    let g = test_grip()
+    let x = part_x(SIZE).to_f64() + 5.0
+    let _ = g.touch(x, 20.0, .Down, true)
+    g.rows = rows_in(SIZE, f, 500.0)
+    g.menu_x = menu_left(SIZE, 1000.0)
+    let tall = Row.top(g.rows, g.rows.len()) + 3
+    let zooms: Vec<Row> = [r.clone() for r in g.rows if is_zoom(r.tag)]
+    assert zooms.len() == ZOOMS.len && [r.words.clone() for r in zooms if r.on] == ["Zoom 150%"]
+    // Clicking on one chooses it
+    for i in 0..g.rows.len() {
+        if g.rows[i].tag != 44 { continue }
+        assert g.touch(x, 12.0 + (TALL + tall - Row.top(g.rows, i)).to_f64() - 5.0, .Up, true) == (true, 44)
+        break
+    }
+    assert f.choice.after(44).view(0).zoom == 175
+    // Exactly enough room, then one dot less
+    assert rows_in(SIZE, f, tall.to_f64()) == rows_of(SIZE, f)
+    let few = rows_in(SIZE, f, tall.to_f64() - 1.0)
+    assert few.len() == rows_of(SIZE, f).len() - ZOOMS.len - 1 && [r.tag for r in few if r.tag == LINE].len() == 2
+    assert few[0].tag == OWN && few[few.len() - 1].tag == WHOLE
 }
 
 test "the PC gets every click that isn't on the strip" {

@@ -59,7 +59,7 @@ At the bottom left of the picture is a strip like the one in Mac OS 9. Each icon
 |---|---|---|
 | Monitor | A green light while connected, a red one if not | Your PCs, the PC's version, close Mesmer |
 | Bars | Pictures a second. 0 means that nothing moves on the PC | What the PC draws and sends, how long encoding and the network take, and Stats for Nerds |
-| Frame | | Resolution, and magnifying |
+| Frame | | Resolution, Windows' zoom, and magnifying |
 | Sun | Bright while you see HDR | HDR on or off, and why you don't see it |
 | Speaker, clipboard, controller | Crossed out while off | Their switches |
 | Crosshair | A red dot in Game Mode | Game Mode, and the mouse for games |
@@ -101,7 +101,7 @@ A smaller resolution can leave windows off the screen or too large for it. The *
 
 - **Fit Windows to the Screen** is on at first. When you connect, windows that don't fit are moved into view, and made smaller if they have to be. When you leave, they go back to where they were, even if you moved them meanwhile.
 - **Gather All Windows Now** does it once more, for windows that got lost along the way.
-- **Zoom** sets how large Windows itself shows things, while you're connected. At a small resolution, Windows doesn't offer the largest ones and uses the closest.
+- **Zoom** sets how large Windows itself shows things, while you're connected. At a small resolution, Windows doesn't offer the largest ones and uses the closest. It's also under the frame icon in the control strip, unless the window is too low for that.
 
 Windows on the PC's other screens come to the main one, because that's the one you see. If the PC uses a custom zoom, the zoom choices do nothing, and the PC's log says so.
 

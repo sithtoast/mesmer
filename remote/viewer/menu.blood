@@ -92,8 +92,12 @@ pub fn menu_pick(me: u64, name: u64, item: u64) {
 
 pub struct Menus { action: u64, target: u64, main: Obj, pcs: Obj, sizes: Obj, windows: Obj, clipboard: Obj, sound: Obj, mouse: Obj, controller: Obj }
 
+/// Whether an item is for how large Windows shows things.
+pub fn is_zoom(tag: i64) -> bool { tag >= 40 && tag < 40 + ZOOMS.len.to_i64() }
+
 /// What an item is called, here and in the control strip.
 pub fn title_of(tag: i64) -> str {
+    if is_zoom(tag) { return if tag == 40 { "The PC's Own Zoom" } else { "Zoom ${ZOOMS[(tag - 40).to_u64()]}%" } }
     if tag >= 20 && tag < 20 + SIZES.len.to_i64() { let (w, h) = SIZES[(tag - 20).to_u64()]; return "$w × $h" }
     match tag {
         ABOUT => "About Mesmer"
@@ -153,7 +157,7 @@ pub fn open_menus(win: Window) -> Menus needs { Sys, App, Menu, std.Unsafe } {
     add_item(windows, "Fit Windows to the Screen", FIT, action, target)
     add_item(windows, "Gather All Windows Now", GATHER, action, target)
     Menu.add(windows, Menu.line(Menu.item_class()))
-    for i in 0..ZOOMS.len { add_item(windows, if ZOOMS[i] == 0 { "The PC's Own Zoom" } else { "Zoom ${ZOOMS[i]}%" }, 40 + i.to_i64(), action, target) }
+    for i in 0..ZOOMS.len { let tag = 40 + i.to_i64(); add_item(windows, title_of(tag), tag, action, target) }
     let clipboard = add_menu(bar, "Clipboard")
     add_item(clipboard, title_of(SHARE), SHARE, action, target)
     Menu.add(clipboard, Menu.line(Menu.item_class()))
@@ -226,7 +230,7 @@ pub fn Choice.after(c: Choice, item: i64) -> Choice {
     if item == STRIP { to.strip = !c.strip; to.open = true }
     if item == FOLD { to.open = !c.open }
     if item == NERDS { to.nerds = !c.nerds }
-    if item >= 40 && item < 40 + ZOOMS.len.to_i64() { to.zoom = ZOOMS[(item - 40).to_u64()] }
+    if is_zoom(item) { to.zoom = ZOOMS[(item - 40).to_u64()] }
     if item == OWN || item == MATCH || (item >= 20 && item < 20 + SIZES.len.to_i64()) { to.pick = item }
     to
 }
