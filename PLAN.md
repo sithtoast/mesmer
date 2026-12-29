@@ -504,7 +504,7 @@ Multiple monitors, AV1 and sharper color. Standard H.264 video softens colored t
 - **When it's sent:** only while the PC says that the PIN box has the keyboard. If the clock is showing, the Mac presses Escape first. The finger comes before the sending, and the PC is asked again after it.
 - **One attempt per approval.** Each has a random number, and the PC types a number once at most. If Windows says no, the Mac deletes the PIN. If it isn't clear how it went, the PIN stays and nothing is repeated.
 - Turning it off or forgetting the PC deletes the PIN. The PC never stores it, and neither side logs it.
-- **A lock in the control strip,** as the user asked. It's yellow while the PC is locked and its PIN is saved, and then one click is enough. Otherwise it opens a menu like the other icons.
+- **A lock in the control strip,** as the user asked. It's yellow while the PC is locked and its PIN is saved, and then one click is enough. Otherwise it opens a menu like the other icons. The user unlocked the real PC with it.
 
 How the PC does it (`server/asking.blood` looks, `server/unlock.blood` types):
 
