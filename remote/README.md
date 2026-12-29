@@ -58,13 +58,14 @@ At the bottom left of the picture is a strip like the one in Mac OS 9. Each icon
 | Icon | Shows | Menu |
 |---|---|---|
 | Monitor | A green light while connected, a red one if not | Your PCs, the PC's version, close Mesmer |
-| Bars | Pictures a second. 0 means that nothing moves on the PC | What the PC draws and sends, and how long encoding and the network take |
+| Bars | Pictures a second. 0 means that nothing moves on the PC | What the PC draws and sends, how long encoding and the network take, and Stats for Nerds |
 | Frame | | Resolution |
 | Sun | Bright while you see HDR | HDR on or off, and why you don't see it |
 | Speaker, clipboard, controller | Crossed out while off | Their switches |
 | Crosshair | A red dot in Game Mode | Game Mode, and the mouse for games |
 
 - **Fold it** with the tab at its right end or the box at its left. Click the tab to unfold it. Mesmer remembers which it was, and folds it by itself while a game has the mouse.
+- **Stats for Nerds** opens a small window on the strip: the picture's size and speed, the delay at each step, how much arrives, and how much gets lost on the way. The delays stay as they were while nothing moves. It stays open in games and in full screen, until you click its box or choose it again. It's also under **Mesmer**, and works without the strip.
 - **Take it away** with **Mesmer > Show Control Strip**. Everything in it is also in the menus at the top of the screen.
 - **Clicks on it stay on the Mac.** With a menu open, the next click elsewhere only closes that menu, and so does Escape.
 - **It adds no delay** that we could measure, in a window or in full screen.
@@ -147,7 +148,7 @@ This works by itself, and there's nothing to set:
 - **Lost packets:** the PC sends spare ones, so most gaps are filled without waiting. Sound is sent twice for the same reason, about 3.5 Mbps in all.
 - **Too little room:** the PC sends less detail for a while, and goes back up once the network allows it.
 
-The title bar shows what's happening: the picture's size and speed, the delay at each step, how much arrives, and how much gets lost on the way. If the PC doesn't have the resolution you picked, it says so there.
+**Stats for Nerds** in the [control strip](#the-control-strip) shows the delay at each step. The title bar has the PC's name, and says so if the PC doesn't have the resolution you picked.
 
 ## Games
 

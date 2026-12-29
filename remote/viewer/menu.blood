@@ -51,6 +51,7 @@ pub const STRIP: i64 = 65
 pub const FOLD: i64 = 66
 pub const PAIR: i64 = 67
 pub const MANAGE: i64 = 68
+pub const NERDS: i64 = 69
 /// The PCs count up from here, and so do the buttons that rename and forget each.
 pub const PCS: i64 = 70
 pub const RENAMES: i64 = 80
@@ -70,11 +71,11 @@ const ZOOMS: [u16; 6] = [0, 100, 125, 150, 175, 200]
 /// whether the PC's sound plays here, and `hush` whether its own speakers are silent meanwhile. `pads` is whether
 /// games on the PC get this Mac's controller, and `mouse` whether the PC may show them a mouse of its own.
 /// `hdr` is whether to show HDR when the PC's screen is in it. `strip` is whether there's a control strip, and `open`
-/// whether it's unfolded.
+/// whether it's unfolded. `nerds` is whether the numbers about the picture are shown.
 @derive(Copy, Eq)
-pub struct Choice { pick: i64, share: bool, zoom: u16, fit: bool, hear: bool, hush: bool, pads: bool, pub mouse: bool, pub hdr: bool, pub strip: bool, pub open: bool }
+pub struct Choice { pick: i64, share: bool, zoom: u16, fit: bool, hear: bool, hush: bool, pads: bool, pub mouse: bool, pub hdr: bool, pub strip: bool, pub open: bool, pub nerds: bool }
 
-const FIRST: Choice = Choice { pick: OWN, share: true, zoom: 0, fit: true, hear: true, hush: false, pads: true, mouse: true, hdr: true, strip: true, open: true }
+const FIRST: Choice = Choice { pick: OWN, share: true, zoom: 0, fit: true, hear: true, hush: false, pads: true, mouse: true, hdr: true, strip: true, open: true, nerds: false }
 
 /// Called by macOS. Passes the item's number on to the window, which looks at its events anyway.
 @c_fn("remote_menu_pick")
@@ -106,6 +107,7 @@ pub fn title_of(tag: i64) -> str {
         PAD_TEST => "Test on the PC"
         GAME => "Game Mode"
         FOLD => "Fold This Strip"
+        NERDS => "Stats for Nerds"
         PAIR => "Pair Another PC…"
         MANAGE => "Manage PCs…"
         _ => ""
@@ -127,6 +129,7 @@ pub fn open_menus(win: Window) -> Menus needs { Sys, App, Menu, std.Unsafe } {
     add_item(main, title_of(ABOUT), ABOUT, action, target)
     Menu.add(main, Menu.line(Menu.item_class()))
     add_item(main, "Show Control Strip", STRIP, action, target)
+    add_item(main, title_of(NERDS), NERDS, action, target)
     Menu.add(main, Menu.line(Menu.item_class()))
     add_item(main, title_of(CLOSE), CLOSE, action, target)
     let pcs = add_menu(bar, "PC")
@@ -189,7 +192,7 @@ pub fn Menus.list(m: Menus, names: Vec<str>, now: u64) needs { Sys, App, Menu, s
 /// Put the check marks where they belong.
 pub fn Menus.mark(m: Menus, c: Choice, game: bool) needs { Menu } {
     for tag in 10..26i64 { if Menu.find(m.sizes, tag) is .Some(i) { Menu.check(i, if tag == c.pick { 1 } else { 0 }) } }
-    if Menu.find(m.main, STRIP) is .Some(i) { Menu.check(i, if c.strip { 1 } else { 0 }) }
+    for (tag, on) in [(STRIP, c.strip), (NERDS, c.nerds)] { if Menu.find(m.main, tag) is .Some(i) { Menu.check(i, if on { 1 } else { 0 }) } }
     if Menu.find(m.sizes, HDR) is .Some(i) { Menu.check(i, if c.hdr { 1 } else { 0 }) }
     for i in 0..ZOOMS.len { if Menu.find(m.windows, 40 + i.to_i64()) is .Some(z) { Menu.check(z, if ZOOMS[i] == c.zoom { 1 } else { 0 }) } }
     if Menu.find(m.windows, FIT) is .Some(i) { Menu.check(i, if c.fit { 1 } else { 0 }) }
@@ -213,6 +216,7 @@ pub fn Choice.after(c: Choice, item: i64) -> Choice {
     // One that's folded would be easy to miss
     if item == STRIP { to.strip = !c.strip; to.open = true }
     if item == FOLD { to.open = !c.open }
+    if item == NERDS { to.nerds = !c.nerds }
     if item >= 40 && item < 40 + ZOOMS.len.to_i64() { to.zoom = ZOOMS[(item - 40).to_u64()] }
     if item == OWN || item == MATCH || (item >= 20 && item < 20 + SIZES.len.to_i64()) { to.pick = item }
     to
@@ -254,7 +258,7 @@ pub fn Choice.instead(c: Choice, w: u64, h: u64, from_w: u64) -> str {
     if rw == 0 || w == 0 || h == 0 || from_w == 0 { return "" }
     let (a, b) = (w * rh, h * rw)
     if from_w == rw && a * 100 < b * 101 && b * 100 < a * 101 { return "" }
-    "The PC has no $rw × $rh  |  "
+    ": the PC has no $rw × $rh"
 }
 
 test "it's said when the PC lacks a size" {
@@ -267,10 +271,10 @@ test "it's said when the PC lacks a size" {
 
 /// As stored: the resolution, whether to share copied text, the zoom, whether to make windows fit, whether to
 /// play sound, whether to silence the PC, whether to use a controller, whether the PC may show a mouse of its own,
-/// whether to show HDR, whether there's a control strip, and whether it's unfolded.
+/// whether to show HDR, whether there's a control strip, and whether it's unfolded, and whether to show the numbers.
 fn Choice.words(c: Choice) -> str {
     let w = c.wish((0, 0))
-    "resolution ${if c.pick == MATCH { "match" } else if w.w == 0 { "own" } else { "${w.w}x${w.h}" }}\nclipboard ${if c.share { "on" } else { "off" }}\nzoom ${c.zoom}\nwindows ${if c.fit { "fit" } else { "stay" }}\nsound ${if c.hear { "on" } else { "off" }}\nspeakers ${if c.hush { "silent" } else { "on" }}\ncontroller ${if c.pads { "on" } else { "off" }}\nmouse ${if c.mouse { "on" } else { "off" }}\nhdr ${if c.hdr { "on" } else { "off" }}\nstrip ${if !c.strip { "off" } else if c.open { "open" } else { "folded" }}\n"
+    "resolution ${if c.pick == MATCH { "match" } else if w.w == 0 { "own" } else { "${w.w}x${w.h}" }}\nclipboard ${if c.share { "on" } else { "off" }}\nzoom ${c.zoom}\nwindows ${if c.fit { "fit" } else { "stay" }}\nsound ${if c.hear { "on" } else { "off" }}\nspeakers ${if c.hush { "silent" } else { "on" }}\ncontroller ${if c.pads { "on" } else { "off" }}\nmouse ${if c.mouse { "on" } else { "off" }}\nhdr ${if c.hdr { "on" } else { "off" }}\nstrip ${if !c.strip { "off" } else if c.open { "open" } else { "folded" }}\nnerds ${if c.nerds { "on" } else { "off" }}\n"
 }
 
 pub fn read_choice(s: str) -> Choice {
@@ -291,12 +295,13 @@ pub fn read_choice(s: str) -> Choice {
     if lines.len() > 8 && lines[8] == "hdr off" { c.hdr = false }
     if lines.len() > 9 && lines[9] == "strip off" { c.strip = false }
     if lines.len() > 9 && lines[9] == "strip folded" { c.open = false }
+    if lines.len() > 10 && lines[10] == "nerds on" { c.nerds = true }
     c
 }
 
 test "choices are stored and understood" {
     let c = FIRST
-    for item in [OWN, MATCH, SHARE, FIT, HUSH, PADS, MOUSE, HDR, FOLD, STRIP, STRIP, FOLD, 43i64, 20, 25] { c = c.after(item); assert read_choice(c.words()) == c }
+    for item in [OWN, MATCH, SHARE, FIT, HUSH, PADS, MOUSE, HDR, FOLD, STRIP, STRIP, FOLD, NERDS, 43i64, 20, 25] { c = c.after(item); assert read_choice(c.words()) == c }
     assert c.after(26) == c && c.after(12) == c && c.after(46) == c && c.after(GATHER) == c && c.after(PAD_TEST) == c && c.after(ABOUT) == c
     assert c.view(3) == remote.View { zoom: 150, fit: false, gather: 3 }
     assert c.wish((1, 2)) == remote.Wish { w: 1920, h: 1080, share: false }
@@ -321,16 +326,17 @@ pub fn load_choice(id: str) -> Choice needs { std.sys.Env, std.sys.Fs } {
 /// Remembered for next time. If that fails, it still counts for now.
 pub fn Choice.store(c: Choice, id: str) needs { std.sys.Env, std.sys.Fs } { std.sys.write_text(ours("settings-$id") ?? return, c.words()) ?? () }
 
-/// The choices for the next PC. The control strip is this Mac's own business, so it stays as it is.
+/// The choices for the next PC. The control strip and the numbers are this Mac's own business, so they stay as they are.
 pub fn Choice.moving_to(c: Choice, next: Choice) -> Choice {
     let to = next
     to.strip = c.strip
     to.open = c.open
+    to.nerds = c.nerds
     to
 }
 
 test "each PC has its own choices, but there's one control strip" {
-    let here = FIRST.after(24).after(HDR).after(FOLD)
+    let here = FIRST.after(24).after(HDR).after(FOLD).after(NERDS)
     let there = here.moving_to(FIRST.after(MATCH))
-    assert there == FIRST.after(MATCH).after(FOLD) && there.hdr && there.pick == MATCH
+    assert there == FIRST.after(MATCH).after(FOLD).after(NERDS) && there.hdr && there.pick == MATCH
 }

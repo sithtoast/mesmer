@@ -63,14 +63,25 @@ const GAMES: u64 = 6
 const PAD: u64 = 7
 const PARTS: u64 = 8
 
-/// What the strip shows. `fps` is how many pictures a second appear here, `drawn` and `sent` what the PC counted.
-/// `encode` and `network` are in microseconds. `shining` is whether the picture is in HDR now, `can_glow` whether this
+/// The numbers about the last half second: the picture's size, how many a second appear here, the time for each step in
+/// microseconds, how much arrives in tenths of a megabit a second, and how much of every 1000 packets is lost.
+@derive(Copy, Eq)
+pub struct Figures { w: u64, h: u64, fps: u64, times: [u64; 7], speed: u64, lost: u64 }
+
+pub fn Figures.new() -> Figures { Figures { w: 0, h: 0, fps: 0, times: [0; 7], speed: 0, lost: 0 } }
+
+/// Where encoding, the way here, and the sum of all steps are in `times`.
+const ENCODING: u64 = 2
+const COMING: u64 = 3
+const ALL_STEPS: u64 = 6
+
+/// What the strip shows. `now` is the numbers, `drawn` and `sent` what the PC counted. `shining` is whether the picture is in HDR now, `can_glow` whether this
 /// screen can show it, and `lit` whether the PC's is in it.
 @derive(Eq)
-pub struct Facts { choice: Choice, live: bool, about: str, fps: u64, drawn: u64, sent: u64, encode: u64, network: u64,
+pub struct Facts { choice: Choice, live: bool, about: str, now: Figures, drawn: u64, sent: u64,
     shining: bool, can_glow: bool, lit: bool, game: bool, pad: str,
     /// The names of the PCs, and which one this is.
-    pcs: Vec<str>, now: u64 }
+    pcs: Vec<str>, which: u64 }
 
 /// One part's picture, 16 dots wide and high.
 fn icon(part: u64, f: Facts) -> Vec<(u64, u64, u64, u64, u32)> {
@@ -134,7 +145,7 @@ fn draw_strip(f: Facts, folded: bool, open: Option<u64>) -> Dots {
         for i in 0..3u64 { d.fill(mark + i, 11 + i, 5 - i * 2, 1, BLACK) }
         if part != SPEED { continue }
         if !f.live { d.digit(x + 26, 9, 10); continue }
-        let n = std.num.min(f.fps, 999)
+        let n = std.num.min(f.now.fps, 999)
         let at = x + 32
         loop { d.digit(at, 9, n % 10); n = n / 10; if n == 0 { break }; at -= 5 }
     }
@@ -157,17 +168,23 @@ fn rows_of(part: u64, f: Facts) -> Vec<Row> {
     let line = Row { words: "", tag: LINE, on: false }
     match part {
         NET => {
-            let name = if f.now < f.pcs.len() { f.pcs[f.now].clone() } else { "the PC" }
+            let name = if f.which < f.pcs.len() { f.pcs[f.which].clone() } else { "the PC" }
             let v = [info(if f.live { "Connected to $name" } else { "Waiting for $name" }), info(f.about), line.clone()]
-            for i in 0..f.pcs.len() { v.push(Row { words: f.pcs[i].clone(), tag: PCS + i.to_i64(), on: i == f.now }) }
+            for i in 0..f.pcs.len() { v.push(Row { words: f.pcs[i].clone(), tag: PCS + i.to_i64(), on: i == f.which }) }
             v.push(pick(MANAGE, false))
             v.push(pick(PAIR, false))
             v.push(line)
             for tag in [ABOUT, FOLD, CLOSE] { v.push(pick(tag, false)) }
             v
         }
-        SPEED => if !f.live { [info("No pictures are coming in")] } else {
-            [info(if f.fps == 0 { "Nothing is moving on the PC" } else { "${f.fps} pictures a second here" }), info("On the PC: ${f.drawn} drawn, ${f.sent} sent"), info("Encoding ${ms(f.encode)} ms, network ${ms(f.network)} ms")]
+        SPEED => {
+            let n = f.now
+            let v: Vec<Row> = if !f.live { [info("No pictures are coming in")] } else {
+                [info(if n.fps == 0 { "Nothing is moving on the PC" } else { "${n.fps} pictures a second here" }), info("On the PC: ${f.drawn} drawn, ${f.sent} sent"), info("Encoding ${ms(n.times[ENCODING])} ms, network ${ms(n.times[COMING])} ms")]
+            }
+            v.push(line)
+            v.push(pick(NERDS, c.nerds))
+            v
         }
         SIZE => {
             let v: Vec<Row> = [pick(OWN, c.pick == OWN), pick(MATCH, c.pick == MATCH), line]
@@ -207,14 +224,52 @@ fn draw_menu(rows: Vec<Row>, over: Option<u64>) -> Dots {
     d
 }
 
+/// What "Stats for Nerds" says: names and values. Without a name it's a line between them.
+fn sheet_rows(f: Facts) -> Vec<(str, str)> {
+    let n = f.now
+    let timed = n.times[ALL_STEPS] > 0
+    let v: Vec<(str, str)> = [("Picture", if n.w == 0 { "–" } else { "${n.w} × ${n.h}" }), ("Shown here", "${n.fps} fps"), ("Drawn on the PC", "${f.drawn} fps"), ("Sent by the PC", "${f.sent} fps"), ("", "")]
+    let steps = ["Capture", "Convert", "Encode", "Network", "Decode", "Draw", "Total delay"]
+    for i in 0..steps.len() { v.push((steps[i].clone(), if timed { "${ms(n.times[i])} ms" } else { "–" })) }
+    for (name, value) in [("", ""), ("Arriving", "${n.speed / 10}.${n.speed % 10} Mbps"), ("Lost on the way", "${n.lost / 10}.${n.lost % 10}%")] { v.push((name.clone(), value.clone())) }
+    if f.live { v } else { [(name.clone(), if name.is_empty() { "" } else { "–" }) for (name, _) in v] }
+}
+
+/// In dots: how wide that is, how high its title and its rows are, and how many rows it has.
+const SHEET: u64 = 136
+const TITLE: u64 = 13
+const LOW_ROW: u64 = 11
+const SHEET_ROWS: u64 = 15
+/// Two of the rows are lines.
+const SHEET_TALL: u64 = TITLE + (SHEET_ROWS - 2) * LOW_ROW + 2 * THIN + 7
+
+/// Where a row begins, from the top.
+fn sheet_top(rows: Vec<(str, str)>, i: u64) -> u64 { let y = TITLE + 3; for k in 0..i { y += if rows[k].0.is_empty() { THIN } else { LOW_ROW } }; y }
+
+/// A small window like those of Mac OS 9, with a box that closes it.
+fn draw_sheet(rows: Vec<(str, str)>) -> Dots {
+    let d = Dots.new(SHEET, SHEET_TALL, BLACK)
+    d.bevel(1, 1, SHEET - 2, SHEET_TALL - 2, true)
+    // Stripes, with room for the box and the title
+    for i in 0..4u64 { for (x, w) in [(15u64, 14u64), (SHEET - 20, 16)] { d.fill(x, 4 + i * 2, w, 1, SHADE) } }
+    d.fill(4, 3, 8, 8, BLACK)
+    d.fill(5, 4, 6, 6, FACE)
+    d.fill(1, TITLE, SHEET - 2, 1, BLACK)
+    for i in 0..rows.len() {
+        if rows[i].0.is_empty() { let y = sheet_top(rows, i); d.fill(4, y + 2, SHEET - 8, 1, SHADE); d.fill(4, y + 3, SHEET - 8, 1, WHITE) }
+    }
+    d
+}
+
 /// What's under the mouse.
 @derive(Eq)
-enum Spot { Away, Fold, Part(u64), Item(u64), Panel }
+enum Spot { Away, Fold, Part(u64), Item(u64), Panel, Sheet, Shut }
 
 pub enum Act { Down, Up, Move }
 
-/// Where the strip and its menu are, in dots from the window's bottom left, and what the mouse is doing there.
-pub struct Grip { there: bool, folded: bool, low: f64, menu_x: f64, open: Option<u64>, over: Option<u64>, rows: Vec<Row>
+/// Where the strip and its menu are, in dots from the window's bottom left, and what the mouse is doing there. `sheet` is
+/// whether "Stats for Nerds" is shown, which sits on the strip.
+pub struct Grip { there: bool, sheet: bool, folded: bool, low: f64, menu_x: f64, open: Option<u64>, over: Option<u64>, rows: Vec<Row>
     /// Whether a button went down here, so that the PC mustn't hear of it going up either, and whether that opened a menu.
     held: bool, opening: bool
     /// Something changed that isn't drawn yet.
@@ -223,9 +278,21 @@ pub struct Grip { there: bool, folded: bool, low: f64, menu_x: f64, open: Option
     unit: f64
 }
 
-pub fn Grip.new() -> Grip { Grip { unit: 0.0, there: false, folded: false, low: 0.0, menu_x: 0.0, open: .None, over: .None, rows: [], held: false, opening: false, stale: true } }
+pub fn Grip.new() -> Grip { Grip { unit: 0.0, there: false, sheet: false, folded: false, low: 0.0, menu_x: 0.0, open: .None, over: .None, rows: [], held: false, opening: false, stale: true } }
+
+/// Where the sheet begins, from the bottom.
+fn Grip.sheet_low(g: Grip) -> f64 { g.low + (if g.there { TALL.to_f64() - 1.0 } else { 0.0 }) }
 
 fn Grip.spot(g: Grip, x: f64, y: f64) -> Spot {
+    let first = g.strip_spot(x, y)
+    // A menu may cover it
+    if first != .Away || !g.sheet { return first }
+    let up = y - g.sheet_low()
+    if x < 0.0 || x >= SHEET.to_f64() || up < 0.0 || up >= SHEET_TALL.to_f64() { return .Away }
+    if x < 14.0 && up >= (SHEET_TALL - TITLE).to_f64() { .Shut } else { .Sheet }
+}
+
+fn Grip.strip_spot(g: Grip, x: f64, y: f64) -> Spot {
     if !g.there || x < 0.0 || y < g.low { return .Away }
     let up = y - g.low
     if up < TALL.to_f64() {
@@ -268,13 +335,14 @@ fn Grip.touch(mut g: Grip, x: f64, y: f64, act: Act, left: bool) -> (bool, i64) 
             if !left { return (true, 0) }
             match spot {
                 .Fold => { g.shut(); return (true, FOLD) }
+                .Shut => { g.shut(); return (true, NERDS) }
                 .Part(p) => {
                     let again = g.open is .Some(o) && o == p
                     g.shut()
                     if !again { g.open = .Some(p); g.opening = true }
                     g.stale = true
                 }
-                .Away => g.shut()
+                .Away | .Sheet => g.shut()
                 _ => {}
             }
             (true, 0)
@@ -284,7 +352,7 @@ fn Grip.touch(mut g: Grip, x: f64, y: f64, act: Act, left: bool) -> (bool, i64) 
             g.held = false
             if spot is .Item(i) && left { let tag = g.rows[i].tag; g.shut(); return (true, tag) }
             // Pressed, dragged away and let go
-            if spot == .Away && g.opening { g.shut() }
+            if (spot == .Away || spot == .Sheet) && g.opening { g.shut() }
             (true, 0)
         }
     }
@@ -297,11 +365,13 @@ fn menu_left(part: u64, wide: f64) -> f64 {
     if x <= most { x } else if most > 0.0 { most } else { 0.0 }
 }
 
-pub struct Strip { on: Obj, base: Obj, menu: Obj, words: Vec<Obj>, grip: Grip, facts: Option<Facts>, wide: f64 }
+/// `labels` are the sheet's title, then a name and a value for each of its rows.
+pub struct Strip { on: Obj, base: Obj, menu: Obj, words: Vec<Obj>, sheet: Obj, labels: Vec<Obj>, grip: Grip, facts: Option<Facts>, wide: f64 }
 
 pub fn Strip.new(w: Window) -> Strip needs { App, Box, Art, Sys, std.Unsafe } {
-    let (base, menu) = (App.init(App.alloc(Box.plain())), App.init(App.alloc(Box.plain())))
-    for l in [base, menu] { Art.enlarge(l, text("nearest")) }
+    let made = [App.init(App.alloc(Box.plain())), App.init(App.alloc(Box.plain())), App.init(App.alloc(Box.plain()))]
+    let (base, menu, sheet) = (made[0], made[1], made[2])
+    for l in [base, menu, sheet] { Art.enlarge(l, text("nearest")) }
     let font: Obj = match Art.font(Box.font_class(), text("Geneva"), 12.0) { .Some(f) => f, .None => Box.digits(Box.font_class(), 12.0, 0.0) }
     let words: Vec<Obj> = []
     // As many as the longest menu has rows
@@ -313,7 +383,17 @@ pub fn Strip.new(w: Window) -> Strip needs { App, Box, Art, Sys, std.Unsafe } {
         Box.add(menu, l)
         words.push(l)
     }
-    Strip { on: w.layer, base, menu, words, grip: Grip.new(), facts: .None, wide: 0.0 }
+    let labels: Vec<Obj> = []
+    for i in 0..SHEET_ROWS * 2 + 1 {
+        let l = App.init(App.alloc(Box.words()))
+        Box.font(l, font)
+        Box.size(l, 11.0)
+        Box.ink(l, Box.cg(Box.gray(App.color_class(), if i > 0 && i % 2 == 1 { 0.3 } else { 0.0 }, 1.0)))
+        Box.align(l, text(if i == 0 { "center" } else if i % 2 == 0 { "right" } else { "left" }))
+        Box.add(sheet, l)
+        labels.push(l)
+    }
+    Strip { on: w.layer, base, menu, words, sheet, labels, grip: Grip.new(), facts: .None, wide: 0.0 }
 }
 
 /// Mac points per dot: whole pixels on every screen, so that dots stay sharp.
@@ -327,15 +407,14 @@ pub fn Grip.mouse(mut g: Grip, at: Size, act: Act, left: bool) -> (bool, i64) {
 
 /// Draw what changed. Call it often. Not `wanted` takes it off the picture.
 pub fn Strip.show(mut s: Strip, move f: Facts, wanted: bool, w: Window) needs { App, Box, Art, Cf, Input, Sys, std.Unsafe } {
-    if !wanted {
-        s.grip.stale = false
-        if s.grip.there { s.grip.shut(); s.grip.there = false; Box.remove(s.base); Box.remove(s.menu); s.facts = .None }
-        return
-    }
+    let nerds = f.choice.nerds
+    if !wanted && s.grip.there { s.grip.shut(); s.grip.there = false; Box.remove(s.base); Box.remove(s.menu); s.facts = .None }
+    if !nerds && s.grip.sheet { s.grip.sheet = false; Box.remove(s.sheet) }
+    if !wanted && !nerds { s.grip.stale = false; s.facts = .None; return }
     let whole = App.bounds(App.view(w.window))
     let dots = if App.screen(w.window) is .Some(d) { App.dots(d) } else { 2.0 }
     let same = s.facts is .Some(old) && old == f && s.grip.unit == unit_for(dots) && s.wide == whole.w
-    if same && s.grip.there && !s.grip.stale { return }
+    if same && s.grip.there == wanted && s.grip.sheet == nerds && !s.grip.stale { return }
     s.grip.unit = unit_for(dots)
     s.wide = whole.w
     let u = s.grip.unit
@@ -347,10 +426,13 @@ pub fn Strip.show(mut s: Strip, move f: Facts, wanted: bool, w: Window) needs { 
     let t = App.transaction_class()
     Box.begin(t)
     Box.at_once(t, true)
-    let strip = draw_strip(f, s.grip.folded, s.grip.open)
-    put(s.base, solid(strip), w.rgb)
-    Box.place(s.base, Rect { x: 0.0, y: 18.0, w: strip.w.to_f64() * u, h: TALL.to_f64() * u })
-    if !s.grip.there { Box.add(s.on, s.base); s.grip.there = true }
+    if wanted {
+        let strip = draw_strip(f, s.grip.folded, s.grip.open)
+        put(s.base, solid(strip), w.rgb)
+        Box.place(s.base, Rect { x: 0.0, y: 18.0, w: strip.w.to_f64() * u, h: TALL.to_f64() * u })
+        if !s.grip.there { Box.add(s.on, s.base); s.grip.there = true }
+    }
+    if nerds { s.show_sheet(f, dots, w) }
     if s.grip.open is .Some(part) {
         s.grip.rows = rows_of(part, f)
         s.grip.menu_x = menu_left(part, whole.w / u)
@@ -375,6 +457,29 @@ pub fn Strip.show(mut s: Strip, move f: Facts, wanted: bool, w: Window) needs { 
     s.facts = .Some(move f)
 }
 
+fn Strip.show_sheet(mut s: Strip, f: Facts, dots: f64, w: Window) needs { App, Box, Art, Cf, Input, Sys, std.Unsafe } {
+    let u = s.grip.unit
+    let rows = sheet_rows(f)
+    let (wide, tall) = (SHEET.to_f64() * u, SHEET_TALL.to_f64() * u)
+    Box.place(s.sheet, Rect { x: 0.0, y: s.grip.sheet_low() * u, w: wide, h: tall })
+    if !s.grip.sheet {
+        // Its picture stays the same, only the words change
+        s.grip.sheet = true
+        Box.add(s.on, s.sheet)
+        put(s.sheet, solid(draw_sheet(rows)), w.rgb)
+    }
+    Box.place(s.labels[0], Rect { x: 0.0, y: tall - (TITLE.to_f64() * u + 15.0) / 2.0, w: wide, h: 15.0 })
+    Box.words_are(s.labels[0], text(title_of(NERDS)))
+    for l in s.labels { Box.dots(l, dots) }
+    for i in 0..rows.len() {
+        let y = tall - sheet_top(rows, i).to_f64() * u - (LOW_ROW.to_f64() * u + 15.0) / 2.0
+        let (name, value) = (s.labels[i * 2 + 1], s.labels[i * 2 + 2])
+        for l in [name, value] { Box.place(l, Rect { x: 7.0 * u, y, w: wide - 14.0 * u, h: 15.0 }) }
+        Box.words_are(name, text(rows[i].0))
+        Box.words_are(value, text(rows[i].1))
+    }
+}
+
 /// The strip's colors with red first in memory, and nothing see-through.
 fn solid(d: Dots) -> Dots { Dots { w: d.w, h: d.h, px: [0xff000000 | (c & 255) << 16 | c & 0xff00 | c >> 16 for c in d.px] } }
 
@@ -394,7 +499,7 @@ fn put(l: Obj, d: Dots, space: u64) needs { Art, Cf, Input, Sys, std.Unsafe } {
 }
 
 fn test_facts() -> Facts {
-    Facts { choice: read_choice(""), live: true, about: "The PC runs 1", fps: 82, drawn: 84, sent: 84, encode: 3000, network: 4000, shining: true, can_glow: true, lit: true, game: true, pad: "", pcs: ["Gaming PC", "VM"], now: 0 }
+    Facts { choice: read_choice(""), live: true, about: "The PC runs 1", now: Figures { w: 1920, h: 1200, fps: 82, times: [400, 300, 3000, 4000, 2000, 500, 13800], speed: 123, lost: 4 }, drawn: 84, sent: 84, shining: true, can_glow: true, lit: true, game: true, pad: "", pcs: ["Gaming PC", "VM"], which: 0 }
 }
 
 fn test_grip() -> Grip {
@@ -477,4 +582,39 @@ test "every part has a picture and a menu that fits" {
     let d = draw_strip(test_facts(), false, .None)
     assert d.w == part_x(PARTS) + END + 1 && d.px.len() == d.w * TALL
     assert draw_strip(test_facts(), true, .None).w == END + 1
+}
+
+test "the numbers fit, and say nothing while there's no PC" {
+    let f = test_facts()
+    let rows = sheet_rows(f)
+    assert rows.len() == SHEET_ROWS && sheet_top(rows, SHEET_ROWS) + 4 == SHEET_TALL
+    assert rows[0].1 == "1920 × 1200" && rows[1].1 == "82 fps" && rows[7].1 == "3.0 ms" && rows[11].1 == "13.8 ms" && rows[13].1 == "12.3 Mbps" && rows[14].1 == "0.4%"
+    f.live = false
+    for (name, value) in sheet_rows(f) { assert value == (if name.is_empty() { "" } else { "–" }) }
+    let d = draw_sheet(rows)
+    assert d.w == SHEET && d.h == SHEET_TALL
+}
+
+test "the numbers sit on the strip, and their box closes them" {
+    let g = test_grip()
+    let low = 12.0 + TALL.to_f64()
+    assert g.touch(60.0, low + 50.0, .Down, true) == (false, 0)
+    g.sheet = true
+    // The PC doesn't get what's done there
+    assert g.touch(60.0, low + 50.0, .Down, true) == (true, 0) && g.touch(60.0, low + 50.0, .Up, true) == (true, 0)
+    let top = low + SHEET_TALL.to_f64() - 6.0
+    assert g.touch(7.0, top, .Down, true) == (true, NERDS) && g.touch(7.0, top, .Up, true) == (true, 0)
+    assert g.touch(200.0, low + 50.0, .Down, true) == (false, 0)
+    // Also when the strip is folded or gone
+    g.folded = true
+    assert g.spot(60.0, low + 50.0) == .Sheet
+    g.there = false
+    assert g.spot(60.0, 14.0) == .Sheet && g.spot(60.0, 11.0) == .Away
+    // An open menu is in front of it
+    let h = test_grip()
+    h.sheet = true
+    h.open = .Some(NET)
+    h.rows = rows_of(NET, test_facts())
+    h.menu_x = menu_left(NET, 1000.0)
+    assert h.spot(60.0, low + 5.0) is .Item(_) && h.touch(3.0, low + 5.0, .Down, true) == (true, 0) && h.open is .None
 }

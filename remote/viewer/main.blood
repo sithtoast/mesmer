@@ -143,15 +143,16 @@ test "a tally agrees with the full list" {
 
 /// `skipped` counts frames that a newer one replaced before they could be drawn.
 struct Stats { recent: Vec<Stage>, all: Vec<Tally>, frames: u64, titled: u64, skipped: u64
-    /// Video bytes since the last title, and the PC's packets by then: how many were due and how many came.
+    /// Video bytes since the numbers were last worked out, and the PC's packets by then: how many were due and how
+    /// many came.
     bytes: u64, due: u64, came: u64
-    /// For the control strip: pictures a second, and in the middle how long encoding and the way here took.
-    fps: u64, encode: u64, network: u64
+    /// For the control strip.
+    now: Figures
 }
 
 fn Stats.new() -> Stats {
     let names = ["capture", "convert", "encode", "network", "decode", "draw", "total", "picture held", "on display", "between frames"]
-    Stats { recent: [Stage { name: n.clone(), v: [] } for n in names], all: [Tally.new(n) for n in names], frames: 0, titled: 0, skipped: 0, bytes: 0, due: 0, came: 0, fps: 0, encode: 0, network: 0 }
+    Stats { recent: [Stage { name: n.clone(), v: [] } for n in names], all: [Tally.new(n) for n in names], frames: 0, titled: 0, skipped: 0, bytes: 0, due: 0, came: 0, now: Figures.new() }
 }
 
 fn Stats.add(mut s: Stats, i: u64, us: u64) {
@@ -159,32 +160,35 @@ fn Stats.add(mut s: Stats, i: u64, us: u64) {
     s.all[i].add(us)
 }
 
-/// How much arrives, and how much of it gets lost on the way.
-fn Stats.network(mut s: Stats, due: u64, came: u64, seconds: f64) -> str {
-    let speed = (s.bytes.to_f64() * 8.0 / seconds / 100000.0 + 0.5).to_u64()
+/// Work out the numbers of the last `seconds`. The delays stay as they were if nothing moved. `due` and `came` count
+/// the PC's packets.
+fn Stats.sum(mut s: Stats, w: u64, h: u64, due: u64, came: u64, seconds: f64) {
+    let f = s.now
+    f.w = w
+    f.h = h
+    f.fps = ((s.frames - s.titled).to_f64() / seconds + 0.5).to_u64()
+    s.titled = s.frames
+    f.speed = (s.bytes.to_f64() * 8.0 / seconds / 100000.0 + 0.5).to_u64()
     s.bytes = 0
     // A new connection counts from 0 again
     let (d, c): (u64, u64) = if due >= s.due && came >= s.came { (due - s.due, came - s.came) } else { (0, 0) }
     s.due = due
     s.came = came
-    let lost = if d > c { (d - c) * 1000 / d } else { 0 }
-    "  |  ${speed / 10}.${speed % 10} Mbps, ${lost / 10}.${lost % 10}% lost"
+    f.lost = if d > c { (d - c) * 1000 / d } else { 0 }
+    if s.recent[6].v.len() > 0 { for i in 0..7 { f.times[i] = middle(s.recent[i].v, 500) } }
+    for r in mut s.recent { r.v.clear() }
+    s.now = f
 }
 
-fn Stats.title(mut s: Stats, w: u64, h: u64, seconds: f64) -> str {
-    let r = s.recent
-    let fps = ((s.frames - s.titled).to_f64() / seconds + 0.5).to_u64()
-    s.titled = s.frames
-    s.fps = fps
-    if r[6].v.len() > 0 { s.encode = middle(r[2].v, 500); s.network = middle(r[3].v, 500) }
-    let t = "${w}x${h}, $fps fps"
-    if r[6].v.len() > 0 {
-        t.push("  |  ")
-        for i in 0..6 { t.push("${r[i].name} ${ms(middle(r[i].v, 500))}  ") }
-        t.push("|  total ${ms(middle(r[6].v, 500))} ms")
-    }
-    for r in mut s.recent { r.v.clear() }
-    t
+test "numbers add up, and delays stay while nothing moves" {
+    let s = Stats.new()
+    for i in 0..7u64 { s.add(i, 1000 + i * 100) }
+    s.frames = 60
+    s.bytes = 1000000
+    s.sum(1920, 1200, 200, 199, 0.5)
+    assert s.now.fps == 120 && s.now.speed == 160 && s.now.lost == 5 && s.now.times[6] == 1600
+    s.sum(1920, 1200, 10, 10, 0.5)
+    assert s.now.fps == 0 && s.now.speed == 0 && s.now.lost == 0 && s.now.times[6] == 1600
 }
 
 fn Stats.report(s: Stats, lost: u64, healed: u64) needs { std.sys.Stdio } {
@@ -443,6 +447,7 @@ fn watch(all: Vec<Pairing>, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
             info = remote.FrameInfo { id: 0, key: false, hdr: false, w: 0, h: 0, at: 0, capture: 0, convert: 0, encode: 0 }
             overdue = 0
             glow = remote.Glow { on: false, peak: 400 }
+            stats.now = Figures.new()
             pointer = Pointer.new()
             gather = 0
             compared = false
@@ -546,10 +551,10 @@ fn watch(all: Vec<Pairing>, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
             d.send(fd, [remote.MSG_NEED_KEY])?
         }
         if d.live && t > titled + 0.5 {
-            let network = stats.network(d.session.replay.next, d.session.arrived, t - titled)
+            stats.sum(win.w, win.h, d.session.replay.next, d.session.arrived, t - titled)
             // Switching takes the PC a moment
             let instead = if t > chosen + 3.0 && t > first_seen + 3.0 { choice.instead(win.w, win.h, pointer.from_w) } else { "" }
-            win.set_title("$instead${stats.title(win.w, win.h, t - titled)}$network")
+            win.set_title("${book.name()}$instead")
             titled = t
         }
 
@@ -559,8 +564,8 @@ fn watch(all: Vec<Pairing>, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
             // Out of the way of a game that has the mouse
             let seen = choice
             if win.captured { seen.open = false }
-            strip.show(Facts { choice: seen, live: d.live, about: about_pc(pc_version, d.live), fps: stats.fps, drawn, sent, encode: stats.encode, network: stats.network,
-                shining: d.live && info.hdr, can_glow: win.can_glow(), lit: glow.on, game, pad: gamepad.name.clone(), pcs: book.names(), now: book.now }, choice.strip, win)
+            strip.show(Facts { choice: seen, live: d.live, about: about_pc(pc_version, d.live), now: stats.now, drawn, sent,
+                shining: d.live && info.hdr, can_glow: win.can_glow(), lit: glow.on, game, pad: gamepad.name.clone(), pcs: book.names(), which: book.now }, choice.strip, win)
         }
         // Not when it only takes a moment. The PC's call is shown at once.
         if cover.shown && (if cover.waiting { t > noticed + 0.1 || d.live } else { t > turned + 1.0 && !d.live }) { cover.wait(book.name(), d.live, win) }

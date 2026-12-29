@@ -515,6 +515,7 @@ A strip like the one in Mac OS 9, with a menu for each icon (`viewer/strip.blood
 - **The picture keeps moving while a menu is open.** macOS's own menus stop our loop until they close.
 - **Measured:** the time from drawn to shown, at about 85 pictures a second, 350 or more pictures each. In a window the middle was 19.8 ms without the strip, 19.9 folded, 20.1 open and 19.9 with a menu. In full screen it was 20.0, 19.6, 19.6 and 19.9. The differences are noise.
 - **Checked with real mouse events:** clicks on the strip and the one that closes a menu never reach the PC, and those beside it do. In the VM, choosing a resolution in the strip switched the PC.
+- **Stats for Nerds (29 December 2026),** as the user asked: the numbers from the title bar are in a small window on the strip, off at first. The title bar only has the PC's name. With it, pictures from a pretend PC took 19.8 ms from drawn to shown (middle), as without it before. Not measured in full screen or in a game.
 - **Only the Mac app changed** for it, so the PC needed no update.
 
 #### HDR on AMD cards (0.7.1, 28 December 2026)
