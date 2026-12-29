@@ -1,6 +1,6 @@
 # Mesmer, a fast remote desktop in Blood: build plan
 
-Updated 24 December 2026. Milestones 1, 2 and 4 work on the real PC, over Wi-Fi, including signing in with the PIN from the Mac after a restart. Copy and paste and a resolution menu work there too. Milestone 3 is installed there and connects with the same short delay, but its new parts are only tested in the virtual machine. Fitting windows works on the real PC. The zoom is only tested in the virtual machine.
+Updated 29 December 2026. Milestones 1, 2 and 4 work on the real PC, over Wi-Fi, including signing in with the PIN from the Mac after a restart. Copy and paste and a resolution menu work there too. Milestone 3 is installed there and connects with the same short delay, but its new parts are only tested in the virtual machine. Fitting windows and switching the zoom work on the real PC.
 
 **Name:** Mesmer since 27 December 2026, before that Blood Remote. What you see has the new name. The folder in Program Files, the service `BloodRemote`, the mouse driver, `~/.blood-remote` and the app's identifier `local.blood-remote.viewer` keep the old one, so that updates find the pairing.
 
@@ -320,7 +320,7 @@ Loss recovery, automatic bitrate, smooth frame timing, 120 Hz, and relative mous
 - **Not tested:** macOS's permission question about pasting, pasting text that was held while the PC was locked, and long text from the Mac since the clipboard moved to its own program.
 
 #### Fitting windows, and the zoom (24 December 2026)
-**Works on the real PC,** where it moved 3 windows and the user saw all of them in view. Not confirmed there: the zoom, and windows going back afterwards. The user lost windows off the screen when connecting, and some were too large.
+**Works on the real PC,** where it moved 3 windows and the user saw all of them in view. Switching the zoom works there too (29 December). Not confirmed there: the own zoom coming back after leaving, because the user reconnected quickly, and windows going back afterwards. The user lost windows off the screen when connecting, and some were too large.
 
 - **What it does:** see "Windows that don't fit" in the [README](remote/README.md). A small SYSTEM program on the ordinary desktop does the work, because ordinary programs can't move an administrator's windows.
 - **Tested** with seven windows on 3600x2066, shown at 1680x1050: at the right edge, too large, of a fixed size, minimized, maximized, and one whose program hangs. All ended up in view, and all went back exactly, also after the screen part was killed.
@@ -334,12 +334,12 @@ Loss recovery, automatic bitrate, smooth frame timing, 120 Hz, and relative mous
 
 **Windows with the wrong scaling, cause not found.** On the real PC, some windows need to be minimized or maximized a few times before their scaling is right. The VM never showed it. As a best guess, the server now makes each window one pixel smaller and back, about 2 seconds after connecting and after disconnecting, so that programs lay themselves out again. Whether that helps, only the real PC can tell.
 
-**Magnifying in the viewer (29 December 2026).** Built on the Mac's side only.
+**Magnifying in the viewer (0.9.0, 29 December 2026).** Built on the Mac's side only. **Works on the real PC,** as the user confirmed.
 
 - **How:** the window's layer shows a section of the picture (`contentsRect`), so nothing is drawn or sent differently. The section sits in the picture as the mouse sits in the window. So the place under the mouse is the same with and without magnifying, and clicks need no conversion.
 - **Tested on the Mac with a still picture:** the right section shows at 2.25 and 3 times, also with black bars beside it. The mouse positions for the PC are right, and the shortcuts work. The PC sees Ctrl and Alt go down and up, because they come before the key that makes it a shortcut, but not the key itself.
 - **Fixed along the way:** letting go of Command last after one of Mesmer's own shortcuts looked like a tap of the Windows key, which opens the Start menu. Control-Option-Command-G had this too.
-- **Not tested:** a live picture, the delay while magnified, fingers on a real trackpad, scrolling with the keys held, full screen, and games.
+- **Not measured:** the delay while magnified. **Not confirmed one by one:** each gesture, scrolling with the keys held, full screen, and games.
 
 **Still open:** a fuller settings menu (bitrate, pairing, timings), and HEVC for the full 7680x2160.
 
@@ -432,7 +432,7 @@ Multiple monitors, AV1 and sharper color. Standard H.264 video softens colored t
 - **Plain 4K may be about 0.1 ms slower.** Each decoder by itself, in 14 rounds each, took 2.74 and 2.84 ms on average, while single rounds differed by 0.6 ms. angiogram doesn't ask macOS for real-time decoding, as our code did. Asking for it made no lasting difference.
 - **What's lost:** when macOS can't decode a frame, the message no longer has macOS's number for why.
 
-**Pictures on the clipboard. Built and tested in the VM on 26 December 2026. Not yet tried on the real PC.**
+**Pictures on the clipboard. Built and tested in the VM on 26 December 2026. Pasting works on the real PC, as the user confirmed on 29 December.**
 
 - **How it works:** a picture travels as a PNG over the same path as copied files, with a mark. The PC gets it when a program asks for it, the Mac right away. Windows' and macOS's own imaging libraries convert it, called from Blood.
 - **Checked pixel by pixel, both ways:** no difference, also with see-through parts on white and at 5120x1440. Pictures in the Mac screen's colors are converted to ordinary ones: 9 of 10 values are within 2 of 255 of what macOS makes of them.
@@ -522,7 +522,7 @@ A strip like the one in Mac OS 9, with a menu for each icon (`viewer/strip.blood
 - **The picture keeps moving while a menu is open.** macOS's own menus stop our loop until they close.
 - **Measured:** the time from drawn to shown, at about 85 pictures a second, 350 or more pictures each. In a window the middle was 19.8 ms without the strip, 19.9 folded, 20.1 open and 19.9 with a menu. In full screen it was 20.0, 19.6, 19.6 and 19.9. The differences are noise.
 - **Checked with real mouse events:** clicks on the strip and the one that closes a menu never reach the PC, and those beside it do. In the VM, choosing a resolution in the strip switched the PC.
-- **Stats for Nerds (29 December 2026),** as the user asked: the numbers from the title bar are in a small window on the strip, off at first. The title bar only has the PC's name. With it, pictures from a pretend PC took 19.8 ms from drawn to shown (middle), as without it before. Not measured in full screen or in a game.
+- **Stats for Nerds (0.9.0, 29 December 2026),** as the user asked: the numbers from the title bar are in a small window on the strip, off at first. The title bar only has the PC's name. With it, pictures from a pretend PC took 19.8 ms from drawn to shown (middle), as without it before. Not measured in full screen or in a game. The user confirmed that it works on the real PC.
 - **Only the Mac app changed** for it, so the PC needed no update.
 
 #### HDR on AMD cards (0.7.1, 28 December 2026)
@@ -545,7 +545,7 @@ Built on 28 December 2026. Only the Mac app changed.
 - **One list, one Touch ID.** `pcs` holds a key pair and a name for each PC, locked by one key in the Secure Enclave. A new key locks it each time it changes, so adding a PC needs no further Touch ID. The older file `paired` is read if there's no list yet, and is only deleted when you forget a PC.
 - **PCs can't mix.** Each has its own secret on the Mac. Only the chosen PC's call fits the keys in use, and the others go on calling without an answer.
 - **One window for all of it.** Pairing, naming, forgetting and the list itself are pages of one ordinary window. Its buttons report like menu items, so the picture goes on and the PC you see stays connected. At first these were macOS's alerts, kept open without `runModal`. That call also lays an alert out, so the pairing one came up empty and cut off on the user's Mac. Alerts can't be photographed, which is why the tests missed it. The window can.
-- **A phone waits for the call,** as the user asked (29 December 2026). After a second without a call, the window shows a red phone with the icon's spiral in its dial, turning. When the PC calls, the receiver rattles until the first picture is there, usually well under half a second. The picture isn't held back for it. The pairing page has a small one. macOS moves them by itself, and they keep still if macOS is set to reduce motion (that setting wasn't tried).
+- **A phone waits for the call,** as the user asked (0.9.0, 29 December 2026). After a second without a call, the window shows a red phone with the icon's spiral in its dial, turning. When the PC calls, the receiver rattles until the first picture is there, usually well under half a second. The picture isn't held back for it. The pairing page has a small one. macOS moves them by itself, and they keep still if macOS is set to reduce motion (that setting wasn't tried).
 - **Tested** with the VM and a pretend PC in it: 15 switches took 0.1 to 0.7 seconds, and both PCs got input every time. Also taking over a pairing made by the old version, a first start, cancelling, renaming, forgetting, and waiting for a PC that's off.
 - **Not tested:** two real PCs with somebody signed in, and Touch ID on a list with more than one PC. The test key asks for no fingerprint, and everything else about it is the same.
 
