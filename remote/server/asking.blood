@@ -1,0 +1,137 @@
+/// Tells whether Windows is asking for the Hello PIN right now. It uses what Windows offers to screen readers, and
+/// only ever looks: nothing here presses a key, and what a box contains is never read.
+///
+/// It has to run in a program of its own that starts on the sign-in desktop. Windows ties the part for screen readers
+/// to one desktop, and the screen part moves between them.
+namespace server
+
+pub extern service Reader {
+    fn free_text(s: u64) = "SysFreeString";
+    fn open(access: u32, inherit: i32, id: u32) -> u64 = "OpenProcess";
+    fn path(process: u64, flags: u32, @ptr mut to: [u16], mut n: u32) -> i32 = "QueryFullProcessImageNameW";
+}
+
+/// What has the keyboard: the desktop, the program and the control. `kind` is Windows' number for the sort of
+/// control, `id` the programmer's name for it, `name` the one that is read out.
+@derive(Eq)
+pub struct Focus { desk: str, exe: str, kind: u32, id: str, class: str, name: str, secret: bool, enabled: bool, hidden: bool, keys: bool }
+
+const NOWHERE: Focus = Focus { desk: "", exe: "", kind: 0, id: "", class: "", name: "", secret: false, enabled: false, hidden: true, keys: false }
+
+/// 50004: a box to type in.
+const EDIT: u32 = 50004
+
+/// The box for the Hello PIN is the sixth field of its page. The password's is the third.
+const PIN_FIELD: str = "PasswordField_5"
+
+/// Whether it's the PIN box on Windows' own sign-in page, ready to type in. Everything has to be as expected, so that
+/// a changed Windows leads to "no". `windows` is the folder that Windows is in.
+pub fn Focus.is_pin(f: Focus, windows: str) -> bool {
+    f.desk == "Winlogon" && same_file(f.exe, "$windows\\System32\\LogonUI.exe")
+        && f.kind == EDIT && f.class == "PasswordBox" && f.id == PIN_FIELD && says_pin(f.name)
+        && f.secret && f.enabled && !f.hidden && f.keys
+}
+
+/// Windows doesn't tell capitals apart in paths.
+fn same_file(a: str, b: str) -> bool { std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
+
+/// "PIN" is "PIN" in most languages, sometimes with more words around it.
+fn says_pin(name: str) -> bool {
+    for w in name.split(" ") { if w == "PIN" { return true } }
+    false
+}
+
+test "only the PIN box of the sign-in page counts" {
+    let w = r"C:\Windows"
+    let pin = Focus { desk: "Winlogon", exe: r"C:\WINDOWS\system32\LogonUI.exe", kind: 50004, id: "PasswordField_5", class: "PasswordBox", name: "PIN", secret: true, enabled: true, hidden: false, keys: true }
+    assert pin.is_pin(w)
+    assert (Focus { name: "Code PIN", ..pin.clone() }).is_pin(w)
+    // The password's box, the button for choosing the PIN, and the clock before it
+    assert !(Focus { id: "PasswordField_2", name: "Password", ..pin.clone() }).is_pin(w)
+    assert !(Focus { id: "PasswordField_2", ..pin.clone() }).is_pin(w)
+    assert !(Focus { name: "Password", ..pin.clone() }).is_pin(w)
+    assert !(Focus { kind: 50000, class: "Button", id: "SignInOptionsItem_{D6886603-9D2F-4EB2-B667-1971041FA96B}", secret: false, ..pin.clone() }).is_pin(w)
+    assert !(Focus { kind: 50032, class: "LogonUI Logon Window", id: "", name: "Windows sign-in", secret: false, ..pin.clone() }).is_pin(w)
+    // The same box in another program, on the ordinary desktop, or not ready
+    assert !(Focus { exe: r"C:\Windows\System32\consent.exe", ..pin.clone() }).is_pin(w)
+    assert !(Focus { exe: r"C:\Users\x\Windows\System32\LogonUI.exe", ..pin.clone() }).is_pin(w)
+    assert !(Focus { exe: "", ..pin.clone() }).is_pin(w)
+    assert !(Focus { desk: "Default", ..pin.clone() }).is_pin(w)
+    assert !(Focus { secret: false, ..pin.clone() }).is_pin(w)
+    assert !(Focus { enabled: false, ..pin.clone() }).is_pin(w)
+    assert !(Focus { hidden: true, ..pin.clone() }).is_pin(w)
+    assert !(Focus { keys: false, ..pin.clone() }).is_pin(w)
+    assert !NOWHERE.is_pin(w)
+}
+
+test "PIN has to be a word of its own" { assert says_pin("PIN") && says_pin("PIN eingeben") && !says_pin("PINK") && !says_pin("") && !says_pin("pin") }
+
+/// Start asking Windows. IUIAutomation.
+fn open_reader() -> u64 needs { Media, Com } fails { WinError } {
+    hr(Media.com_start(0, 0), "start COM")?
+    let ui: u64 = 0
+    hr(Media.create(guid(0xff48dba4u32, 0x60efu16, 0x4201u16, 0xaa8754103eef594eu64), 0, 1, guid(0x30cbe57du32, 0xd9d0u16, 0x452au16, 0xab137ac5ac4825eeu64), mut ui), "ask what has the keyboard")?
+    ui
+}
+
+/// Function `i` of a control, which gives a number or yes and no.
+fn number_of(e: u64, i: u64) -> u32 needs { Com, std.Unsafe } {
+    let v: u64 = 0
+    if Com.get0(slot(e, i), e, mut v) < 0 { 0 } else { (v & 0xFFFFFFFF).to_u32() }
+}
+
+/// Function `i` of a control, which gives a text.
+fn words_of(e: u64, i: u64) -> str needs { Com, Reader, std.Unsafe } {
+    let p: u64 = 0
+    if Com.get0(slot(e, i), e, mut p) < 0 || p == 0 { return "" }
+    let s = text_at(p, 200)
+    Reader.free_text(p)
+    s
+}
+
+fn exe_of(id: u32) -> str needs { Sys, Reader } {
+    // 0x1000: only the basics
+    let h = Reader.open(0x1000, 0, id)
+    if h == 0 { return "" }
+    defer { let _ = Sys.close(h) }
+    let buf: Vec<u16> = Vec.filled(600, 0u16)
+    let n: u32 = 600
+    if Reader.path(h, 0, mut buf, mut n) == 0 { return "" }
+    std.utf16.utf16_to_utf8_lossy(buf.view_of()[0..n.to_u64()])
+}
+
+/// What has the keyboard now.
+fn look_at_focus(ui: u64) -> Focus needs { Sys, Com, Reader, std.Unsafe } {
+    let (d, desk) = input_desktop()
+    if d != 0 { let _ = Sys.close_desktop(d) }
+    let e: u64 = 0
+    if Com.get0(slot(ui, 8), ui, mut e) < 0 || e == 0 { return Focus { desk, ..NOWHERE.clone() } }
+    defer drop(e)
+    Focus {
+        desk, exe: exe_of(number_of(e, 20)), kind: number_of(e, 21), id: words_of(e, 29), class: words_of(e, 30), name: words_of(e, 23),
+        secret: number_of(e, 35) != 0, enabled: number_of(e, 28) != 0, hidden: number_of(e, 38) != 0, keys: number_of(e, 26) != 0,
+    }
+}
+
+/// `server asking SECONDS`, for testing: say what has the keyboard each time that changes.
+pub fn watch_asking(seconds: u64) needs { std.sys.Stdio, Sys, Media, Com, Reader, std.Unsafe } fails { WinError } {
+    let ui = open_reader()?
+    defer drop(ui)
+    let buf: Vec<u16> = Vec.filled(300, 0u16)
+    let n = Sys.windows_folder(mut buf, 300).to_u64()
+    let windows = std.utf16.utf16_to_utf8_lossy(buf.view_of()[0..std.num.min(n, 299)])
+    let (start, last) = (now(), NOWHERE)
+    let (looks, longest): (u64, u64) = (0, 0)
+    while now() < start + seconds * 1000000 {
+        let t = now()
+        let f = look_at_focus(ui)
+        looks += 1
+        if looks > 1 { longest = std.num.max(longest, now() - t) }
+        if f != last {
+            say("${(t - start) / 1000} ms  ${if f.is_pin(windows) { "PIN  " } else { "no   " }} desk=${f.desk} exe=${f.exe} kind=${f.kind} id=${f.id} class=${f.class} name=${f.name} secret=${f.secret} enabled=${f.enabled} hidden=${f.hidden} keys=${f.keys}")
+            last = f
+        }
+        Sys.sleep(20)
+    }
+    say("$looks looks, the longest took ${longest / 1000} ms")
+}

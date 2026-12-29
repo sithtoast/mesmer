@@ -500,9 +500,18 @@ Multiple monitors, AV1 and sharper color. Standard H.264 video softens colored t
 **Unlock with Touch ID (optional, off by default).** The Mac keeps your Hello PIN in its Keychain and sends it after you approve with Touch ID. Without it, you type the PIN on the PC's lock screen as usual.
 
 - Turning it on explains the catch: this Mac could then unlock the PC by itself.
-- The PIN is sent only when the PC is locked, the sign-in page is showing, and the PIN box is confirmed as selected. We still need a reliable way to confirm that last part. Without one, this doesn't ship.
+- The PIN is sent only when the PC is locked, the sign-in page is showing, and the PIN box is confirmed as selected. There is a way to confirm that last part, see below. Without one, this wouldn't ship.
 - One attempt per approval. If Windows rejects the PIN, it is not sent again until you re-enter it.
 - Turning it off, or unpairing the PC, deletes the saved PIN. The PC never stores it.
+
+**Finding the PIN box: works on the VM's lock screen (29 December 2026).** `server/asking.blood` only looks. It presses nothing, and never reads what a box contains. No PIN has been stored, sent or typed yet.
+
+- **How it knows:** Windows tells screen readers what has the keyboard. The PIN box is a password field named "PIN", number 5 on its page, in `System32\LogonUI.exe`, on the protected sign-in desktop. All of that has to match, or the answer is no. A Windows that changes any of it turns the feature off rather than fooling it.
+- **Checked, all answers right:** the clock before the sign-in page, the PIN box, the password box (number 2, "Password"), the buttons for choosing between them, the sign-in options link, the language, accessibility and power buttons, the open power menu, and the clock coming back by itself after half a minute.
+- **Speed:** a look normally takes a few milliseconds, 73 at worst, so the box can be checked again before every digit.
+- **It needs a program of its own,** started on the sign-in desktop. Started on the ordinary one, it never sees the box.
+- **The box may already hold something,** such as a space pressed to wake the screen. Whether it does can't be read, so it has to be emptied before the PIN is typed.
+- **Not checked yet:** a PIN that Windows rejects, an admin prompt on the protected desktop, the page after a restart, several accounts, Windows in another language, and the real PC.
 
 #### HDR (28 December 2026)
 
