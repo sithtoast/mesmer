@@ -406,7 +406,7 @@ Checked with [experiment D](experiments/d_rdp/README.md), which goes as far as t
 ### 6. Extras
 Multiple monitors, AV1 and sharper color. Standard H.264 video softens colored text, which matters more for desktop work than for games.
 
-**Decoding with angiogram. Built and measured on the Mac on 28 December 2026. Not yet tried with the real PC.**
+**Decoding with angiogram. Built and measured on the Mac on 28 December 2026. Works with the real PC since the same day.**
 
 [angiogram](https://github.com/sithtoast/angiogram) 0.3.1 replaces our own calls to VideoToolbox. It hands over the same pictures without copying them, in plain color and in HDR.
 
