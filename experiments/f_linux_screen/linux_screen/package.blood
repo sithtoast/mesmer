@@ -1,0 +1,18 @@
+/// Can Mesmer see a Linux screen, and hand it to the graphics card's video part? See the README.
+Package {
+    name: "linux_screen"
+    entry: "linux_screen.main"
+    ffi: Ffi {
+        symbols: [
+            "calloc", "free", "open", "close", "lseek",
+            "drmDropMaster", "drmSetClientCap", "drmGetRenderDeviceNameFromFd", "drmGetVersion", "drmFreeVersion", "drmPrimeHandleToFD", "drmCloseBufferHandle",
+            "drmModeGetPlaneResources", "drmModeFreePlaneResources", "drmModeGetPlane", "drmModeFreePlane", "drmModeGetFB2", "drmModeFreeFB2",
+            "drmModeGetCrtc", "drmModeFreeCrtc", "drmModeObjectGetProperties", "drmModeFreeObjectProperties", "drmModeGetProperty", "drmModeFreeProperty",
+            "vaGetDisplayDRM", "vaInitialize", "vaTerminate", "vaErrorStr", "vaQueryVendorString", "vaMaxNumProfiles", "vaMaxNumEntrypoints",
+            "vaQueryConfigProfiles", "vaQueryConfigEntrypoints", "vaGetConfigAttributes", "vaCreateConfig", "vaCreateContext", "vaCreateSurfaces",
+            "vaDestroySurfaces", "vaCreateBuffer", "vaDestroyBuffer", "vaMapBuffer", "vaUnmapBuffer", "vaBeginPicture", "vaRenderPicture", "vaEndPicture",
+            "vaSyncSurface", "vaCreateImage", "vaGetImage", "vaDestroyImage",
+        ]
+        linux: Link { libs: ["drm", "va", "va-drm"] }
+    }
+}

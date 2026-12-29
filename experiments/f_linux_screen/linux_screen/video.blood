@@ -1,0 +1,174 @@
+/// The card's video part: what it can encode, and whether it takes the screen's picture as it is.
+namespace linux_screen
+
+fn profile_name(n: i32) -> str {
+    match n {
+        6 => "H.264 Main", 7 => "H.264 High", 13 => "H.264 Baseline", 36 => "H.264 High 10", 17 => "HEVC Main", 18 => "HEVC Main 10", 19 => "VP9", 21 => "VP9 10-bit", 32 => "AV1 Main", 12 => "JPEG", -1 => "converting"
+        _ => "profile $n"
+    }
+}
+
+/// Say what can be encoded.
+pub fn list_encoders(d: u64) needs { Va, std.sys.Stdio, std.Unsafe } fails { Trouble } {
+    let all: Vec<i32> = Vec.filled(Va.most_profiles(d).to_u64() + 1, 0i32)
+    let n: i32 = 0
+    ok(Va.profiles(d, mut all, mut n), "list the kinds of video")?
+    let found: u64 = 0
+    let converts = false
+    for i in 0..n.to_u64() {
+        let uses: Vec<i32> = Vec.filled(Va.most_uses(d).to_u64() + 1, 0i32)
+        let many: i32 = 0
+        if Va.uses(d, all[i], mut uses, mut many) != 0 { continue }
+        for k in 0..many.to_u64() {
+            if uses[k] == 10 { converts = true }
+            if uses[k] != 6 && uses[k] != 8 { continue }
+            found += 1
+            // Formats, ways to keep a bitrate, headers of our own, pictures to refer to, and the largest size
+            let ask: Vec<u32> = Vec.filled(18, 0u32)
+            let kinds: [u32; 9] = [0, 5, 10, 13, 18, 19, 52, 53, 54]
+            for j in 0..9u64 { ask[j * 2] = kinds[j] }
+            let _ = Va.limits(d, all[i], uses[k], mut ask, 9)
+            say("  ${profile_name(all[i])}${if uses[k] == 8 { " (low power)" } else { "" }}: up to ${ask[9]} x ${ask[11]}; formats ${hex32(ask[1])}, bitrate ${hex32(ask[3])}, headers ${hex32(ask[5])}, refers to ${hex32(ask[7])}")
+            if all[i] == 32 { say("    AV1: ${hex32(ask[13])} ${hex32(ask[15])} ${hex32(ask[17])}") }
+        }
+    }
+    if found == 0 { say("  nothing") }
+    say("Converting pictures: ${if converts { "yes" } else { "no" }}")
+}
+
+fn hex32(n: u32) -> str { hex(n.to_u64())[8..16].clone() }
+
+/// VA-API's names for the kernel's formats, and which kind of memory they go in.
+fn video_format(f: u32) -> Option<(u32, u32)> {
+    let name = letters(f)
+    match name {
+        "XR24" => .Some((0x58524742, 0x20000)), "AR24" => .Some((0x41524742, 0x20000)), "XB24" => .Some((0x58424752, 0x20000)), "AB24" => .Some((0x41424752, 0x20000))
+        "XR30" => .Some((0x30335258, 0x200000)), "AR30" => .Some((0x30335241, 0x200000)), "XB30" => .Some((0x30334258, 0x200000)), "AB30" => .Some((0x30334241, 0x200000))
+        _ => .None
+    }
+}
+
+/// Hand a picture to the video part without copying it.
+pub fn bring_in(d: u64, s: Shot) -> u32 needs { C, Va, std.Unsafe } fails { Trouble } {
+    let (format, kind) = video_format(s.format) ?? fail Trouble { step: "hand over the picture", why: "its format ${letters(s.format)} isn't known here" }
+    let about = C.calloc(1, 312)
+    defer C.free(about)
+    put_small(about, 0, format)
+    put_small(about, 4, s.w)
+    put_small(about, 8, s.h)
+    put_small(about, 12, s.files.len().to_u32())
+    for i in 0..s.files.len() {
+        put_small(about, 16 + i * 16, s.files[i].to_u32())
+        put_small(about, 20 + i * 16, std.num.min(s.sizes[i], 0xffffffff).to_u32())
+        put_big(about, 24 + i * 16, s.modifier)
+    }
+    put_small(about, 80, 1)
+    put_small(about, 84, s.format)
+    put_small(about, 88, s.layers.to_u32())
+    for i in 0..s.layers { put_small(about, 92 + i * 4, s.file[i]); put_small(about, 108 + i * 4, s.at[i]); put_small(about, 124 + i * 4, s.row[i]) }
+    // Two facts of 24 bytes: the kind of memory, and where the description is
+    let facts = C.calloc(2, 24)
+    defer C.free(facts)
+    for (i, what, sort, value) in [(0u64, 6u32, 1u32, 0x40000000u64), (24, 7, 3, about)] {
+        put_small(facts, i, what)
+        put_small(facts, i + 4, 2)
+        put_small(facts, i + 8, sort)
+        put_big(facts, i + 16, value)
+    }
+    let out: u32 = 0
+    ok(Va.surface(d, kind, s.w, s.h, mut out, 1, facts, 2), "hand over the picture")?
+    out
+}
+
+/// Turns pictures into the kind that encoders take, on the card.
+pub struct Converter { d: u64, context: u32, to: u32, w: u32, h: u32 }
+
+pub fn new_converter(d: u64, w: u32, h: u32) -> Converter needs { Va, std.Unsafe } fails { Trouble } {
+    let config: u32 = 0
+    ok(Va.config(d, -1, 10, 0, 0, mut config), "prepare converting")?
+    let to: u32 = 0
+    ok(Va.surface(d, 1, w, h, mut to, 1, 0, 0), "make room for the result")?
+    let context: u32 = 0
+    ok(Va.context(d, config, w.to_i32(), h.to_i32(), 0, [to], 1, mut context), "start converting")?
+    Converter { d, context, to, w, h }
+}
+
+pub fn Converter.turn(c: Converter, from: u32) needs { C, Va, std.Unsafe } fails { Trouble } {
+    let job = C.calloc(1, 224)
+    defer C.free(job)
+    put_small(job, 0, from)
+    // HD's colors in the result
+    put_small(job, 36, 2)
+    let b: u32 = 0
+    ok(Va.buffer(c.d, c.context, 41, 224, 1, job, mut b), "describe the job")?
+    let went: Option<(str, str)> = try {
+        ok(Va.begin(c.d, c.context, c.to), "begin converting")?
+        let drawn = Va.draw(c.d, c.context, mut b, 1)
+        // Always ended, or the next one can't begin
+        let ended = Va.end(c.d, c.context)
+        ok(drawn, "convert the picture")?
+        ok(ended, "finish converting")?
+        ok(Va.wait(c.d, c.to), "wait for the result")?
+        .None
+    } catch { Trouble { step, why } => .Some((step, why)) }
+    let _ = Va.free_buffer(c.d, b)
+    if went is .Some((step, why)) { fail Trouble { step, why } }
+}
+
+/// Save the result as a picture that every program can open, with at most 1920 dots a row.
+pub fn Converter.save(c: Converter, path: str) needs { C, Va, std.sys.Fs, std.Unsafe } fails { Trouble, std.sys.IoError } {
+    let image = C.calloc(1, 120)
+    defer C.free(image)
+    let format = C.calloc(1, 48)
+    defer C.free(format)
+    put_small(format, 0, 0x3231564e)
+    put_small(format, 4, 1)
+    put_small(format, 8, 12)
+    ok(Va.image(c.d, format, c.w.to_i32(), c.h.to_i32(), image), "make room for the picture")?
+    let id = small(image, 0)
+    defer { let _ = Va.free_image(c.d, id) }
+    ok(Va.copy_out(c.d, c.to, 0, 0, c.w, c.h, id), "copy the picture out")?
+    let b = small(image, 52)
+    let at: u64 = 0
+    ok(Va.map(c.d, b, mut at), "read the picture")?
+    let step = (c.w.to_u64() + 1919) / 1920
+    let (w, h) = (c.w.to_u64() / step, c.h.to_u64() / step)
+    let row = (w * 3 + 3) / 4 * 4
+    let out = std.bytes.Bytes.with_capacity(54 + row * h)
+    out.push_bytes([66, 77])
+    for n in [(54 + row * h).to_u32(), 0, 54, 40, w.to_u32(), h.to_u32()] { out.push_u32_le(n) }
+    out.push_bytes([1, 0, 24, 0])
+    for _ in 0..6u64 { out.push_u32_le(0) }
+    let p = std.ffi.Ptr.from_raw<u8>(at)
+    let (y0, c0) = (small(image, 80).to_u64(), small(image, 84).to_u64())
+    let (yr, cr) = (small(image, 68).to_u64(), small(image, 72).to_u64())
+    for j in 0..h {
+        // This kind of file begins with the lowest row
+        let sy = (h - 1 - j) * step
+        for i in 0..w {
+            let sx = i * step
+            let q = c0 + sy / 2 * cr + sx / 2 * 2
+            let (r, g, bl) = colors(p.read_at(y0 + sy * yr + sx), p.read_at(q), p.read_at(q + 1))
+            out.push_bytes([bl, g, r])
+        }
+        for _ in 0..row - w * 3 { out.push_byte(0) }
+    }
+    let _ = Va.unmap(c.d, b)
+    std.sys.Fs.write(path, out.into_vec())?
+}
+
+/// From HD video's numbers to red, green and blue.
+fn colors(y: u8, u: u8, v: u8) -> (u8, u8, u8) {
+    let (l, cb, cr) = ((y.to_i64() - 16) * 1192, u.to_i64() - 128, v.to_i64() - 128)
+    (fit(l + 1836 * cr), fit(l - 218 * cb - 546 * cr), fit(l + 2163 * cb))
+}
+
+fn fit(n: i64) -> u8 { let v = n / 1024; if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() } }
+
+test "black, white and red come out right" {
+    assert colors(16, 128, 128) == (0, 0, 0)
+    let (r, g, b) = colors(235, 128, 128)
+    assert r > 252 && r == g && g == b
+    let (r2, g2, b2) = colors(63, 102, 240)
+    assert r2 > 250 && g2 < 4 && b2 < 4
+}

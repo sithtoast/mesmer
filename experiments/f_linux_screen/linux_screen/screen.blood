@@ -1,0 +1,106 @@
+/// Finding the screen and taking its picture from the graphics card, without copying it.
+namespace linux_screen
+
+/// A part of the screen that the card puts together: 1 is the picture itself, 0 lies over it, 2 is the pointer.
+@derive(Copy)
+pub struct Plane { id: u32, crtc: u32, picture: u32, x: i32, y: i32, kind: u64 }
+
+pub fn planes(card: i32) -> Vec<Plane> needs { Drm, std.Unsafe } {
+    let out: Vec<Plane> = []
+    let all = Drm.planes(card)
+    if all == 0 { return out }
+    let ids = big(all, 8)
+    for i in 0..small(all, 0).to_u64() {
+        let p = Drm.plane(card, small(ids, i * 4))
+        if p == 0 { continue }
+        let id = small(p, 16)
+        if small(p, 20) != 0 && small(p, 24) != 0 { out.push(Plane { id, crtc: small(p, 20), picture: small(p, 24), x: std.ffi.Ptr.from_raw<i32>(p + 28).read(), y: std.ffi.Ptr.from_raw<i32>(p + 32).read(), kind: fact(card, id, 0xeeeeeeee, "type") ?? 9 }) }
+        Drm.free_plane(p)
+    }
+    Drm.free_planes(all)
+    out
+}
+
+/// Which picture a plane shows now. 0 if none.
+pub fn picture_of(card: i32, plane: u32) -> u32 needs { Drm, std.Unsafe } {
+    let p = Drm.plane(card, plane)
+    if p == 0 { return 0 }
+    let n = small(p, 24)
+    Drm.free_plane(p)
+    n
+}
+
+/// A property by its name.
+fn fact(card: i32, id: u32, kind: u32, name: str) -> Option<u64> needs { Drm, std.Unsafe } {
+    let all = Drm.facts(card, id, kind)
+    if all == 0 { return .None }
+    let found: Option<u64> = .None
+    for i in 0..small(all, 0).to_u64() {
+        let f = Drm.fact(card, small(big(all, 8), i * 4))
+        if f == 0 { continue }
+        if words_at(f + 8) == name { found = .Some(big(big(all, 16), i * 8)) }
+        Drm.free_fact(f)
+    }
+    Drm.free_facts(all)
+    found
+}
+
+/// A picture in the card's memory. Up to four layers can share a piece of memory: `file` says in which one each is.
+/// AMD's cards have a second and third one that say how the first is compressed.
+pub struct Shot { w: u32, h: u32, format: u32, modifier: u64, layers: u64, at: [u32; 4], row: [u32; 4], file: [u32; 4], files: Vec<i32>, sizes: Vec<u64> }
+
+/// Get at a picture. It needs the right to administer the system. The files have to be closed.
+pub fn take(card: i32, picture: u32) -> Shot needs { C, Drm, std.Unsafe } fails { Trouble } {
+    let p = Drm.picture(card, picture)
+    if p == 0 { fail Trouble { step: "look at the picture", why: "the kernel refused (picture $picture)" } }
+    let s = Shot { w: small(p, 4), h: small(p, 8), format: small(p, 12), modifier: big(p, 16), layers: 0, at: [0; 4], row: [0; 4], file: [0; 4], files: [], sizes: [] }
+    if small(p, 24) & 2 == 0 { s.modifier = NO_MODIFIER }
+    let handles: Vec<u32> = []
+    let wrong: Option<str> = .None
+    for i in 0..4u64 {
+        let h = small(p, 28 + i * 4)
+        if h == 0 { break }
+        s.row[i] = small(p, 44 + i * 4)
+        s.at[i] = small(p, 60 + i * 4)
+        s.layers = i + 1
+        let known: Option<u64> = .None
+        for k in 0..handles.len() { if handles[k] == h { known = .Some(k) } }
+        if known is .Some(k) { s.file[i] = k.to_u32(); continue }
+        let fd: i32 = -1
+        if Drm.share(card, h, 0x80000, mut fd) != 0 { wrong = .Some("no file for layer $i") }
+        s.file[i] = handles.len().to_u32()
+        handles.push(h)
+        if fd >= 0 { s.files.push(fd); s.sizes.push(C.seek(fd, 0, 2).to_u64()) }
+    }
+    // The files keep the memory, so these can go
+    for h in handles { let _ = Drm.close_handle(card, h) }
+    Drm.free_picture(p)
+    if wrong is .Some(why) { s.close(); fail Trouble { step: "share the picture", why } }
+    if s.layers == 0 { fail Trouble { step: "look at the picture", why: "the kernel hides its memory. This has to run with sudo" } }
+    s
+}
+
+pub fn Shot.close(mut s: Shot) needs { C } { for f in s.files { let _ = C.close(f) }; s.files = [] }
+
+/// The kernel didn't say how the dots are arranged.
+pub const NO_MODIFIER: u64 = 0x00ffffffffffffffu64
+
+pub fn arrangement(m: u64) -> str {
+    if m == NO_MODIFIER { return "not told" }
+    if m == 0 { return "row by row" }
+    let maker = m >> 56
+    let who = if maker == 2 { "AMD" } else if maker == 1 { "Intel" } else if maker == 3 { "NVIDIA" } else { "maker $maker" }
+    let packed = if maker == 2 { if (m >> 13) & 1 != 0 { ", compressed" } else { ", not compressed" } } else { "" }
+    "$who's own (${hex(m)}$packed)"
+}
+
+pub fn hex(n: u64) -> str {
+    let b: Vec<u8> = []
+    for i in 0..16u32 { let d = ((n >> (60 - i * 4)) & 15).to_u8(); b.push(if d < 10 { 48 + d } else { 87 + d }) }
+    std.text.from_utf8_lossy(b)
+}
+
+test "the arrangement's maker is in the highest bits" {
+    assert hex(0x0200000018601b04u64) == "0200000018601b04"
+    assert arrangement(0) == "row by row" && arrangement(0x0200000000002000u64) == "AMD's own (0200000000002000, compressed)" && arrangement(0x0200000000000000u64) == "AMD's own (0200000000000000, not compressed)"
+}

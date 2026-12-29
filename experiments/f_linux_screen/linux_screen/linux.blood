@@ -1,0 +1,94 @@
+/// What this calls: the kernel's graphics part (DRM) and Linux's interface for video (VA-API). What they hand back crosses
+/// as an address, and the places in it are for 64-bit processors.
+namespace linux_screen
+
+pub extern service C {
+    fn calloc(n: u64, size: u64) -> u64 = "calloc";
+    fn free(p: u64) = "free";
+    fn open(@ptr path: [u8], flags: i32) -> i32 = "open";
+    fn close(fd: i32) -> i32 = "close";
+    fn seek(fd: i32, to: i64, from: i32) -> i64 = "lseek";
+}
+
+pub extern service Drm {
+    fn drop_master(fd: i32) -> i32 = "drmDropMaster";
+    fn ask_for(fd: i32, what: u64, value: u64) -> i32 = "drmSetClientCap";
+    fn render_name(fd: i32) -> u64 = "drmGetRenderDeviceNameFromFd";
+    fn version(fd: i32) -> u64 = "drmGetVersion";
+    fn free_version(p: u64) = "drmFreeVersion";
+    fn share(fd: i32, handle: u32, flags: u32, mut out: i32) -> i32 = "drmPrimeHandleToFD";
+    fn close_handle(fd: i32, handle: u32) -> i32 = "drmCloseBufferHandle";
+    fn planes(fd: i32) -> u64 = "drmModeGetPlaneResources";
+    fn free_planes(p: u64) = "drmModeFreePlaneResources";
+    fn plane(fd: i32, id: u32) -> u64 = "drmModeGetPlane";
+    fn free_plane(p: u64) = "drmModeFreePlane";
+    fn picture(fd: i32, id: u32) -> u64 = "drmModeGetFB2";
+    fn free_picture(p: u64) = "drmModeFreeFB2";
+    fn screen(fd: i32, id: u32) -> u64 = "drmModeGetCrtc";
+    fn free_screen(p: u64) = "drmModeFreeCrtc";
+    fn facts(fd: i32, id: u32, kind: u32) -> u64 = "drmModeObjectGetProperties";
+    fn free_facts(p: u64) = "drmModeFreeObjectProperties";
+    fn fact(fd: i32, id: u32) -> u64 = "drmModeGetProperty";
+    fn free_fact(p: u64) = "drmModeFreeProperty";
+}
+
+pub extern service Va {
+    fn display(fd: i32) -> u64 = "vaGetDisplayDRM";
+    fn start(d: u64, mut major: i32, mut minor: i32) -> i32 = "vaInitialize";
+    fn stop(d: u64) -> i32 = "vaTerminate";
+    fn error(code: i32) -> u64 = "vaErrorStr";
+    fn maker(d: u64) -> u64 = "vaQueryVendorString";
+    fn most_profiles(d: u64) -> i32 = "vaMaxNumProfiles";
+    fn most_uses(d: u64) -> i32 = "vaMaxNumEntrypoints";
+    fn profiles(d: u64, @ptr mut list: [i32], mut n: i32) -> i32 = "vaQueryConfigProfiles";
+    fn uses(d: u64, profile: i32, @ptr mut list: [i32], mut n: i32) -> i32 = "vaQueryConfigEntrypoints";
+    fn limits(d: u64, profile: i32, use: i32, @ptr mut list: [u32], n: i32) -> i32 = "vaGetConfigAttributes";
+    fn config(d: u64, profile: i32, use: i32, limits: u64, n: i32, mut out: u32) -> i32 = "vaCreateConfig";
+    fn context(d: u64, config: u32, w: i32, h: i32, flags: i32, @ptr to: [u32], n: i32, mut out: u32) -> i32 = "vaCreateContext";
+    fn surface(d: u64, kind: u32, w: u32, h: u32, mut out: u32, n: u32, about: u64, facts: u32) -> i32 = "vaCreateSurfaces";
+    fn free_surface(d: u64, mut s: u32, n: i32) -> i32 = "vaDestroySurfaces";
+    fn buffer(d: u64, context: u32, kind: i32, size: u32, n: u32, data: u64, mut out: u32) -> i32 = "vaCreateBuffer";
+    fn free_buffer(d: u64, b: u32) -> i32 = "vaDestroyBuffer";
+    fn map(d: u64, b: u32, mut out: u64) -> i32 = "vaMapBuffer";
+    fn unmap(d: u64, b: u32) -> i32 = "vaUnmapBuffer";
+    fn begin(d: u64, context: u32, to: u32) -> i32 = "vaBeginPicture";
+    fn draw(d: u64, context: u32, mut b: u32, n: i32) -> i32 = "vaRenderPicture";
+    fn end(d: u64, context: u32) -> i32 = "vaEndPicture";
+    fn wait(d: u64, s: u32) -> i32 = "vaSyncSurface";
+    fn image(d: u64, format: u64, w: i32, h: i32, out: u64) -> i32 = "vaCreateImage";
+    fn copy_out(d: u64, s: u32, x: i32, y: i32, w: u32, h: u32, image: u32) -> i32 = "vaGetImage";
+    fn free_image(d: u64, image: u32) -> i32 = "vaDestroyImage";
+}
+
+/// A step that didn't work, and why.
+pub struct Trouble { step: str, why: str }
+
+pub fn ok(code: i32, step: str) needs { Va, std.Unsafe } fails { Trouble } {
+    if code != 0 { fail Trouble { step: step.clone(), why: "${words_at(Va.error(code))} (code $code)" } }
+}
+
+pub fn small(p: u64, at: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p + at).read() }
+pub fn big(p: u64, at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p + at).read() }
+pub fn short(p: u64, at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(p + at).read().to_u64() }
+pub fn put_small(p: u64, at: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p + at).write(v) }
+pub fn put_big(p: u64, at: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p + at).write(v) }
+
+/// Text up to its zero.
+pub fn words_at(p: u64) -> str needs { std.Unsafe } {
+    let b: Vec<u8> = []
+    if p == 0 { return "" }
+    for i in 0..400u64 { let c = std.ffi.Ptr.from_raw<u8>(p).read_at(i); if c == 0 { break }; b.push(c) }
+    std.text.from_utf8_lossy(b)
+}
+
+/// Text with a zero after it.
+pub fn with_zero(s: str) -> Vec<u8> { let b: Vec<u8> = std.bytes.of_str(s); b.push(0); b }
+
+/// The four letters of a picture format, such as "XR24".
+pub fn letters(n: u32) -> str {
+    let b: Vec<u8> = []
+    for i in 0..4u32 { let c = ((n >> (i * 8)) & 255).to_u8(); b.push(if c >= 32 && c < 127 { c } else { 63 }) }
+    std.text.from_utf8_lossy(b)
+}
+
+test "formats are read from the lowest letter" { assert letters(0x34325258) == "XR24" && letters(0x3231564e) == "NV12" && letters(0) == "????" }
