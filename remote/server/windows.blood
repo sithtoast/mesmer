@@ -313,7 +313,10 @@ pub fn run_windows(reader: u64, writer: u64) needs { Sys, Desk, std.sys.Fs, std.
     zoom_back() ?? ()
     let kept: Vec<Kept> = []
     let whole = whole_screen()
-    let own: u32 = 0
+    // The PC's own zoom, once we've looked, or 0 if it's to be left alone
+    let own: Option<u32> = .None
+    // Until when things may still be on their way back
+    let unsettled: u64 = 0
     // What's still to do, and when: windows also move by themselves for a while after the screen changes
     let jobs: Vec<(u64, u8)> = []
     let moved: u64 = 0
@@ -326,10 +329,14 @@ pub fn run_windows(reader: u64, writer: u64) needs { Sys, Desk, std.sys.Fs, std.
                 if jobs.len() > 0 && kept.len() > 0 { Sys.sleep(400); zoom_back() ?? (); Sys.sleep(300); put_back(kept); Sys.sleep(100) }
                 kept = all_windows()
                 whole = whole_screen()
-                own = try { zoom_now()? } catch { WinError { step, code } => {
-                    to.send(N_LOG, std.bytes.of_str("Leaving the zoom alone: could not $step (code ${code_text(code)})"))
-                    0
-                } }
+                // Somebody who comes back at once may already have changed the screen again, if putting things back took
+                // long. Then Windows would tell us a zoom that isn't the PC's own, so the one we know still counts.
+                if own is .None || (jobs.len() == 0 && t > unsettled) {
+                    own = .Some(try { zoom_now()? } catch { WinError { step, code } => {
+                        to.send(N_LOG, std.bytes.of_str("Leaving the zoom alone: could not $step (code ${code_text(code)})"))
+                        0
+                    } })
+                }
                 jobs = []
                 to.send(N_KEEP, [])
             }
@@ -337,7 +344,7 @@ pub fn run_windows(reader: u64, writer: u64) needs { Sys, Desk, std.sys.Fs, std.
             if n.kind == N_BACK { jobs = [(t + 400000, PUT_ZOOM), (t + 800000, N_BACK), (t + 1800000, N_BACK), (t + 2300000, REFRESH), (t + 2400000, FORGET)] }
             if n.kind == N_GATHER { let _ = gather([], whole_screen()) }
             if n.kind == N_ZOOM && n.body.len() == 2 {
-                try { zoom_to(std.bytes.load_u16_le(n.body, 0).to_u32(), own)? } catch {
+                try { zoom_to(std.bytes.load_u16_le(n.body, 0).to_u32(), own ?? 0)? } catch {
                     WinError { step, code } => to.send(N_LOG, std.bytes.of_str("Could not $step (code ${code_text(code)})"))
                     std.sys.IoError { .. } => to.send(N_LOG, std.bytes.of_str("Could not write down the zoom, so it stays as it is"))
                 }
@@ -358,6 +365,7 @@ pub fn run_windows(reader: u64, writer: u64) needs { Sys, Desk, std.sys.Fs, std.
             // By now everything is back
             if what == FORGET { kept = [] }
         }
+        if jobs.len() > 0 { unsettled = now() + 1000000 }
         jobs = later
     }
     // The screen part is gone, and Windows puts the resolution back by itself
