@@ -1,6 +1,6 @@
 # Mesmer, a fast remote desktop in Blood: build plan
 
-Updated 29 December 2026. Milestones 1, 2 and 4 work on the real PC, over Wi-Fi, including signing in with the PIN from the Mac after a restart. Copy and paste and a resolution menu work there too. Milestone 3 is installed there and connects with the same short delay, but its new parts are only tested in the virtual machine. Fitting windows and switching the zoom work on the real PC.
+Updated 29 December 2026, for 0.10.0. Milestones 1 to 4 are built and in use on the real PC, over Wi-Fi. So are copying text, pictures and files, choosing the resolution and Windows' zoom, HDR, the PC's own mouse for games, the control strip, and unlocking with Touch ID. Not tried there: Tailscale and a second PC. On hold at the user's wish: trying controllers, and RDP mode.
 
 **Name:** Mesmer since 27 December 2026, before that Blood Remote. What you see has the new name. The folder in Program Files, the service `BloodRemote`, the mouse driver, `~/.blood-remote` and the app's identifier `local.blood-remote.viewer` keep the old one, so that updates find the pairing.
 
@@ -16,7 +16,7 @@ Control a Windows PC from a Mac with a Parsec-like feel, while Windows' "only al
 
 **Assumptions to confirm:** the PC runs 64-bit Windows 10 or 11 and has a GPU with a hardware video encoder. The Mac is Apple Silicon. Both are on the same LAN or VPN.
 
-**Not in the first version:** connecting through home routers without a VPN, several viewers at once, other client platforms, file transfer.
+**Not in the first version:** connecting through home routers without a VPN, several viewers at once, other client platforms. File transfer was on this list too, but has been added since.
 
 ## Main decision: our own protocol first, RDP later
 
@@ -98,11 +98,11 @@ Code: [experiments/c_video](experiments/c_video/README.md)
 
 #### Experiment A status
 
-**Passed in a virtual machine on 24 December 2026. Still to run on the real PC.** Steps: [experiments/a_lockscreen](experiments/a_lockscreen/README.md)
+**Passed in a virtual machine on 24 December 2026.** It never ran on the real PC, because milestone 4 answered the same question there: signing in from the Mac works with Hello-only on. Steps: [experiments/a_lockscreen](experiments/a_lockscreen/README.md)
 
 In a Windows 11 ARM virtual machine (Parallels, Blood's Intel/AMD version under emulation), a Blood program running as SYSTEM captured the clock page and the PIN page at 3600x2066, typed the PIN once and unlocked Windows.
 
-Not proven yet: the virtual machine uses a local account, and the Hello-only setting restricts only Microsoft accounts. The real PC has to answer that part, and also shows whether capture works with its graphics card.
+Not proven by this test: the virtual machine uses a local account, and the Hello-only setting restricts only Microsoft accounts. The real PC answered that part later, and that capture works with its graphics card.
 
 Learned for the server:
 
@@ -367,7 +367,7 @@ Asked for by the user on 24 December 2026. **Works on the real PC in both direct
 **Done when** a large file can be copied each way while a video keeps playing smoothly.
 
 ### 4c. Sound
-Asked for by the user on 24 December 2026. **Built and tested in the VM. Not yet tried on the real PC.**
+Asked for by the user on 24 December 2026. **Built, tested in the VM, and installed on the real PC,** where the user said it "sounds good". Which of the points below that covers isn't known.
 
 - **PC to Mac only,** no microphone, with a menu to turn it off or to silence the PC's speakers.
 - **How it works:** a small program with the signed-in person's rights records what Windows plays (loopback, no driver), and hands it straight to the network part, so it never waits for a picture. It's uncompressed 48 kHz stereo in pieces of 2.5 ms. Each packet also has a copy of the piece two before.
@@ -443,7 +443,7 @@ Multiple monitors, AV1 and sharper color. Standard H.264 video softens colored t
 
 **Done when** a screenshot can be pasted from either computer to the other on the real PC.
 
-**Several addresses for the Mac. Built and tested in the VM on 26 December 2026. Not yet tried over Tailscale itself, or on the real PC.**
+**Several addresses for the Mac. Built and tested in the VM on 26 December 2026. The real PC connects with it at home. Not yet tried over Tailscale itself.**
 
 - **How it works:** the PC still calls the Mac, so nothing opens in Windows' firewall. It calls up to 8 addresses in turn, 150 to 500 ms apart, and uses the first that answers. Both sides remember several calls, so a slow way and a fast one don't get mixed up.
 - **Setting them:** `server.exe pair` takes several, and `server.exe addresses` shows or changes them later. A pairing from before still works, and an older server can read the new file.
@@ -455,21 +455,21 @@ Multiple monitors, AV1 and sharper color. Standard H.264 video softens colored t
 
 **From bloodamp,** the user's own player with decoders in Blood: its Opus decoder could save about 3 Mbps of sound on slow networks, once there's an Opus encoder for the PC too. Its video decoders can check our streams independently.
 
-**Mouse in games. Fixed in the VM on 26 December 2026. Not yet tried in a real game.** In Fortnite on the real PC, the mouse worked in menus but not on things in the scene. Game Mode existed but was off unless turned on by hand.
+**Mouse in games. Works in Fortnite on the real PC since 27 December 2026, with a mouse of our own.** Before, the mouse worked in menus but not on things in the scene. Game Mode existed but was off unless turned on by hand.
 
 - **Turning on Game Mode didn't help there,** because the user was in the Winterfest lodge, where the pointer shows and presents are clicked in the 3D scene. Watching it on the Mac showed the following.
 - **The pointer flickered between the PC's and the Mac's:** every new title, twice a second, made macOS bring back its arrow. Now macOS doesn't choose the pointer over the picture, and ours is put back if it still changes. Not yet seen working on the Mac.
 - **Clicks came with moves:** the PC moved the pointer to the click's place on every press and release, even when it was there already. After the first fix it only did so if the pointer was elsewhere (changed again on 27 December, see below). In the VM, a game saw 1 or 2 moves during each click before, and 0 in all 14 after. That wasn't why the presents didn't respond.
-- **Still open: presents in the lodge don't open.** With Parsec they do, so it isn't anti-cheat. Restarting Fortnite while connected didn't help, so window handling stays as it is. `server.exe mouse NAME` records what games get from the mouse, to compare a click from Parsec with one of ours. It reads in steps of up to 16 ms, so its times are that exact.
+- **Presents in the lodge didn't open.** With Parsec they did, so it isn't anti-cheat. Restarting Fortnite while connected didn't help, so window handling stays as it is. `server.exe mouse NAME` records what games get from the mouse, to compare a click from Parsec with one of ours. It reads in steps of up to 16 ms, so its times are that exact.
 - **What the recordings showed (27 December):** the same places in the game's window were clicked, with the same window in front, no modifier keys held and no controller. Three things differed. Parsec moved the pointer at most 16 ms before each of 9 presses, while our last move was 1.5 to 5 seconds before each of 6. Parsec's places are marked as across all screens (`VIRTUALDESK`), ours were across the main screen. And with Parsec the PC was at 3840x2160, with us at 1920x1200.
-- **Changed because of that, but presents still don't open:** a move right before every press and none on release, places across all screens, and the last place repeated every 15 ms for 5 seconds after it stops. Repeating pauses while a button is down, and ends when something else moves the pointer. In the VM the recorder shows 14 of 14 clicks like Parsec's. The repeating hasn't shown a benefit, so drop it if the next recording doesn't speak for it.
+- **Changed because of that, but presents still didn't open:** a move right before every press and none on release, places across all screens, and the last place repeated every 15 ms for 5 seconds after it stops. Repeating pauses while a button is down, and ends when something else moves the pointer. In the VM the recorder shows 14 of 14 clicks like Parsec's. The repeating hasn't shown a benefit, so drop it if the next recording doesn't speak for it.
 - **Both connected at once (27 December):** with Parsec open, our clicks work and things in the lodge light up under the pointer. Once Parsec leaves, they don't. So what we send is fine, and Parsec changes something on the PC. Its last move before a click was always within 15 ms, but it doesn't repeat a resting place, so ours no longer does either.
 - **Cause (27 December):** without Parsec, the PC has no mouse that Unreal counts. `server.exe devices` showed Parsec's own mouse (`VID_BEEF`, which never moves) disappear when it disconnected, and the count go from 1 to 0. The other 13 are entries that Windows can't name, probably left by Remote Desktop. `UGameViewportClient::GetMousePosition` gives nothing while `IsMouseAttached()` is false, and things in a scene need it, but menus don't.
 - **Proven on the real PC (27 December):** the user's mouse is connected through the monitor's USB hub. With the monitor turned on, clicks from Mesmer work in Fortnite. So the fix is a mouse or receiver that stays connected while the monitor is off, such as one plugged straight into the PC. The driver below does the same without any mouse attached.
 - **Our own driver works on the real PC (27 December):** Windows accepted it without test mode, the count went from 2 to 3, and the user reports that it works in Fortnite. Now built into the server as an option (`remote/mouse`, `server/driver.blood`, `server/still.blood`, `core/sign.blood`):
   - `server.exe mouse on` and `mouse off`. All in Blood, no PowerShell. The certificate's secret key only exists in memory.
   - The mouse is there while a viewer is connected and no other mouse counts. Looks once a second and takes well under a millisecond.
-  - Tested in the VM: the signed catalog matches Windows' own byte for byte, a refusal is undone, and the mouse comes and goes with the viewer. ARM Windows refuses the driver, so `mouse on` succeeding is still to be seen on the real PC.
+  - Tested in the VM: the signed catalog matches Windows' own byte for byte, a refusal is undone, and the mouse comes and goes with the viewer. ARM Windows refuses the driver, so only the real PC could show `mouse on` succeeding. It does there, as the user confirmed.
 - **Switch on the Mac (27 December):** **Mouse > Give Games a Mouse if the PC Has None**. Tested in the VM: off took the mouse away within a second, on brought it back. It doesn't install the driver. If that's missing, or the server is too old, it says so.
 - **Without any mouse attached, looked up on 27 December, nothing installed:**
   - **libvirtualhid (LizardByte):** user-mode driver with a mouse that Raw Input sees, properly signed, x64 only. Needs a paid license ($14.99 a year or $49.99 once) that is checked online about every 24 hours. The driver isn't open source, may not be passed on, and may not be used in competing products. So don't build it into Mesmer and don't copy its code.
@@ -497,7 +497,7 @@ Multiple monitors, AV1 and sharper color. Standard H.264 video softens colored t
 
 **Done when** a controller plugged into the Mac plays a game on the real PC.
 
-**Unlock with Touch ID (optional, off by default). Built on 29 December 2026. It works in the VM and on the real PC: the user saved the PIN, touched the sensor, and Windows unlocked.** The Mac keeps the Hello PIN and has the PC type it after you approve with Touch ID. Without it, you type the PIN on the PC's lock screen as usual.
+**Unlock with Touch ID (0.10.0, optional, off by default). Built on 29 December 2026. It works in the VM and on the real PC: the user saved the PIN, touched the sensor, and Windows unlocked.** The Mac keeps the Hello PIN and has the PC type it after you approve with Touch ID. Without it, you type the PIN on the PC's lock screen as usual.
 
 - **What it costs:** this Mac could then unlock the PC by itself. The window that asks for the PIN says so.
 - **Where the PIN is:** in a file of its own, encrypted to a key in the Secure Enclave, like the pairing keys. It only opens for the fingers that Touch ID knew when it was saved, not for the Mac's password. The plan said Keychain, but as far as I know that protection needs a signed app there.
@@ -527,7 +527,7 @@ With HDR on in Windows, the picture looked washed out: the old way to capture sq
 - **Three ways to HDR video.** Direct2D can't draw into 10-bit formats, and cards differ in what their video conversion takes. The server sends 8 known colors through each way when it starts HDR, and takes the first that's right within 6 of 1023. If none is, or the encoder fails, it goes back to plain color after three tries.
 - **Checked on the Mac:** a 10-bit HEVC picture with known colors comes out of the decoder and window within 1 of 1023. Measured as light on the Mac's own screen, 100 nits is 1.00 times its white, and 200 nits is 1.98 to 2.01 times.
 - **Checked in the VM:** switching to HDR and back while connected, going back to plain color when the card can't do it, and HDR to plain color exactly.
-- **Not checked yet:** a real screen in HDR, and the Radeon's conversion and HEVC encoder. The VM's graphics card has neither. `server.exe check` on the PC answers both.
+- **The VM couldn't show** a real screen in HDR, or the Radeon's conversion and HEVC encoder. The real PC did, see "HDR on AMD cards" below.
 
 #### Control strip (28 December 2026)
 
@@ -589,7 +589,7 @@ Face and fingerprint will still only work at the PC. Only the PIN can be typed r
 
 Experiments C and half of D can be built and tested on this Mac. A, B and everything from milestone 1 on also need the Windows PC, with Blood, Clang and Visual Studio Build Tools installed there.
 
-**Order:** C is done, A has passed in a virtual machine, and milestone 1 has a first version. The Radeon's encoder has passed `server check`, which covers experiment B. Next are the rest of milestone 1, wired, and A on the real PC.
+**Order:** experiment C, then A in a virtual machine, then the milestones on the real PC. The Radeon's encoder passed `server check`, which covers experiment B. What's left is in the first paragraph.
 
 ## Sources
 
