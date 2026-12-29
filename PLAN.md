@@ -497,7 +497,7 @@ Multiple monitors, AV1 and sharper color. Standard H.264 video softens colored t
 
 **Done when** a controller plugged into the Mac plays a game on the real PC.
 
-**Unlock with Touch ID (optional, off by default). Built on 29 December 2026, tested in the VM without the real PIN. Not yet tried with a finger, a PIN that Windows accepts, or the real PC.** The Mac keeps the Hello PIN and has the PC type it after you approve with Touch ID. Without it, you type the PIN on the PC's lock screen as usual.
+**Unlock with Touch ID (optional, off by default). Built on 29 December 2026. It works in the VM: the user saved the PIN, touched the sensor, and Windows unlocked on the first try. Not yet tried on the real PC.** The Mac keeps the Hello PIN and has the PC type it after you approve with Touch ID. Without it, you type the PIN on the PC's lock screen as usual.
 
 - **What it costs:** this Mac could then unlock the PC by itself. The window that asks for the PIN says so.
 - **Where the PIN is:** in a file of its own, encrypted to a key in the Secure Enclave, like the pairing keys. It only opens for the fingers that Touch ID knew when it was saved, not for the Mac's password. The plan said Keychain, but as far as I know that protection needs a signed app there.
@@ -515,7 +515,7 @@ How the PC does it (`server/asking.blood` looks, `server/unlock.blood` types):
 
 **Checked in the VM:** every place the keyboard can be on the sign-in page, a PIN that Windows rejects (a single 0, too short to be a real one), leftovers in the box, the box losing the keyboard, 30% of packets lost (3 of 3 passed on exactly once), and 5 connections in a row to a locked PC. That last one found a mistake: after three, the PC stopped watching.
 
-**Not checked yet:** a finger and an accepted PIN, an admin prompt on the protected desktop, the page after a restart, several accounts, Windows in another language, and the real PC.
+**Not checked yet:** a finger that Touch ID refuses, fingers added after the PIN was saved, an admin prompt on the protected desktop, the page after a restart, several accounts, Windows in another language, and the real PC.
 
 #### HDR (28 December 2026)
 
