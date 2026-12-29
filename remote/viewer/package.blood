@@ -84,6 +84,8 @@ Package {
             "deltaY",
             "CGAssociateMouseAndMouseCursorPosition",
             "setContentsGravity:",
+            "setContentsRect:",
+            "magnification",
             "NSColor",
             "blackColor",
             "setBackgroundColor:",

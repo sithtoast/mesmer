@@ -334,7 +334,14 @@ Loss recovery, automatic bitrate, smooth frame timing, 120 Hz, and relative mous
 
 **Windows with the wrong scaling, cause not found.** On the real PC, some windows need to be minimized or maximized a few times before their scaling is right. The VM never showed it. As a best guess, the server now makes each window one pixel smaller and back, about 2 seconds after connecting and after disconnecting, so that programs lay themselves out again. Whether that helps, only the real PC can tell.
 
-**Still open:** zoom in the viewer, a fuller settings menu (bitrate, pairing, timings), and HEVC for the full 7680x2160.
+**Magnifying in the viewer (29 December 2026).** Built on the Mac's side only.
+
+- **How:** the window's layer shows a section of the picture (`contentsRect`), so nothing is drawn or sent differently. The section sits in the picture as the mouse sits in the window. So the place under the mouse is the same with and without magnifying, and clicks need no conversion.
+- **Tested on the Mac with a still picture:** the right section shows at 2.25 and 3 times, also with black bars beside it. The mouse positions for the PC are right, and the shortcuts work. The PC sees Ctrl and Alt go down and up, because they come before the key that makes it a shortcut, but not the key itself.
+- **Fixed along the way:** letting go of Command last after one of Mesmer's own shortcuts looked like a tap of the Windows key, which opens the Start menu. Control-Option-Command-G had this too.
+- **Not tested:** a live picture, the delay while magnified, fingers on a real trackpad, scrolling with the keys held, full screen, and games.
+
+**Still open:** a fuller settings menu (bitrate, pairing, timings), and HEVC for the full 7680x2160.
 
 ### 4b. Copy and paste files
 Asked for by the user on 24 December 2026. **Works on the real PC in both directions,** as the user confirmed. Not confirmed there: whether a video stays smooth meanwhile.

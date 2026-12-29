@@ -100,6 +100,8 @@ pub extern service App {
     @objc("addButtonWithTitle:") fn add_button(a: Obj, t: Obj) -> Obj;
     @objc("runModal") fn run(a: Obj) -> i64;
     @objc("setContentsGravity:") fn gravity(l: Obj, g: Obj);
+    /// Which part of the picture to show. All of it is 0, 0, 1, 1.
+    @objc("setContentsRect:") fn crop(l: Obj, move part: Rect);
     @objc_class("NSColor") fn color_class() -> Obj;
     @objc("blackColor") fn black(c: Obj) -> Obj;
     @objc("setBackgroundColor:") fn back_color(w: Obj, c: Obj);
@@ -151,6 +153,8 @@ pub extern service Input {
     /// Whether the Mac's pointer follows the mouse.
     fn tie(yes: u32) -> i32 = "CGAssociateMouseAndMouseCursorPosition";
     @objc("hasPreciseScrollingDeltas") fn exact(e: Obj) -> bool;
+    /// How much two fingers spread since the last event.
+    @objc("magnification") fn spread(e: Obj) -> f64;
     /// Seconds since an event of a kind anywhere on the Mac, even one that no app was told about.
     fn quiet(source: i32, kind: u32) -> f64 = "CGEventSourceSecondsSinceLastEventType";
     @objc_class("NSCursor") fn cursor_class() -> Obj;
@@ -195,6 +199,48 @@ pub struct Window { app: Obj, window: Obj, layer: Obj, queue: Obj, mode: Obj, ci
     captured: bool
     /// How bright HDR pictures get in nits, or 0 while the picture is plain.
     peak: u16
+    /// How much the picture is magnified, and what's shown of it now.
+    lens: Lens, crop: Rect
+}
+
+/// Magnifies a part of the picture. `zoom` is 1 for all of it. `x` and `y` are where the mouse was last, from 0 to 1 and
+/// from the upper left corner.
+///
+/// The part follows the mouse: at the left edge it shows the left edge, and so on. So what's under the mouse is the same
+/// place of the PC's screen as without the lens, and nothing has to be converted for clicks.
+@derive(Copy, Eq)
+pub struct Lens { zoom: f64, x: f64, y: f64 }
+
+const MOST_ZOOM: f64 = 8.0
+
+pub fn Lens.new() -> Lens { Lens { zoom: 1.0, x: 0.5, y: 0.5 } }
+
+/// What to show, from 0 to 1. macOS counts from the bottom.
+fn Lens.area(l: Lens) -> Rect {
+    let side = 1.0 / l.zoom
+    Rect { x: (1.0 - side) * l.x, y: (1.0 - side) * (1.0 - l.y), w: side, h: side }
+}
+
+pub fn Lens.by(l: Lens, times: f64) -> Lens {
+    let zoom = std.num.clamp(l.zoom * times, 1.0, MOST_ZOOM)
+    // Hardly magnified would only be blurry
+    Lens { zoom: if zoom < 1.03 { 1.0 } else { zoom }, x: l.x, y: l.y }
+}
+
+/// In tenths, for showing it.
+pub fn Lens.tenths(l: Lens) -> u64 { (l.zoom * 10.0 + 0.5).to_u64() }
+
+test "the lens keeps what's under the mouse there" {
+    for (x, y) in [(0.0f64, 0.0f64), (0.3, 0.9), (0.5, 0.5), (1.0, 1.0)] {
+        for zoom in [1.0f64, 1.5, 3.0, 8.0] {
+            let a = Lens { zoom, x, y }.area()
+            let (sx, sy) = (a.x + x * a.w, 1.0 - (a.y + (1.0 - y) * a.h))
+            assert remote.size_of(sx - x) < 0.000001 && remote.size_of(sy - y) < 0.000001
+            assert a.x >= 0.0 && a.y >= 0.0 && a.x + a.w <= 1.000001 && a.y + a.h <= 1.000001
+        }
+    }
+    let l = Lens.new()
+    assert l.by(0.5) == l && l.by(100.0).zoom == MOST_ZOOM && l.by(1.01) == l && l.by(2.0).tenths() == 20
 }
 
 /// Pixel formats: plain 8-bit BGRA, and 10 bits per color for HDR.
@@ -243,12 +289,24 @@ pub fn open_window(title: str) -> Window needs { Sys, Gpu, App, Cf, Queue, std.U
     Cf.dict_set(ci_opts, Gpu.k_space().read(), none)
     let shared = Sys.calloc(2, 8)
     std.ffi.MutPtr.from_raw<u64>(shared).write_at(0, layer.raw)
-    Window { app, window, layer, queue, mode, ci, ci_opts, rgb: Gpu.device_rgb(), w: 0, h: 0, fetcher: Queue.new(0, 0), shared, asked: false, cursor: 0, inside: false, picked: 0, captured: false, peak: 0 }
+    Window { app, window, layer, queue, mode, ci, ci_opts, rgb: Gpu.device_rgb(), w: 0, h: 0, fetcher: Queue.new(0, 0), shared, asked: false, cursor: 0, inside: false, picked: 0, captured: false, peak: 0, lens: Lens.new(), crop: Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 } }
+}
+
+/// What a key does together with Control, Option and Command: G, both plus keys, both minus keys, and 0.
+fn own_key(code: u16) -> Option<i64> {
+    match code { 5 => .Some(GAME), 24 | 69 => .Some(NEARER), 27 | 78 => .Some(FARTHER), 29 | 82 => .Some(WHOLE), _ => .None }
+}
+
+/// Magnify more or less, or show everything again.
+pub fn Window.magnify(mut s: Window, tag: i64) {
+    if tag == NEARER { s.lens = s.lens.by(1.5) }
+    if tag == FARTHER { s.lens = s.lens.by(1.0 / 1.5) }
+    if tag == WHOLE { s.lens = s.lens.by(0.0) }
 }
 
 /// Handle keys, clicks, moves and so on without waiting. What's meant for the PC goes into `hands` and
 /// `out`. False once the window is closed.
-pub fn Window.pump(mut s: Window, mut hands: Hands, mut out: remote.InputOut, mut grip: Grip) -> bool needs { App, Input, Sys } {
+pub fn Window.pump(mut s: Window, mut hands: Hands, mut out: remote.InputOut, mut grip: Grip) -> bool needs { App, Box, Input, Sys } {
     let place: (u16, u16) = (out.x, out.y)
     loop {
         let .Some(e) = App.next_event(s.app, 0xFFFFFFFFFFFFFFFFu64, 0, s.mode, true) else { break }
@@ -261,8 +319,9 @@ pub fn Window.pump(mut s: Window, mut hands: Hands, mut out: remote.InputOut, mu
             if front {
                 // Escape
                 if kind == 10 && Input.code(e) == 53 && grip.close() { continue }
-                // Control-Option-Command-G. While a game has the mouse, the menu is out of reach.
-                if kind == 10 && Input.code(e) == 5 && Input.flags(e) & 0x1C0000 == 0x1C0000 { s.picked = GAME; hands.let_go(); continue }
+                // With Control, Option and Command. While a game has the mouse, the menu is out of reach.
+                if Input.flags(e) & 0x1C0000 == 0x1C0000 && kind == 10 && own_key(Input.code(e)) is .Some(tag) { s.picked = tag; hands.ours(); continue }
+                if kind == 10 { hands.others() }
                 // 1 is the hardware, 10 a key going down
                 hands.modifiers(Input.flags(e), Sys.now(), Input.quiet(1, 10))
                 if kind != 12 { hands.key(Input.code(e), kind == 10) } else if Input.code(e) == 57 { hands.caps() }
@@ -270,11 +329,24 @@ pub fn Window.pump(mut s: Window, mut hands: Hands, mut out: remote.InputOut, mu
             // macOS would beep, since no part of the picture's window takes keys
             continue
         }
+        // Two fingers spreading, and a double tap with both
+        if (kind == 30 || kind == 32) && App.number(e) == App.number(s.window) {
+            if front { s.lens = s.lens.by(if kind == 30 { 1.0 + std.num.clamp(Input.spread(e), -0.5, 0.5) } else if s.lens.zoom > 1.0 { 0.0 } else { 2.0 }) }
+            continue
+        }
+        // Control, Option and Command with the wheel
+        if kind == 22 && front && App.number(e) == App.number(s.window) && Input.flags(e) & 0x1C0000 == 0x1C0000 {
+            hands.ours()
+            let d = Input.dy(e) * (if Input.exact(e) { 0.01 } else { 0.1 })
+            s.lens = s.lens.by(1.0 + std.num.clamp(d, -0.3, 0.3))
+            continue
+        }
         // Down and up for left, right and other buttons, moves, moves with each held, and scrolling
         let down = kind == 1 || kind == 3 || kind == 25
         let up = kind == 2 || kind == 4 || kind == 26
         let dragged = kind == 6 || kind == 7 || kind == 27
         if (down || up || dragged || kind == 5 || kind == 22) && App.number(e) == App.number(s.window) {
+            if down { hands.others() }
             if s.captured && front {
                 if dragged || kind == 5 { hands.slide(Input.mx(e), Input.my(e)) }
                 if down || up {
@@ -301,6 +373,7 @@ pub fn Window.pump(mut s: Window, mut hands: Hands, mut out: remote.InputOut, mu
             s.enter(px >= 0.0 && py >= 0.0 && px < pic.w && py < pic.h)
             // The Mac counts from the bottom, Windows from the top. A drag may leave the picture.
             place = (part(px, pic.w), part(pic.h - py, pic.h))
+            if pic.w > 0.0 && pic.h > 0.0 { s.lens = Lens { zoom: s.lens.zoom, x: std.num.clamp(px / pic.w, 0.0, 1.0), y: std.num.clamp(1.0 - py / pic.h, 0.0, 1.0) } }
             let (x, y) = place
             // A click that brings the window to the front isn't meant for the PC
             if front && (s.inside || hands.buttons.len() > 0) {
@@ -321,10 +394,26 @@ pub fn Window.pump(mut s: Window, mut hands: Hands, mut out: remote.InputOut, mu
     }
     let (x, y) = place
     hands.scroll(x, y)
+    s.look()
     s.keep_pointer()
     if !App.has_keys(s.window) { hands.let_go() }
     App.flush(App.transaction_class())
     App.is_open(s.window) || App.is_minimized(s.window)
+}
+
+/// Show the part that the lens is on, if that changed.
+fn Window.look(mut s: Window) needs { App, Box } {
+    // A game keeps the mouse in place, so the lens couldn't follow it
+    let a = (if s.captured { Lens.new() } else { s.lens }).area()
+    let c = s.crop
+    if a.x == c.x && a.y == c.y && a.w == c.w { return }
+    s.crop = a
+    let t = App.transaction_class()
+    Box.begin(t)
+    // Or macOS would glide there, behind the mouse
+    Box.at_once(t, true)
+    App.crop(s.layer, a)
+    Box.commit(t)
 }
 
 /// Where the picture is in the window: as large as fits, and centered.

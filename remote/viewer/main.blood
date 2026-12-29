@@ -411,6 +411,8 @@ fn watch(all: Vec<Pairing>, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
     let gather: u8 = 0
     let (wished, looked, chosen): (f64, f64, f64) = (0.0, 0.0, Sys.now())
     let pointer = Pointer.new()
+    // Whether they know how to stop magnifying
+    let told_zoom = false
     let referee = Referee { said: .None, said_at: 0.0, moving: 0.0, told: false }
     loop {
         let pool = Gpu.pool_push()
@@ -448,6 +450,7 @@ fn watch(all: Vec<Pairing>, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
             overdue = 0
             glow = remote.Glow { on: false, peak: 400 }
             stats.now = Figures.new()
+            win.lens = Lens.new()
             pointer = Pointer.new()
             gather = 0
             compared = false
@@ -455,6 +458,8 @@ fn watch(all: Vec<Pairing>, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
             chosen = t
             cover.show(true, win)
         }
+        // Whoever does this by accident should know the way back
+        if win.lens.zoom > 1.0 && !told_zoom { told_zoom = true; referee.say("The picture is magnified, and follows the mouse", "Control-Option-Command-0 shows all of it again", t) }
         // The PC lets go of everything after a silence like this. The next key brings Shift and so on back.
         if t > d.heard + 1.5 { hands.let_go() }
         for e in hands.take() { if d.live { out.push(e) } }
@@ -472,6 +477,7 @@ fn watch(all: Vec<Pairing>, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
             }
             if win.picked == PAIR { if book.all.len() < MOST_PCS { book.pair()? } else { referee.say("There's no room for another PC", "Forget one of them first", t) } }
             if win.picked == MANAGE { book.manage() }
+            win.magnify(win.picked)
             if win.picked == FETCH { files.fetch(t) }
             if win.picked == HALT { files.stop(t) }
             if win.picked == PAD_TEST { pad_test = if pad_test == 255 { 1 } else { pad_test + 1 } }
@@ -565,7 +571,7 @@ fn watch(all: Vec<Pairing>, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
             let seen = choice
             if win.captured { seen.open = false }
             strip.show(Facts { choice: seen, live: d.live, about: about_pc(pc_version, d.live), now: stats.now, drawn, sent,
-                shining: d.live && info.hdr, can_glow: win.can_glow(), lit: glow.on, game, pad: gamepad.name.clone(), pcs: book.names(), which: book.now }, choice.strip, win)
+                shining: d.live && info.hdr, can_glow: win.can_glow(), lit: glow.on, game, pad: gamepad.name.clone(), pcs: book.names(), which: book.now, zoom: win.lens.tenths() }, choice.strip, win)
         }
         // Not when it only takes a moment. The PC's call is shown at once.
         if cover.shown && (if cover.waiting { t > noticed + 0.1 || d.live } else { t > turned + 1.0 && !d.live }) { cover.wait(book.name(), d.live, win) }

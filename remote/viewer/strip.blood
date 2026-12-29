@@ -81,7 +81,9 @@ const ALL_STEPS: u64 = 6
 pub struct Facts { choice: Choice, live: bool, about: str, now: Figures, drawn: u64, sent: u64,
     shining: bool, can_glow: bool, lit: bool, game: bool, pad: str,
     /// The names of the PCs, and which one this is.
-    pcs: Vec<str>, which: u64 }
+    pcs: Vec<str>, which: u64,
+    /// How much the picture is magnified, in tenths.
+    zoom: u64 }
 
 /// One part's picture, 16 dots wide and high.
 fn icon(part: u64, f: Facts) -> Vec<(u64, u64, u64, u64, u32)> {
@@ -187,8 +189,11 @@ fn rows_of(part: u64, f: Facts) -> Vec<Row> {
             v
         }
         SIZE => {
-            let v: Vec<Row> = [pick(OWN, c.pick == OWN), pick(MATCH, c.pick == MATCH), line]
+            let v: Vec<Row> = [pick(OWN, c.pick == OWN), pick(MATCH, c.pick == MATCH), line.clone()]
             for i in 0..SIZES.len.to_i64() { v.push(pick(20 + i, c.pick == 20 + i)) }
+            v.push(line)
+            if f.zoom > 10 { v.push(info("Magnified ${f.zoom / 10}.${f.zoom % 10} times")) }
+            for tag in [NEARER, FARTHER, WHOLE] { v.push(pick(tag, false)) }
             v
         }
         GLOW => {
@@ -499,7 +504,7 @@ fn put(l: Obj, d: Dots, space: u64) needs { Art, Cf, Input, Sys, std.Unsafe } {
 }
 
 fn test_facts() -> Facts {
-    Facts { choice: read_choice(""), live: true, about: "The PC runs 1", now: Figures { w: 1920, h: 1200, fps: 82, times: [400, 300, 3000, 4000, 2000, 500, 13800], speed: 123, lost: 4 }, drawn: 84, sent: 84, shining: true, can_glow: true, lit: true, game: true, pad: "", pcs: ["Gaming PC", "VM"], which: 0 }
+    Facts { choice: read_choice(""), live: true, about: "The PC runs 1", now: Figures { w: 1920, h: 1200, fps: 82, times: [400, 300, 3000, 4000, 2000, 500, 13800], speed: 123, lost: 4 }, drawn: 84, sent: 84, shining: true, can_glow: true, lit: true, game: true, pad: "", pcs: ["Gaming PC", "VM"], which: 0, zoom: 23 }
 }
 
 fn test_grip() -> Grip {

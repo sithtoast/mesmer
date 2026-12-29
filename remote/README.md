@@ -59,7 +59,7 @@ At the bottom left of the picture is a strip like the one in Mac OS 9. Each icon
 |---|---|---|
 | Monitor | A green light while connected, a red one if not | Your PCs, the PC's version, close Mesmer |
 | Bars | Pictures a second. 0 means that nothing moves on the PC | What the PC draws and sends, how long encoding and the network take, and Stats for Nerds |
-| Frame | | Resolution |
+| Frame | | Resolution, and magnifying |
 | Sun | Bright while you see HDR | HDR on or off, and why you don't see it |
 | Speaker, clipboard, controller | Crossed out while off | Their switches |
 | Crosshair | A red dot in Game Mode | Game Mode, and the mouse for games |
@@ -78,13 +78,30 @@ The **Resolution** menu at the top of the Mac's screen has three kinds of choice
 - **Match This Mac** switches the PC to the closest resolution it has, so text is easier to read. In full screen, black bars remain if the PC has none of the Mac's shape.
 - **A size** does the same for that size.
 
+## Magnifying
+
+For small text, Mesmer can magnify a part of the picture, up to 8 times. Nothing changes on the PC.
+
+| To | Do this |
+|---|---|
+| Magnify more or less | Spread or pinch two fingers on the trackpad, or press **Control-Option-Command-Plus** or **-Minus**, or hold those three keys and scroll |
+| Switch between 2 times and the whole screen | Double-tap with two fingers |
+| See the whole screen again | **Control-Option-Command-0** |
+
+The same choices are in the **View** menu and under the frame icon in the control strip.
+
+- **The picture follows the mouse.** Move toward an edge to see what's there. Clicks land on what you see under the pointer.
+- **It gets larger, not sharper.** For sharper text, pick a higher resolution and magnify that.
+- **While a game has the mouse,** you see the whole screen.
+- **It ends** when you switch PCs or close Mesmer.
+
 ## Windows that don't fit
 
 A smaller resolution can leave windows off the screen or too large for it. The **Windows** menu takes care of that:
 
 - **Fit Windows to the Screen** is on at first. When you connect, windows that don't fit are moved into view, and made smaller if they have to be. When you leave, they go back to where they were, even if you moved them meanwhile.
 - **Gather All Windows Now** does it once more, for windows that got lost along the way.
-- **Zoom** sets how large Windows shows things, while you're connected. At a small resolution, Windows doesn't offer the largest ones and uses the closest.
+- **Zoom** sets how large Windows itself shows things, while you're connected. At a small resolution, Windows doesn't offer the largest ones and uses the closest.
 
 Windows on the PC's other screens come to the main one, because that's the one you see. If the PC uses a custom zoom, the zoom choices do nothing, and the PC's log says so.
 

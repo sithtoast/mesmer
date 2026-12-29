@@ -31,9 +31,11 @@ pub struct Hands { keys: Vec<u16>, buttons: Vec<u16>, win_at: f64, wheel_x: f64,
     pub game: bool, far_x: f64, far_y: f64,
     /// Whether it moved at all since the game got it.
     pub slid: bool
+    /// Whether Control, Option and Command were for a shortcut of ours, and may still be down.
+    ours: bool
 }
 
-pub fn Hands.new() -> Hands { Hands { keys: [], buttons: [], win_at: 0.0, wheel_x: 0.0, wheel_y: 0.0, out: [], game: false, far_x: 0.0, far_y: 0.0, slid: false } }
+pub fn Hands.new() -> Hands { Hands { keys: [], buttons: [], win_at: 0.0, wheel_x: 0.0, wheel_y: 0.0, out: [], game: false, far_x: 0.0, far_y: 0.0, slid: false, ours: false } }
 
 fn has(list: Vec<u16>, code: u16) -> bool {
     for c in list { if c == code { return true } }
@@ -57,6 +59,8 @@ fn Hands.press(mut h: Hands, scan: u16, down: bool) {
 /// Bring Shift, Control, Option and Command in line with the Mac. `quiet` is for how many seconds no
 /// ordinary key was pressed anywhere, even one that macOS kept for itself.
 pub fn Hands.modifiers(mut h: Hands, flags: u64, now: f64, quiet: f64) {
+    if h.ours && flags & 0x1C0000 != 0 { return }
+    h.ours = false
     // The left and right key's own bits, the bit for either, and the scan codes
     let all: [(u64, u64, u64, u16, u16); 3] = [(0x2, 0x4, 0x20000, 0x2A, 0x36), (0x1, 0x2000, 0x40000, 0x1D, 0xE01D), (0x20, 0x40, 0x80000, 0x38, 0xE038)]
     for (l, r, either, left, right) in all {
@@ -171,6 +175,13 @@ pub fn Hands.let_go(mut h: Hands) {
     for i in 0..keys.len() { h.press(keys[keys.len() - 1 - i], false) }
 }
 
+/// Control, Option and Command were for a shortcut of ours. Until they're up, they mean nothing to the PC. Otherwise,
+/// Command let go last would look like a tap, which opens the Start menu.
+pub fn Hands.ours(mut h: Hands) { h.let_go(); h.ours = true }
+
+/// Something else is pressed, so what's still down counts again.
+pub fn Hands.others(mut h: Hands) { h.ours = false }
+
 pub fn Hands.take(mut h: Hands) -> Vec<remote.Event> {
     let out = h.out.clone()
     h.out = []
@@ -263,4 +274,33 @@ test "scrolling keeps fractions, direction and small notches" {
     h.scroll(0, 0)
     let s = h.take()[0]
     assert s.down && s.code == 24
+}
+
+test "our own shortcuts don't open the Start menu" {
+    let (ctrl, opt, cmd): (u64, u64, u64) = (0x40001, 0x80020, 0x100008)
+    // Whichever of the three is let go first
+    for (first, second) in [(opt | cmd, cmd), (ctrl | cmd, cmd), (ctrl | opt, opt)] {
+        let h = Hands.new()
+        h.modifiers(ctrl, 1.0, 9.0)
+        h.modifiers(ctrl | opt, 1.1, 9.0)
+        h.modifiers(ctrl | opt | cmd, 1.2, 9.0)
+        h.ours()
+        // The key itself is let go, then the rest
+        for (flags, at) in [(ctrl | opt | cmd, 1.3f64), (first, 1.4), (second, 1.5), (0u64, 1.6)] { h.modifiers(flags, at, 9.0); h.key(24, false) }
+        assert story(h.take()) == "+001d +0038 -0038 -001d "
+        // And then all is as usual
+        h.modifiers(cmd, 2.0, 9.0)
+        h.modifiers(0, 2.1, 9.0)
+        assert story(h.take()) == "+e05b -e05b "
+    }
+    // Control stays down, and is used for something else
+    let h = Hands.new()
+    h.modifiers(ctrl | opt | cmd, 1.0, 9.0)
+    h.ours()
+    let _ = h.take()
+    h.modifiers(ctrl, 1.1, 9.0)
+    h.others()
+    h.modifiers(ctrl, 1.2, 9.0)
+    h.key(8, true)
+    assert story(h.take()) == "+001d +002e "
 }
