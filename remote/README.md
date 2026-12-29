@@ -261,11 +261,9 @@ A version looks like `0.6.0 (12, a1b2c3d)`: the release, the build number, and t
 
 ## Build it
 
-The first time on each computer, and after a new version of angiogram, run `blood pkg fetch` in this folder. It needs the internet. Without it, neither program builds, although only the Mac's has angiogram in it.
+On the Mac, `./make-app.sh` builds `out/Mesmer.app`. The first time, and after a new version of angiogram, run `blood pkg fetch` in this folder before that. It needs git and the internet.
 
-On the Mac, `./make-app.sh` builds `out/Mesmer.app`.
-
-The server has to be linked on a PC. `./stamp.sh FOLDER` on the Mac copies the source to an empty folder, with the build number filled in. Take that folder to the PC and run `blood pkg fetch` in it, if you haven't there before. With the setup from the [lock-screen test](../experiments/a_lockscreen/README.md#set-up-the-pc-once), run this in it:
+The server has to be linked on a PC. `./stamp.sh FOLDER server` on the Mac copies the source to an empty folder, with the build number filled in and without the Mac's part, so there's nothing to fetch on the PC. Take that folder there. With the setup from the [lock-screen test](../experiments/a_lockscreen/README.md#set-up-the-pc-once), run this in it:
 
 ```powershell
 blood build server.main --release --target windows-x64 -o server.exe
