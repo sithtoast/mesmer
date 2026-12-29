@@ -348,14 +348,14 @@ pub fn Strip.show(mut s: Strip, move f: Facts, wanted: bool, w: Window) needs { 
     Box.begin(t)
     Box.at_once(t, true)
     let strip = draw_strip(f, s.grip.folded, s.grip.open)
-    put(s.base, strip, w.rgb)
+    put(s.base, solid(strip), w.rgb)
     Box.place(s.base, Rect { x: 0.0, y: 18.0, w: strip.w.to_f64() * u, h: TALL.to_f64() * u })
     if !s.grip.there { Box.add(s.on, s.base); s.grip.there = true }
     if s.grip.open is .Some(part) {
         s.grip.rows = rows_of(part, f)
         s.grip.menu_x = menu_left(part, whole.w / u)
         let menu = draw_menu(s.grip.rows, s.grip.over)
-        put(s.menu, menu, w.rgb)
+        put(s.menu, solid(menu), w.rgb)
         Box.place(s.menu, Rect { x: s.grip.menu_x * u, y: 18.0 + TALL.to_f64() * u, w: MENU.to_f64() * u, h: menu.h.to_f64() * u })
         for i in 0..s.words.len() {
             let l = s.words[i]
@@ -375,12 +375,15 @@ pub fn Strip.show(mut s: Strip, move f: Facts, wanted: bool, w: Window) needs { 
     s.facts = .Some(move f)
 }
 
+/// The strip's colors with red first in memory, and nothing see-through.
+fn solid(d: Dots) -> Dots { Dots { w: d.w, h: d.h, px: [0xff000000 | (c & 255) << 16 | c & 0xff00 | c >> 16 for c in d.px] } }
+
+/// Show a picture in a layer. Its dots are packed the way that memory has them, see `solid`.
 fn put(l: Obj, d: Dots, space: u64) needs { Art, Cf, Input, Sys, std.Unsafe } {
     let data = Sys.calloc(d.w * d.h, 4)
     defer Sys.free(data)
     let to = std.ffi.MutPtr.from_raw<u32>(data)
-    // Red comes first in memory
-    for i in 0..d.px.len() { let c = d.px[i]; to.write_at(i, 0xff000000 | (c & 255) << 16 | c & 0xff00 | c >> 16) }
+    for i in 0..d.px.len() { to.write_at(i, d.px[i]) }
     let canvas = Input.canvas(data, d.w, d.h, 8, d.w * 4, space, 1)
     if canvas == 0 { return }
     defer Cf.release(canvas)

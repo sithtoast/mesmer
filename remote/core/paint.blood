@@ -1,0 +1,30 @@
+/// Colors and shapes for the pictures that Mesmer draws itself: the icon and the phone.
+namespace remote
+
+@derive(Copy)
+pub struct Ink { r: f64, g: f64, b: f64 }
+
+pub fn ink(rgb: u32) -> Ink { Ink { r: light(rgb >> 16), g: light(rgb >> 8 & 255), b: light(rgb & 255) } }
+/// Mixing happens with real light, or edges look too dark.
+fn light(v: u32) -> f64 { let x = (v & 255).to_f64() / 255.0; x * x }
+pub fn byte(v: f64) -> u8 { std.num.clamp(std.f64.sqrt(std.num.clamp(v, 0.0, 1.0)) * 255.0 + 0.5, 0.0, 255.0).to_u8() }
+pub fn mix(a: Ink, b: Ink, t: f64) -> Ink { let t = std.num.clamp(t, 0.0, 1.0); Ink { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t } }
+pub fn far(x: f64, y: f64) -> f64 { std.f64.sqrt(x * x + y * y) }
+fn most(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+pub fn size_of(a: f64) -> f64 { if a < 0.0 { -a } else { a } }
+
+/// Distance to a rounded box around the middle. Below 0 is inside.
+pub fn boxy(x: f64, y: f64, w: f64, h: f64, round: f64) -> f64 {
+    let (dx, dy) = (size_of(x) - w + round, size_of(y) - h + round)
+    let inside = if dx > dy { dx } else { dy }
+    far(most(dx, 0.0), most(dy, 0.0)) + (if inside < 0.0 { inside } else { 0.0 }) - round
+}
+
+/// Whether a place is on one of the two arms of a spiral.
+pub fn swirl(x: f64, y: f64) -> bool { std.f64.sin(2.0 * std.f64.atan2(y, x) - 17.0 * std.f64.sqrt(far(x, y)) + 0.4) > 0.0 }
+
+test "colors survive mixing, and boxes have an inside" {
+    let c = mix(ink(0xD0142F), ink(0), 0.0)
+    assert byte(c.r) == 0xD0 && byte(c.g) == 0x14 && byte(c.b) == 0x2F
+    assert boxy(0.0, 0.0, 1.0, 0.5, 0.1) < 0.0 && boxy(1.2, 0.0, 1.0, 0.5, 0.1) > 0.0 && boxy(0.99, 0.49, 1.0, 0.5, 0.1) > 0.0
+}

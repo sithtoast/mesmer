@@ -32,11 +32,11 @@ pub extern service Kit {
 pub enum Look { Title, Body, Small, Code, Huge }
 
 /// `target` and `action` are what the menus use. `view` is the page that's being put together, `tall` its height, and
-/// `field` where a name is typed.
+/// `field` where a name is typed. `rgb` is how colors are meant.
 @derive(Copy)
-pub struct Panel { target: u64, action: u64, window: Option<Obj>, view: Obj, wide: f64, tall: f64, field: Option<Obj> }
+pub struct Panel { target: u64, action: u64, window: Option<Obj>, view: Obj, wide: f64, tall: f64, field: Option<Obj>, rgb: u64 }
 
-pub fn Panel.new(m: Menus, w: Window) -> Panel { Panel { target: m.target, action: m.action, window: .None, view: w.window, wide: 0.0, tall: 0.0, field: .None } }
+pub fn Panel.new(m: Menus, w: Window) -> Panel { Panel { target: m.target, action: m.action, window: .None, view: w.window, wide: 0.0, tall: 0.0, field: .None, rgb: w.rgb } }
 
 /// Begin a page. Places count from its upper left corner.
 pub fn Panel.begin(mut p: Panel, wide: f64, tall: f64) needs { App, Kit } {
@@ -85,6 +85,17 @@ pub fn Panel.entry(mut p: Panel, s: str, tag: i64, r: Rect) needs { Sys, App, Cf
 
 pub fn Panel.app_icon(p: Panel, r: Rect) needs { App, Kit } {
     p.put(Kit.picture(Kit.picture_class(), Kit.icon(App.shared(App.app_class()))), r)
+}
+
+/// The phone that waits, with its upper left corner there.
+pub fn Panel.phone(p: Panel, x: f64, y: f64, unit: f64) needs { Sys, App, Cf, Box, Art, Input, std.Unsafe } {
+    App.wants_layer(p.view, true)
+    let phone = Phone.new(unit, 2.0, p.rgb)
+    phone.place(x, p.tall - y - Phone.size(unit).h, unit)
+    Box.add(App.layer(p.view), phone.all)
+    phone.wait()
+    // The page keeps it from here
+    Cf.release(phone.all.raw)
 }
 
 /// Show the page that was begun. A new window comes to the front with the keyboard.

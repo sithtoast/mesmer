@@ -26,7 +26,7 @@ That copies it to `C:\Program Files\Blood Remote` and starts it as a service, no
 The Mac remembers up to 8 PCs. You see one at a time, and one Touch ID when you open Mesmer is enough for all of them.
 
 - **To add one,** install the server on it, choose **PC > Pair Another PC** and follow the steps above.
-- **To switch,** choose a PC in the **PC** menu or under the monitor icon in the control strip. The PC you leave gets its resolution and windows back, as if you had closed Mesmer. If the other one is off, Mesmer waits for it, and you can switch back meanwhile.
+- **To switch,** choose a PC in the **PC** menu or under the monitor icon in the control strip. The PC you leave gets its resolution and windows back, as if you had closed Mesmer. If the other one is off, Mesmer waits for its call beside a phone, and you can switch back meanwhile.
 - **Each PC has its own settings,** such as resolution, windows, sound and HDR. Mesmer opens the PC you used last.
 - **To rename or forget one,** choose **PC > Manage PCs**. That window lists them all, and you can switch and pair there too. The only PC can't be forgotten. A PC you paired before there was a list is called "My PC" at first.
 - **If the list can't be opened,** run `"out/Mesmer.app/Contents/MacOS/viewer" pair` to start a new one.
@@ -277,7 +277,7 @@ Put that `server.exe` in `out` on the Mac, and `./pack-pc.sh` makes `out/mesmer-
 
 | Folder | What's in it |
 |---|---|
-| `core` | Encryption, pairing, packets, video frames, input and controllers that survive lost packets, sound, pointer pictures. Shared by both sides |
+| `core` | Encryption, pairing, packets, video frames, input and controllers that survive lost packets, sound, pointer pictures. Shared by both sides. Also the colors and shapes for the icon and the phone |
 | `server` | Windows: the service, screen capture, encoding, recording sound, sending, pressing keys, moving the mouse and showing a controller |
 | `icon` | Draws the app's icon while `make-app.sh` runs |
 | `viewer` | Mac: key storage, receiving, decoding, drawing, playing sound, reading the keyboard, mouse and controllers |

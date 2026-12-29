@@ -31,7 +31,7 @@ pub fn Book.names(b: Book) -> Vec<str> { [p.name.clone() for p in b.all] }
 pub fn Book.is_open(b: Book) -> bool { b.page != .Closed }
 
 /// Show another PC from now on, also the next time.
-pub fn Book.turn(mut b: Book, to: u64) needs { std.sys.Env, std.sys.Fs, Sys, App, Cf, Menu, Box, Kit, std.Unsafe } {
+pub fn Book.turn(mut b: Book, to: u64) needs { std.sys.Env, std.sys.Fs, Sys, App, Cf, Menu, Box, Art, Input, Kit, std.Unsafe } {
     if to >= b.all.len() { return }
     b.now = to
     b.live = false
@@ -43,14 +43,14 @@ pub fn Book.turn(mut b: Book, to: u64) needs { std.sys.Env, std.sys.Fs, Sys, App
 fn command() -> str needs { std.sys.Net } { "& \"C:\\Program Files\\Blood Remote\\server.exe\" pair ${addresses()}" }
 
 /// Show the list.
-pub fn Book.manage(mut b: Book) needs { Sys, App, Cf, Menu, Box, Kit, std.Unsafe } {
+pub fn Book.manage(mut b: Book) needs { Sys, App, Cf, Menu, Box, Art, Input, Kit, std.Unsafe } {
     // Not while something is being answered there
     if b.page == .Closed && b.all.len() > 0 { b.go(.List) }
     b.panel.front()
 }
 
 /// Wait for a PC that we don't know yet.
-pub fn Book.pair(mut b: Book) needs { std.sys.Random, std.sys.Stdio, std.sys.Net, Sys, App, Cf, Menu, Box, Kit, Vault, std.Unsafe } fails { std.os.Errno } {
+pub fn Book.pair(mut b: Book) needs { std.sys.Random, std.sys.Stdio, std.sys.Net, Sys, App, Cf, Menu, Box, Art, Input, Kit, Vault, std.Unsafe } fails { std.os.Errno } {
     if b.mac is .None && b.all.len() < MOST_PCS {
         b.secret = remote.arr32(std.sys.Random.bytes(32)?)
         b.mac = .Some(remote.PairMac.new(b.secret, remote.arr32(std.sys.Random.bytes(32)?), mac_name()))
@@ -78,14 +78,14 @@ pub fn Book.close(mut b: Book) needs { App } {
 
 fn Book.give_up(mut b: Book) { b.mac = .None; b.secret = [0; 32] }
 
-fn Book.go(mut b: Book, to: Page) needs { Sys, App, Cf, Menu, Box, Kit, std.Unsafe } {
+fn Book.go(mut b: Book, to: Page) needs { Sys, App, Cf, Menu, Box, Art, Input, Kit, std.Unsafe } {
     b.page = to
     b.draw()
 }
 
 const WIDTH: f64 = 480.0
 
-fn Book.draw(mut b: Book) needs { Sys, App, Cf, Menu, Box, Kit, std.Unsafe } {
+fn Book.draw(mut b: Book) needs { Sys, App, Cf, Menu, Box, Art, Input, Kit, std.Unsafe } {
     let title = "PCs"
     let inner = WIDTH - 40.0
     match b.page {
@@ -111,13 +111,14 @@ fn Book.draw(mut b: Book) needs { Sys, App, Cf, Menu, Box, Kit, std.Unsafe } {
         }
         .Calling => {
             title = "Pair a PC"
-            b.panel.begin(WIDTH, 256.0)
+            b.panel.begin(WIDTH, 264.0)
             b.panel.words("On the PC, run this as administrator", .Title, Rect { x: 20.0, y: 18.0, w: inner, h: 20.0 })
             b.panel.words("Right-click Start and choose Terminal (Admin). Mesmer's server has to be installed there first.", .Body, Rect { x: 20.0, y: 44.0, w: inner, h: 36.0 })
             b.panel.words(b.code, .Code, Rect { x: 20.0, y: 92.0, w: inner, h: 64.0 })
             b.panel.button(if b.copied { "Copied" } else { "Copy Command" }, COPY_THAT, "", Rect { x: 20.0, y: 150.0, w: 136.0, h: 28.0 })
-            b.panel.words("Waiting for the PC. Then both show a code to compare.", .Small, Rect { x: 20.0, y: 218.0, w: 320.0, h: 16.0 })
-            b.panel.button("Cancel", BACK, "\u{1b}", Rect { x: 370.0, y: 212.0, w: 90.0, h: 28.0 })
+            b.panel.phone(20.0, 200.0, 32.0)
+            b.panel.words("Waiting for the PC to call. Then both show a code to compare.", .Small, Rect { x: 84.0, y: 212.0, w: 270.0, h: 32.0 })
+            b.panel.button("Cancel", BACK, "\u{1b}", Rect { x: 370.0, y: 216.0, w: 90.0, h: 28.0 })
         }
         .Comparing => {
             title = "Pair a PC"
@@ -158,7 +159,7 @@ fn Book.draw(mut b: Book) needs { Sys, App, Cf, Menu, Box, Kit, std.Unsafe } {
 }
 
 /// Go on with a pairing, and keep the window up to date. Call it often.
-pub fn Book.go_on(mut b: Book, live: bool) -> News needs { std.sys.Stdio, Sys, App, Cf, Menu, Box, Kit, std.Unsafe } {
+pub fn Book.go_on(mut b: Book, live: bool) -> News needs { std.sys.Stdio, Sys, App, Cf, Menu, Box, Art, Input, Kit, std.Unsafe } {
     if b.page == .Closed { b.live = live; return .Nothing }
     // They closed the window
     if !b.panel.is_open() { b.close(); return if b.all.len() == 0 { .Quit } else { .Nothing } }
@@ -175,7 +176,7 @@ pub fn Book.go_on(mut b: Book, live: bool) -> News needs { std.sys.Stdio, Sys, A
 }
 
 /// A button of the window was clicked.
-pub fn Book.pick(mut b: Book, tag: i64) -> News needs { std.sys.Env, std.sys.Fs, Sys, App, Cf, Menu, Box, Kit, Board, Vault, std.Unsafe }
+pub fn Book.pick(mut b: Book, tag: i64) -> News needs { std.sys.Env, std.sys.Fs, Sys, App, Cf, Menu, Box, Art, Input, Kit, Board, Vault, std.Unsafe }
     fails { AppleError, std.NotFound, std.sys.IoError } {
     let n = b.all.len()
     if b.page == .List && tag >= RENAMES && tag < RENAMES + n.to_i64() { b.go(.Renaming((tag - RENAMES).to_u64())) }
@@ -221,13 +222,23 @@ pub fn Book.pick(mut b: Book, tag: i64) -> News needs { std.sys.Env, std.sys.Fs,
     }
 }
 
-/// Black over the picture of the PC that was left, until the next one sends its own.
-pub struct Cover { on: Obj, black: Obj, shown: bool }
+/// Black over the picture of the PC that was left, until the next one sends its own. After a moment it says who we're
+/// waiting for, under a phone. `size` is the window's when everything got its place, and `words` what's written there.
+pub struct Cover { on: Obj, black: Obj, head: Obj, more: Obj, phone: Option<Phone>, shown: bool, waiting: bool, size: Size, words: str }
 
 pub fn Cover.new(w: Window) -> Cover needs { App, Box, Cf, Sys, std.Unsafe } {
-    let black = App.init(App.alloc(Box.plain()))
-    App.back_color(black, Box.cg(Box.gray(App.color_class(), 0.0, 1.0)))
-    Cover { on: w.layer, black, shown: false }
+    let colors = App.color_class()
+    let made = [App.init(App.alloc(Box.plain())), App.init(App.alloc(Box.words())), App.init(App.alloc(Box.words()))]
+    let (black, head, more) = (made[0], made[1], made[2])
+    App.back_color(black, Box.cg(Box.gray(colors, 0.0, 1.0)))
+    for (l, size, weight, white) in [(head, 17.0f64, 0.3f64, 1.0f64), (more, 13.0, 0.0, 0.65)] {
+        Box.font(l, Box.digits(Box.font_class(), size, weight))
+        Box.size(l, size)
+        Box.ink(l, Box.cg(Box.gray(colors, white, 1.0)))
+        Box.shorten(l, text("middle"))
+        Box.align(l, text("center"))
+    }
+    Cover { on: w.layer, black, head, more, phone: .None, shown: false, waiting: false, size: Size { w: 0.0, h: 0.0 }, words: "" }
 }
 
 pub fn Cover.show(mut c: Cover, yes: bool, w: Window) needs { App, Box } {
@@ -235,6 +246,11 @@ pub fn Cover.show(mut c: Cover, yes: bool, w: Window) needs { App, Box } {
     let t = App.transaction_class()
     Box.begin(t)
     Box.at_once(t, true)
+    if c.waiting {
+        c.waiting = false
+        for l in [c.head, c.more] { Box.remove(l) }
+        if c.phone is .Some(p) { Box.remove(p.all) }
+    }
     if yes {
         Box.place(c.black, App.bounds(App.view(w.window)))
         // Below the control strip and the notices
@@ -242,6 +258,61 @@ pub fn Cover.show(mut c: Cover, yes: bool, w: Window) needs { App, Box } {
     } else { Box.remove(c.black) }
     c.shown = yes
     Box.commit(t)
+}
+
+/// Show the phone and what we're waiting for, or that the PC `calls`. Call it often while the cover is there.
+pub fn Cover.wait(mut c: Cover, name: str, calls: bool, w: Window) needs { App, Box, Art, Cf, Input, Sys, std.Unsafe } {
+    let whole = App.bounds(App.view(w.window))
+    let dots = if App.screen(w.window) is .Some(d) { App.dots(d) } else { 2.0 }
+    let head = if calls { "$name is calling" } else { "Waiting for $name to call" }
+    let (moved, said) = (!c.waiting || whole.w != c.size.w || whole.h != c.size.h, head != c.words)
+    let phone = c.phone ?? Phone.new(PHONE, dots, w.rgb)
+    let t = App.transaction_class()
+    Box.begin(t)
+    Box.at_once(t, true)
+    if !c.waiting { for l in [phone.all, c.head, c.more] { Box.add(c.black, l) } }
+    if moved {
+        c.size = Size { w: whole.w, h: whole.h }
+        Box.place(c.black, Rect { x: 0.0, y: 0.0, w: whole.w, h: whole.h })
+        // Smaller in a small window, and never on the control strip
+        let (unit, low) = phone_fits(whole.h)
+        let size = Phone.size(unit)
+        phone.place((whole.w - size.w) / 2.0, low + WORDS, unit)
+        Box.place(c.head, Rect { x: 20.0, y: low + 22.0, w: whole.w - 40.0, h: 24.0 })
+        Box.place(c.more, Rect { x: 20.0, y: low, w: whole.w - 40.0, h: 18.0 })
+        for l in [c.head, c.more] { Box.dots(l, dots) }
+    }
+    if said || moved {
+        c.words = head.clone()
+        Box.words_are(c.head, text(head))
+        Box.words_are(c.more, text(if calls { "" } else { "It calls this Mac by itself once it runs" }))
+    }
+    Box.commit(t)
+    if !c.waiting { phone.wait() }
+    if calls { phone.ring() }
+    c.waiting = true
+    c.phone = .Some(phone)
+}
+
+/// How large the phone is, in points for each 1 of its own measure.
+const PHONE: f64 = 110.0
+/// The words under it with the space around them, and what the control strip takes at the bottom.
+const WORDS: f64 = 68.0
+const BELOW: f64 = 60.0
+
+/// How large the phone is in a window this high, and where the words under it begin, from the bottom.
+fn phone_fits(tall: f64) -> (f64, f64) {
+    let unit = std.num.clamp((tall - BELOW - WORDS - 10.0) / Phone.size(1.0).h, 20.0, PHONE)
+    let low = (tall - Phone.size(unit).h - WORDS) / 2.0
+    (unit, if low < BELOW { BELOW } else { low })
+}
+
+test "the phone stays clear of the strip and inside the window" {
+    for tall in [200.0f64, 300.0, 400.0, 720.0, 1400.0] {
+        let (unit, low) = phone_fits(tall)
+        assert low >= BELOW && low + WORDS + Phone.size(unit).h <= tall && unit <= PHONE
+    }
+    assert phone_fits(720.0).0 == PHONE
 }
 
 test "the list opens at the PC that was used last" {

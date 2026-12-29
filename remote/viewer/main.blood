@@ -562,7 +562,9 @@ fn watch(all: Vec<Pairing>, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
             strip.show(Facts { choice: seen, live: d.live, about: about_pc(pc_version, d.live), fps: stats.fps, drawn, sent, encode: stats.encode, network: stats.network,
                 shining: d.live && info.hdr, can_glow: win.can_glow(), lit: glow.on, game, pad: gamepad.name.clone(), pcs: book.names(), now: book.now }, choice.strip, win)
         }
-        if t > noticed + 0.1 { noticed = t; let n = files.notice(t); if n is .None { n = referee.notice(t) }; if n is .None && cover.shown && t > turned + 1.0 { n = .Some(Notice { head: "Waiting for ${book.name()}", more: "It calls this Mac by itself once it runs", part: -1.0 }) }; box.show(if n is .None { gamepad.notice(t) } else { n }, win) }
+        // Not when it only takes a moment. The PC's call is shown at once.
+        if cover.shown && (if cover.waiting { t > noticed + 0.1 || d.live } else { t > turned + 1.0 && !d.live }) { cover.wait(book.name(), d.live, win) }
+        if t > noticed + 0.1 { noticed = t; let n = files.notice(t); if n is .None { n = referee.notice(t) }; box.show(if n is .None { gamepad.notice(t) } else { n }, win) }
 
         let _ = Sys.poll(wait, 1, if img != 0 { 1 } else { 2 })
         for _ in 0..4096 {

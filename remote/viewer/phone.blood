@@ -1,0 +1,164 @@
+/// The phone that's seen while this Mac waits for the PC's call. The spiral in its dial turns, and the receiver rattles
+/// once the PC calls. macOS moves both by itself, so that waiting costs next to nothing.
+namespace viewer
+
+/// Each is a picture of its own, so that it can move. The body has the dial on it.
+@derive(Copy, Eq)
+enum Piece { Body, Spiral, Receiver }
+
+/// The phone reaches from -0.85 to 0.85 across, and from `TOP` down to `BOTTOM`.
+const TOP: f64 = -0.68
+const BOTTOM: f64 = 0.88
+const ACROSS: f64 = 1.7
+/// Where the middle of the dial is.
+const DIAL: f64 = 0.27
+
+/// Where a piece is, with y going down.
+fn Piece.area(p: Piece) -> Rect {
+    match p {
+        .Body => Rect { x: -0.85, y: -0.48, w: ACROSS, h: BOTTOM + 0.48 }
+        .Spiral => Rect { x: -0.18, y: DIAL - 0.18, w: 0.36, h: 0.36 }
+        .Receiver => Rect { x: -0.85, y: TOP, w: ACROSS, h: 0.5 }
+    }
+}
+
+fn gold(x: f64, y: f64) -> remote.Ink { remote.mix(remote.ink(0xFFE2A0), remote.ink(0xB87420), (x + y) * 0.8 + 0.5) }
+fn red(y: f64, from: f64, to: f64) -> remote.Ink { remote.mix(remote.ink(0xF0384E), remote.ink(0x7A0A1E), (y - from) / (to - from)) }
+
+/// The color of a piece at a place, or none outside of it.
+fn Piece.paint(p: Piece, x: f64, y: f64) -> Option<remote.Ink> {
+    let side = remote.size_of(x)
+    match p {
+        .Spiral => {
+            let q = remote.far(x, y - DIAL)
+            if q > 0.175 { return .None }
+            .Some(if q < 0.03 || remote.swirl(x * 2.2, (y - DIAL) * 2.2) { remote.ink(0xFFF3E6) } else { remote.mix(remote.ink(0xD0142F), remote.ink(0x5A0616), q * 3.0) })
+        }
+        .Receiver => {
+            // Bent a little, with a cap at each end
+            let bend = y + 0.53 - 0.16 * x * x
+            if remote.boxy(side - 0.62, y + 0.255, 0.185, 0.028, 0.02) < 0.0 { return .Some(gold(x, y)) }
+            let bar = remote.boxy(x, bend, 0.70, 0.085, 0.08) < 0.0
+            if !bar && remote.boxy(side - 0.62, y + 0.36, 0.17, 0.115, 0.07) > 0.0 { return .None }
+            .Some(if bar && remote.boxy(x, bend + 0.045, 0.60, 0.013, 0.013) < 0.0 { remote.ink(0xFF9AA4) } else { red(y, -0.62, -0.18) })
+        }
+        .Body => {
+            let q = remote.far(x, y - DIAL)
+            if q < 0.40 {
+                if q > 0.365 || q < 0.195 { return .Some(gold(x, y - DIAL)) }
+                // Ten holes, with a gap like on a real one
+                for k in 0..10u64 {
+                    let a = 0.9 + k.to_f64() * 0.52
+                    if remote.far(x - 0.28 * std.f64.cos(a), y - DIAL - 0.28 * std.f64.sin(a)) < 0.052 { return .Some(remote.ink(0x4A0512)) }
+                }
+                return .Some(remote.mix(remote.ink(0xFFF3E6), remote.ink(0xD9BFA0), q * 1.6))
+            }
+            if remote.boxy(x, y - 0.80, 0.80, 0.045, 0.045) < 0.0 { return .Some(remote.ink(0x3A0410)) }
+            // Wider towards the foot
+            let s = std.num.clamp((y + 0.22) / 1.0, 0.0, 1.0)
+            let wide = 0.40 + 0.36 * s * s * (1.6 - 0.6 * s)
+            let edge = remote.boxy(x * 0.6 / wide, y - 0.29, 0.6, 0.49, 0.13)
+            if edge < 0.0 {
+                let color = red(y, -0.25, 0.85)
+                return .Some(if edge > -0.022 { remote.mix(remote.ink(0xFF7F8C), color, s * 1.4) } else { color })
+            }
+            // The hooks that the receiver rests on
+            if remote.boxy(side - 0.27, y + 0.30, 0.05, 0.18, 0.03) < 0.0 { .Some(gold(x, y)) } else { .None }
+        }
+    }
+}
+
+/// A piece with `fine` dots for each 1, as a layer wants it: red first in memory, and dimmed by how see-through it is.
+fn Piece.draw(p: Piece, fine: f64) -> Dots {
+    let r = p.area()
+    let (w, h) = (std.f64.ceil(r.w * fine).to_u64(), std.f64.ceil(r.h * fine).to_u64())
+    let d = Dots.new(w, h, 0)
+    for j in 0..h {
+        for i in 0..w {
+            let (red, green, blue, hits) = (0.0f64, 0.0f64, 0.0f64, 0u32)
+            // Smooth edges: 9 places in every dot
+            for k in 0..9u64 {
+                let x = r.x + (i.to_f64() + ((k % 3).to_f64() + 0.5) / 3.0) * r.w / w.to_f64()
+                let y = r.y + (j.to_f64() + ((k / 3).to_f64() + 0.5) / 3.0) * r.h / h.to_f64()
+                if p.paint(x, y) is .Some(c) { red += c.r; green += c.g; blue += c.b; hits += 1 }
+            }
+            if hits == 0 { continue }
+            let n = hits.to_f64()
+            let color = (hits * 255 / 9) << 24
+            for (v, place) in [(red, 0u32), (green, 8u32), (blue, 16u32)] { color = color | (remote.byte(v / n).to_u32() * hits / 9) << place }
+            d.px[j * w + i] = color
+        }
+    }
+    d
+}
+
+test "the phone is where it should be, with nothing around it" {
+    assert Piece.Spiral.paint(0.0, DIAL) is .Some(_) && Piece.Spiral.paint(0.18, DIAL + 0.18) is .None
+    assert Piece.Receiver.paint(0.0, -0.53) is .Some(_) && Piece.Receiver.paint(0.0, -0.3) is .None
+    assert Piece.Body.paint(0.0, 0.8) is .Some(_) && Piece.Body.paint(0.8, -0.2) is .None
+    let d = Piece.Spiral.draw(50.0)
+    assert d.w == 18 && d.h == 18 && d.px[0] == 0 && d.px[9 * 18 + 9] >> 24 == 255
+}
+
+/// `all` holds the pieces. `ringing` is whether the PC is calling.
+pub struct Phone { all: Obj, body: Obj, spiral: Obj, receiver: Obj, ringing: bool }
+
+/// `unit` is how many of the Mac's points a 1 is, and `dots` how many dots its screen has for a point.
+pub fn Phone.new(unit: f64, dots: f64, space: u64) -> Phone needs { App, Box, Art, Cf, Input, Sys, std.Unsafe } {
+    let made = [App.init(App.alloc(Box.plain())), App.init(App.alloc(Box.plain())), App.init(App.alloc(Box.plain())), App.init(App.alloc(Box.plain()))]
+    let p = Phone { all: made[0], body: made[1], spiral: made[2], receiver: made[3], ringing: false }
+    for (l, piece) in [(p.body, Piece.Body), (p.spiral, Piece.Spiral), (p.receiver, Piece.Receiver)] {
+        put(l, piece.draw(unit * dots), space)
+        Box.add(p.all, l)
+        // The one above keeps it
+        Cf.release(l.raw)
+    }
+    p.place(0.0, 0.0, unit)
+    p
+}
+
+/// How wide and high it is.
+pub fn Phone.size(unit: f64) -> Size { Size { w: ACROSS * unit, h: (BOTTOM - TOP) * unit } }
+
+/// Put its lower left corner there.
+pub fn Phone.place(p: Phone, x: f64, y: f64, unit: f64) needs { Box } {
+    let size = Phone.size(unit)
+    Box.place(p.all, Rect { x, y, w: size.w, h: size.h })
+    for (l, piece) in [(p.body, Piece.Body), (p.spiral, Piece.Spiral), (p.receiver, Piece.Receiver)] {
+        let r = piece.area()
+        // The Mac counts from the bottom
+        Box.place(l, Rect { x: (r.x + ACROSS / 2.0) * unit, y: (BOTTOM - r.y - r.h) * unit, w: r.w * unit, h: r.h * unit })
+    }
+}
+
+/// Begin to wait. It has to be on the screen, or macOS forgets the movement.
+pub fn Phone.wait(mut p: Phone) needs { App, Box, Sys, std.Unsafe } {
+    p.ringing = false
+    Box.still(p.receiver)
+    Box.still(p.spiral)
+    if !calm() { sway(p.spiral, "transform.rotation.z", 0.0, -6.283185, 7.0, false) }
+}
+
+/// The PC calls.
+pub fn Phone.ring(mut p: Phone) needs { App, Box, Sys, std.Unsafe } {
+    if p.ringing { return }
+    p.ringing = true
+    if calm() { return }
+    sway(p.receiver, "transform.rotation.z", -0.05, 0.05, 0.045, true)
+    sway(p.receiver, "transform.translation.y", 2.0, 5.0, 0.07, true)
+}
+
+/// Whether they told macOS to move less.
+fn calm() -> bool needs { Box } { Box.reduce(Box.workspace(Box.workspace_class())) }
+
+/// Let macOS change something about a layer over and over.
+fn sway(l: Obj, what: str, from: f64, to: f64, seconds: f64, back: bool) needs { App, Box, Sys, std.Unsafe } {
+    let m = Box.motion(Box.motion_class(), text(what))
+    Box.from(m, Box.number(Box.number_class(), from))
+    Box.to(m, Box.number(Box.number_class(), to))
+    Box.lasts(m, seconds)
+    Box.back(m, back)
+    Box.again(m, std.f32.INFINITY)
+    Box.keep(m, false)
+    Box.glide(l, m, text(what))
+}

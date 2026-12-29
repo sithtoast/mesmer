@@ -25,6 +25,23 @@ pub extern service Box {
     @objc("colorWithWhite:alpha:") fn gray(c: Obj, white: f64, alpha: f64) -> Obj;
     @objc("colorWithSRGBRed:green:blue:alpha:") fn color(c: Obj, r: f64, g: f64, b: f64, a: f64) -> Obj;
     @objc("CGColor") fn cg(c: Obj) -> Obj;
+    @objc("setAlignmentMode:") fn align(l: Obj, how: Obj);
+    /// Movement that macOS takes care of.
+    @objc_class("CABasicAnimation") fn motion_class() -> Obj;
+    @objc("animationWithKeyPath:") fn motion(c: Obj, what: Obj) -> Obj;
+    @objc_class("NSNumber") fn number_class() -> Obj;
+    @objc("numberWithDouble:") fn number(c: Obj, v: f64) -> Obj;
+    @objc("setFromValue:") fn from(m: Obj, v: Obj);
+    @objc("setToValue:") fn to(m: Obj, v: Obj);
+    @objc("setDuration:") fn lasts(m: Obj, seconds: f64);
+    @objc("setAutoreverses:") fn back(m: Obj, yes: bool);
+    @objc("setRepeatCount:") fn again(m: Obj, times: f32);
+    @objc("setRemovedOnCompletion:") fn keep(m: Obj, yes: bool);
+    @objc("addAnimation:forKey:") fn glide(l: Obj, m: Obj, name: Obj);
+    @objc("removeAllAnimations") fn still(l: Obj);
+    @objc_class("NSWorkspace") fn workspace_class() -> Obj;
+    @objc("sharedWorkspace") fn workspace(c: Obj) -> Obj;
+    @objc("accessibilityDisplayShouldReduceMotion") fn reduce(w: Obj) -> bool;
 }
 
 /// What the box says. `part` is how much is done, from 0 to 1, or below 0 for no bar.

@@ -2,4 +2,5 @@
 Package {
     name: "icon"
     entry: "icon.main"
+    deps: [Dep { name: "remote", source: .Path { path: "../core" } }]
 }
