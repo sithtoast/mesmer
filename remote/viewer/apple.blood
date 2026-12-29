@@ -14,6 +14,7 @@ pub extern service Sys {
 pub extern service Queue {
     fn new(name: u64, kind: u64) -> u64 = "dispatch_queue_create";
     fn run(queue: u64, arg: u64, work: std.ffi.CFn<fn(u64) -> ()>) = "dispatch_async_f";
+    @c_symbol("remote_open_pin") fn open_pin() -> std.ffi.CFn<fn(u64) -> ()>;
     @c_symbol("remote_fetch_buffer") fn fetch() -> std.ffi.CFn<fn(u64) -> ()>;
 }
 

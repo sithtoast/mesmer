@@ -154,6 +154,11 @@ fn begin(session: u32, orders: str) -> Pair needs { std.sys.Random, std.sys.Env,
 /// Start this program again on the ordinary desktop, as `job`, with a pipe in each direction. Returns the
 /// process, the pipe to it and the pipe from it. `room` is how much fits, so that writing never waits.
 pub fn start_helper(token: u64, job: str, room: u32, step: str) -> (u64, u64, u64) needs { Sys, Rights, std.Unsafe } fails { WinError } {
+    start_helper_on(token, job, "winsta0\\default", room, step)?
+}
+
+/// The same on another desktop.
+pub fn start_helper_on(token: u64, job: str, desktop: str, room: u32, step: str) -> (u64, u64, u64) needs { Sys, Rights, std.Unsafe } fails { WinError } {
     let sa = security(0, true)
     defer Sys.free(sa)
     let (in_reader, in_writer, out_reader, out_writer): (u64, u64, u64, u64) = (0, 0, 0, 0)
@@ -166,7 +171,7 @@ pub fn start_helper(token: u64, job: str, room: u32, step: str) -> (u64, u64, u6
     // Our ends stay ours, or the pipes would never look closed
     yes(Rights.set_handle(in_writer, 1, 0), "keep a pipe to ourselves")?
     yes(Rights.set_handle(out_reader, 1, 0), "keep a pipe to ourselves")?
-    let p = run_as(token, "\"${exe_path()?}\" $job $in_reader $out_writer", "winsta0\\default", true, 0, step)?
+    let p = run_as(token, "\"${exe_path()?}\" $job $in_reader $out_writer", desktop, true, 0, step)?
     (p, in_writer, out_reader)
 }
 

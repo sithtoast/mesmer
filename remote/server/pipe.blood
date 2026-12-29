@@ -57,6 +57,10 @@ pub const N_MOUSE: u8 = 45
 pub const N_PACE: u8 = 46
 /// HDR. Network to screen: 1 if the viewer wants it, else 0. The other way: how the screen is, ready for the viewer.
 pub const N_HDR: u8 = 47
+/// The lock screen. Network to screen to the part that watches it: 1 if the viewer wants to know, and a PIN as the viewer
+/// sent it. The other way: one of `LOCK_`, and how a PIN went, ready for the viewer.
+pub const N_LOCK: u8 = 48
+pub const N_PIN: u8 = 49
 const MOST: u64 = 16777216
 
 pub struct Note { kind: u8, body: Vec<u8> }

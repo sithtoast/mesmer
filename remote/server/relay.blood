@@ -15,6 +15,8 @@ struct Link { me: [u8; 32], peer: [u8; 32], to: std.sys.SocketAddr, saved: Vec<s
     pad: remote.PadIn, pad_test: u8
     /// Whether the viewer wants our own mouse, and how that is going.
     mouse: Option<u8>, mouse_is: u8
+    /// Whether the viewer wants to know about the lock screen, how that is, and the last PIN's number and how it went.
+    lock: Option<u8>, lock_is: u8, pin: Option<u32>, pin_is: u8
     /// Whether the viewer wants HDR, and what to tell it about the screen, if that's known.
     hdr: Option<u8>, glow: Vec<u8>
     /// What the viewer wants to hear, and the sound on its way.
@@ -140,6 +142,8 @@ fn Link.handle(mut l: Link, fd: std.os.Fd, mut screen: Pipe, p: [u8]) needs { st
         l.pad_test = 0
         l.mouse = .None
         l.hdr = .None
+        l.lock = .None
+        l.lock_is = remote.LOCK_UNKNOWN
         l.pointed_at = 0
         l.again = 0
         l.unsent = 0
@@ -200,6 +204,20 @@ fn Link.handle(mut l: Link, fd: std.os.Fd, mut screen: Pipe, p: [u8]) needs { st
     if m[0] == remote.MSG_HDR && m.len() == 2 {
         if !(l.hdr is .Some(old) && old == m[1]) { l.hdr = .Some(m[1]); screen.send(N_HDR, [m[1]]) }
         if l.glow.len() > 0 { l.send(fd, l.glow)? }
+    }
+    if m[0] == remote.MSG_LOCK && m.len() == 2 {
+        if !(l.lock is .Some(old) && old == m[1]) { l.lock = .Some(m[1]); l.lock_is = remote.LOCK_UNKNOWN; screen.send(N_LOCK, [m[1]]) }
+        l.send(fd, [remote.MSG_LOCK, l.lock_is])?
+    }
+    if remote.unpack_pin(m) is .Some((number, pin)) {
+        let known = l.pin is .Some(old) && old == number
+        // Each number goes on once, however often it comes
+        if !known && !pin.is_empty() {
+            l.pin = .Some(number)
+            l.pin_is = remote.PIN_TRYING
+            screen.send(N_PIN, m)
+        }
+        if known || !pin.is_empty() { l.send(fd, remote.pack_pin(number, [l.pin_is]))? }
     }
     if m[0] == remote.MSG_ABOUT { l.send(fd, remote.pack_version())? }
     if m[0] == remote.MSG_WANT_SHAPE && m.len() == 9 {
@@ -288,6 +306,8 @@ fn Link.pass(mut l: Link, fd: std.os.Fd, n: Note) needs { std.sys.Net, Sys } fai
     }
     if n.kind == N_PACE && n.body.len() == 5 { l.send(fd, n.body)? }
     if n.kind == N_MOUSE && n.body.len() == 1 { l.mouse_is = n.body[0]; if l.mouse is .Some(_) { l.send(fd, [remote.MSG_MOUSE, l.mouse_is])? } }
+    if n.kind == N_LOCK && n.body.len() == 1 { l.lock_is = n.body[0]; if l.lock is .Some(_) { l.send(fd, [remote.MSG_LOCK, l.lock_is])? } }
+    if n.kind == N_PIN && remote.unpack_pin_news(n.body) is .Some((number, how)) && l.pin is .Some(last) && last == number { l.pin_is = how; l.send(fd, n.body)? }
     if n.kind == N_HDR && remote.unpack_glow(n.body) is .Some(_) { l.glow = n.body.clone(); if l.hdr is .Some(_) { l.send(fd, l.glow)? } }
     if n.kind == N_FULL && n.body.len() == 4 { l.full = std.bytes.load_u32_le(n.body, 0).to_u64() }
     if n.kind == N_COPIED && l.live { let _ = l.clip_out.put(n.body) }
@@ -395,7 +415,7 @@ pub fn run_relay(screen_h: u64, leash: u64, sound_h: u64) -> u32 needs { std.sys
     if !(grown is .Some(ok) && ok) { screen.send(N_LOG, std.bytes.of_str("Windows didn't enlarge the send buffer, so big frames may lose pieces")) }
     let l = Link { me: remote.arr32(remote.unhex(orders[0])?), peer: remote.arr32(remote.unhex(orders[1])?), to: saved[0], saved: saved.clone(), places: saved.clone(), name: orders[3].clone(), lookup: Lookup { room: 0, done: Sys.new_event(0, 0, 0, 0), next: now() + 2000000 }, tries: 0,
         hellos: [], session: remote.Session.unused(), live: false, asked: 0, heard: 0, outbox: remote.Outbox.new(), again: 0, unsent: 0, id: 0,
-        hands: remote.InputIn.new(), pad: remote.PadIn.new(), pad_test: 0, mouse: .None, mouse_is: remote.MOUSE_NONE, hdr: .None, glow: [], shapes: [], shows: true, pointed_at: 0, screen_w: 0,
+        hands: remote.InputIn.new(), pad: remote.PadIn.new(), pad_test: 0, mouse: .None, mouse_is: remote.MOUSE_NONE, lock: .None, lock_is: remote.LOCK_UNKNOWN, pin: .None, pin_is: remote.PIN_UNSURE, hdr: .None, glow: [], shapes: [], shows: true, pointed_at: 0, screen_w: 0,
         clip_out: remote.ClipOut.new(), clip_in: remote.ClipIn.new(), wish: .None, view: .None, offer_out: remote.ClipOut.of(remote.MSG_OFFER), offer_in: remote.ClipIn.of(remote.MSG_OFFER), puller: remote.Puller.new(0), run: 0, ahead: remote.Ahead.new(), hear: .None, sound: remote.SoundOut.new(), health: remote.Governor.new(), told: 1000, full: 30000000, bits: 0 }
     let timer = Sys.new_timer(0, 0, 2, 0x1F0003)
     // Frame numbers must not wrap around, so start afresh long before

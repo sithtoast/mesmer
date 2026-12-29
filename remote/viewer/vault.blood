@@ -131,11 +131,16 @@ fn wrapped_name() -> u64 needs { Sys, Vault, std.Unsafe } {
     Vault.text(0, c, UTF8)
 }
 
-/// Store the list, locked with a new key. Needs no Touch ID, only opening does.
-pub fn save(all: Vec<Pairing>) needs { std.sys.Env, std.sys.Fs, Sys, Cf, Vault, std.Unsafe } fails { AppleError, std.NotFound, std.sys.IoError } {
+/// Who may open something: anyone who can use this Mac, with Touch ID or the password, or only the fingers that Touch ID
+/// knows today. With one more finger it can't be opened any more.
+pub const ANYONE_HERE: u64 = 1
+pub const THESE_FINGERS: u64 = 8
+
+/// Lock something with a new key of its own. Needs no Touch ID, only opening does. Returns what goes in a file.
+pub fn seal(what: [u8], who: u64) -> str needs { Sys, Cf, Vault, std.Unsafe } fails { AppleError } {
     let err: u64 = 0
-    // 1: someone has to be there, with Touch ID or the password. 1 << 30: for using a private key.
-    let rules = check(Vault.rules(0, Vault.k_unlocked().read(), 0x40000001, mut err), err, "make rules for the key")?
+    // 1 << 30: for using a private key
+    let rules = check(Vault.rules(0, Vault.k_unlocked().read(), 0x40000000 | who, mut err), err, "make rules for the key")?
     defer Cf.release(rules)
     let private = new_dict()
     defer Cf.release(private)
@@ -159,28 +164,23 @@ pub fn save(all: Vec<Pairing>) needs { std.sys.Env, std.sys.Fs, Sys, Cf, Vault, 
     let wrapped = check(Vault.find(about, name), 0, "store the enclave key")?
     let public = check(Vault.public(key), 0, "read the enclave's public key")?
     defer Cf.release(public)
-    let list = std.bytes.of_str(pack_pcs(all))
-    let plain = Vault.data(0, list, list.len().to_i64())
+    let plain = Vault.data(0, what, what.len.to_i64())
     defer Cf.release(plain)
     let locked = check(Vault.encrypt(public, Vault.k_how().read(), plain, mut err), err, "lock the keys")?
     defer Cf.release(locked)
-    let dir = ours("")?
-    // Only this user may look inside
-    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? }
-    // In one go, so that the old list is there until the new one is complete
-    std.sys.write_text(ours("pcs.new")?, "${remote.hex(bytes_of(wrapped))}\n${remote.hex(bytes_of(locked))}\n")?
-    std.sys.Fs.rename(ours("pcs.new")?, ours("pcs")?)?
+    "${remote.hex(bytes_of(wrapped))}\n${remote.hex(bytes_of(locked))}\n"
 }
 
-/// Unlock the list. macOS asks for Touch ID or the password once, and this waits for it.
-pub fn unlock() -> Vec<Pairing> needs { std.sys.Env, std.sys.Fs, Sys, Cf, Vault, std.Unsafe } fails { AppleError, std.NotFound, std.sys.IoError, std.Malformed, remote.BadPacket } {
-    let lines = std.text.split(std.sys.Fs.read_text(ours(if std.sys.Fs.exists(ours("pcs")?)? { "pcs" } else { "paired" })?)?, "\n")
+/// The two parts of such a file, for `open_sealed`. Release both.
+pub fn read_sealed(file: str) -> (u64, u64) needs { Vault } fails { remote.BadPacket } {
+    let lines = std.text.split(file, "\n")
     if lines.len() < 2 { fail remote.BadPacket {} }
     let (w, l) = (remote.unhex(lines[0])?, remote.unhex(lines[1])?)
-    let wrapped = Vault.data(0, w, w.len().to_i64())
-    defer Cf.release(wrapped)
-    let locked = Vault.data(0, l, l.len().to_i64())
-    defer Cf.release(locked)
+    (Vault.data(0, w, w.len().to_i64()), Vault.data(0, l, l.len().to_i64()))
+}
+
+/// Open what `seal` locked. macOS asks for a finger or the password, and this waits for it. Release what it returns.
+pub fn open_sealed(wrapped: u64, locked: u64) -> u64 needs { Sys, Cf, Vault, std.Unsafe } fails { AppleError } {
     let attrs = new_dict()
     defer Cf.release(attrs)
     let name = wrapped_name()
@@ -194,7 +194,28 @@ pub fn unlock() -> Vec<Pairing> needs { std.sys.Env, std.sys.Fs, Sys, Cf, Vault,
     let err: u64 = 0
     let key = check(Vault.load_key(none, attrs, mut err), err, "load the enclave key")?
     defer Cf.release(key)
-    let plain = check(Vault.decrypt(key, Vault.k_how().read(), locked, mut err), err, "unlock the keys")?
+    check(Vault.decrypt(key, Vault.k_how().read(), locked, mut err), err, "unlock the keys")?
+}
+
+/// Write a file of ours in one go, so that the old one is there until the new one is complete.
+pub fn write_ours(name: str, s: str) needs { std.sys.Env, std.sys.Fs } fails { std.NotFound, std.sys.IoError } {
+    let dir = ours("")?
+    // Only this user may look inside
+    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+    std.sys.write_text(ours("$name.new")?, s)?
+    std.sys.Fs.rename(ours("$name.new")?, ours(name)?)?
+}
+
+/// Store the list.
+pub fn save(all: Vec<Pairing>) needs { std.sys.Env, std.sys.Fs, Sys, Cf, Vault, std.Unsafe } fails { AppleError, std.NotFound, std.sys.IoError } {
+    write_ours("pcs", seal(std.bytes.of_str(pack_pcs(all)), ANYONE_HERE)?)?
+}
+
+/// Unlock the list, with Touch ID or the password once.
+pub fn unlock() -> Vec<Pairing> needs { std.sys.Env, std.sys.Fs, Sys, Cf, Vault, std.Unsafe } fails { AppleError, std.NotFound, std.sys.IoError, std.Malformed, remote.BadPacket } {
+    let (wrapped, locked) = read_sealed(std.sys.Fs.read_text(ours(if std.sys.Fs.exists(ours("pcs")?)? { "pcs" } else { "paired" })?)?)?
+    defer { Cf.release(wrapped); Cf.release(locked) }
+    let plain = open_sealed(wrapped, locked)?
     defer Cf.release(plain)
     let all = unpack_pcs(bytes_of(plain))?
     if all.len() == 0 { fail remote.BadPacket {} }

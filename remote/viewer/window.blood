@@ -292,9 +292,9 @@ pub fn open_window(title: str) -> Window needs { Sys, Gpu, App, Cf, Queue, std.U
     Window { app, window, layer, queue, mode, ci, ci_opts, rgb: Gpu.device_rgb(), w: 0, h: 0, fetcher: Queue.new(0, 0), shared, asked: false, cursor: 0, inside: false, picked: 0, captured: false, peak: 0, lens: Lens.new(), crop: Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 } }
 }
 
-/// What a key does together with Control, Option and Command: G, both plus keys, both minus keys, and 0.
+/// What a key does together with Control, Option and Command: G, U, both plus keys, both minus keys, and 0.
 fn own_key(code: u16) -> Option<i64> {
-    match code { 5 => .Some(GAME), 24 | 69 => .Some(NEARER), 27 | 78 => .Some(FARTHER), 29 | 82 => .Some(WHOLE), _ => .None }
+    match code { 5 => .Some(GAME), 32 => .Some(UNLOCK), 24 | 69 => .Some(NEARER), 27 | 78 => .Some(FARTHER), 29 | 82 => .Some(WHOLE), _ => .None }
 }
 
 /// Magnify more or less, or show everything again.

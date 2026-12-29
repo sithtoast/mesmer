@@ -340,13 +340,16 @@ fn watch(all: Vec<Pairing>, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
     let menus = open_menus(win)
     let book = Book.new(all, Panel.new(menus, win))
     let about = Panel.new(menus, win)
+    // For unlocking with Touch ID, and the window that asks for the PIN
+    let key = Key.new()
+    let asker = Panel.new(menus, win)
     let d = Door.new()
     let choice = load_choice(book.id())
     // Another PC is shown as soon as this has its number. The last one is opened the same way.
     let next: Option<u64> = if book.all.len() > 0 { .Some(book.now) } else { .None }
     if next is .None { win.set_title("Pairing with a PC") }
     if pair { book.pair()? }
-    menus.list(book.names(), book.now)
+    menus.list(book.names(), book.now, key.saved)
     // When the wait for this PC began, and whether the window kept the keyboard after it opened
     let turned = Sys.now()
     let (had_keys, settled) = (false, false)
@@ -424,7 +427,7 @@ fn watch(all: Vec<Pairing>, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
         match news {
             .Quit => { say("Not paired."); break }
             .Go(i) => next = .Some(i)
-            .Changed => { menus.list(book.names(), book.now); if !d.live { win.set_title(waiting(book.name())) } }
+            .Changed => { menus.list(book.names(), book.now, key.saved); if !d.live { win.set_title(waiting(book.name())) } }
             .Nothing => {}
         }
         // When another Mesmer has just closed, macOS may give the keyboard to the app behind it, a moment after we got
@@ -438,10 +441,12 @@ fn watch(all: Vec<Pairing>, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
             win.capture(false, mut hands)
             files.stop(t)
             book.turn(to)
+            key.turn(book.id())
+            if asker.is_open() { asker.wipe(); asker.close() }
             d.turn(fd, book.all[book.now])?
             choice = choice.moving_to(load_choice(book.id()))
             choice.store(book.id())
-            menus.list(book.names(), book.now)
+            menus.list(book.names(), book.now, key.saved)
             menus.mark(choice, game)
             strip.grip.shut()
             win.set_title(waiting(book.name()))
@@ -462,7 +467,12 @@ fn watch(all: Vec<Pairing>, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
         if win.lens.zoom > 1.0 && !told_zoom { told_zoom = true; referee.say("The picture is magnified, and follows the mouse", "Control-Option-Command-0 shows all of it again", t) }
         // The PC lets go of everything after a silence like this. The next key brings Shift and so on back.
         if t > d.heard + 1.5 { hands.let_go() }
-        for e in hands.take() { if d.live { out.push(e) } }
+        for e in hands.take() { if d.live && !key.busy() { out.push(e) } }
+        let (orders, escape) = key.go_on(d.live, t)
+        for m in orders { d.send(fd, m)? }
+        // As if someone had pressed it here
+        if escape { for down in [true, false] { out.push(remote.Event { kind: remote.KEY, down, code: 1, x: 0, y: 0 }) } }
+        if key.news() is .Some((head, more)) { referee.say(head, more, t) }
         if d.live { for m in out.messages(micros(t)) { d.send(fd, m)? } }
         if !open || win.picked == CLOSE { break }
         if win.picked != 0 {
@@ -478,6 +488,24 @@ fn watch(all: Vec<Pairing>, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
             if win.picked == PAIR { if book.all.len() < MOST_PCS { book.pair()? } else { referee.say("There's no room for another PC", "Forget one of them first", t) } }
             if win.picked == MANAGE { book.manage() }
             win.magnify(win.picked)
+            if win.picked == UNLOCK { if key.saved { key.begin(d.live, t) } else { asker.ask_pin(book.name(), "") } }
+            if win.picked == KEEP_PIN {
+                if key.saved { key.drop_pin(); menus.list(book.names(), book.now, false); referee.say("The PIN is deleted", "You type it on the PC again", t) } else { asker.ask_pin(book.name(), "") }
+            }
+            if win.picked == NO_PIN { asker.wipe(); asker.close() }
+            if win.picked == SAVE_PIN && asker.is_open() {
+                let typed = asker.typed()
+                if !remote.is_pin(typed) { asker.ask_pin(book.name(), "A PIN has at least 4 characters and no spaces.") } else {
+                    asker.wipe()
+                    asker.close()
+                    try { key.keep(typed)?; referee.say("The PIN is kept", "Control-Option-Command-U unlocks the PC with Touch ID", t) } catch {
+                        AppleError { status, .. } => referee.say("The PIN can't be kept ($status)", "This needs a Mac with Touch ID", t)
+                        std.NotFound {} | std.sys.IoError { .. } => referee.say("The PIN can't be kept", "Its file can't be written", t)
+                    }
+                    menus.list(book.names(), book.now, key.saved)
+                    win.front()
+                }
+            }
             if win.picked == FETCH { files.fetch(t) }
             if win.picked == HALT { files.stop(t) }
             if win.picked == PAD_TEST { pad_test = if pad_test == 255 { 1 } else { pad_test + 1 } }
@@ -518,6 +546,8 @@ fn watch(all: Vec<Pairing>, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
             d.send(fd, choice.wish(win.screen_size()).pack())?
             d.send(fd, [remote.MSG_HDR, if choice.hdr && win.can_glow() { 1 } else { 0 }])?
             if pc_version is .None { d.send(fd, [remote.MSG_ABOUT])? }
+            // Nothing watches the lock screen unless there's a PIN for it
+            d.send(fd, [remote.MSG_LOCK, if key.saved { 1 } else { 0 }])?
         }
         if d.live && choice.share && t > looked + 0.1 {
             looked = t
@@ -602,6 +632,7 @@ fn watch(all: Vec<Pairing>, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
                 pad_test = 0
                 mouse_is = .None
                 pc_version = .None
+                key.fresh()
                 clipboard.start()
                 files.start(Sys.now())
                 player.start()
@@ -616,6 +647,9 @@ fn watch(all: Vec<Pairing>, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
             if m[0] == remote.MSG_MOUSE && m.len() == 2 { mouse_is = .Some(m[1]) }
             if remote.read_version(m) is .Some(v) { if pc_version is .None { say("The PC runs $v") }; pc_version = .Some(v) }
             if remote.unpack_glow(m) is .Some(g) { glow = g }
+            let had = key.saved
+            key.hear(m, Sys.now())
+            if had && !key.saved { menus.list(book.names(), book.now, false) }
             pace.count(m)
             out.confirmed(m)
             pointer.hear(m)

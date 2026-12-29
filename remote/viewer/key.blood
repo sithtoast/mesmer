@@ -1,0 +1,225 @@
+/// Unlocking the PC with Touch ID. It's off until someone saves the PC's PIN here. The PIN is in a file that's of no use
+/// by itself: it's encrypted to a key of its own in the Mac's Secure Enclave, which only decrypts it for a finger that
+/// Touch ID knew when it was saved. Each unlocking asks for the finger again, and types the PIN once at most.
+namespace viewer
+
+/// Where an unlocking is. `Opening` waits for Windows to ask for the PIN, `Touching` for the finger, `Again` for Windows
+/// once more, as it may have gone back to its clock, and `Sent` for how it went.
+@derive(Copy, Eq)
+enum Step { Idle, Opening, Touching, Again, Sent }
+
+/// `saved` is whether there is a PIN for this PC, and `lock` how its lock screen is, if it said so. `since` is when the
+/// step began. `shared` is what the other thread works on, or 0: the file's two parts, the answer and an error.
+pub struct Key { id: str, saved: bool, lock: Option<u8>, step: Step, since: f64, asked: f64, shared: u64, thread: u64, stale: bool, pin: Vec<u8>, number: u32, got_it: bool, said: Option<(str, str)> }
+
+fn pin_file(id: str) -> str { "pin-$id" }
+
+/// Delete a PC's PIN.
+pub fn forget_pin(id: str) needs { std.sys.Env, std.sys.Fs } { std.sys.Fs.remove(ours(pin_file(id)) ?? return) ?? () }
+
+pub fn Key.new() -> Key needs { Queue } {
+    Key { id: "", saved: false, lock: .None, step: .Idle, since: 0.0, asked: 0.0, shared: 0, thread: Queue.new(0, 0), stale: false, pin: [], number: 0, got_it: false, said: .None }
+}
+
+/// Another PC is shown.
+pub fn Key.turn(mut k: Key, id: str) needs { std.sys.Env, std.sys.Fs } {
+    k.quit()
+    k.id = id.clone()
+    k.saved = std.sys.Fs.exists(ours(pin_file(id)) ?? "") ?? false
+    k.lock = .None
+}
+
+/// The PC called, so whatever was going on before is over.
+pub fn Key.fresh(mut k: Key) { if k.step != .Idle { k.quit() }; k.lock = .None }
+
+fn Key.quit(mut k: Key) {
+    // The finger may still be on its way. Its answer then isn't wanted.
+    if k.step == .Touching { k.stale = true }
+    k.step = .Idle
+    k.wipe()
+}
+
+fn Key.wipe(mut k: Key) { for i in 0..k.pin.len() { k.pin[i] = 0 }; k.pin = [] }
+
+fn Key.go(mut k: Key, to: Step, t: f64) { k.step = to; k.since = t }
+
+fn Key.end(mut k: Key, head: str, more: str) { k.quit(); k.said = .Some((head.clone(), more.clone())) }
+
+/// What to tell the person, once.
+pub fn Key.news(mut k: Key) -> Option<(str, str)> { let n = k.said.clone(); k.said = .None; n }
+
+/// Whether keys shouldn't go to the PC now, because they'd get between those of the PIN.
+pub fn Key.busy(k: Key) -> bool { k.step == .Sent }
+
+/// Keep a PIN for this PC.
+pub fn Key.keep(mut k: Key, pin: str) needs { std.sys.Env, std.sys.Fs, Sys, Cf, Vault, std.Unsafe } fails { AppleError, std.NotFound, std.sys.IoError } {
+    write_ours(pin_file(k.id), seal(std.bytes.of_str(pin), THESE_FINGERS)?)?
+    k.saved = true
+    k.lock = .None
+}
+
+pub fn Key.drop_pin(mut k: Key) needs { std.sys.Env, std.sys.Fs } {
+    forget_pin(k.id)
+    k.saved = false
+    k.quit()
+}
+
+/// The person wants the PC unlocked. `saved` has been looked at before.
+pub fn Key.begin(mut k: Key, live: bool, t: f64) {
+    if k.step != .Idle || k.shared != 0 { return }
+    if !live { k.said = .Some(("Not connected to the PC", "It can be unlocked once it has called")); return }
+    if k.lock is .Some(remote.LOCK_OPEN) { k.said = .Some(("The PC isn't locked", "There's nothing to unlock")); return }
+    k.go(.Opening, t)
+}
+
+/// What the PC says about its lock screen and the PIN.
+pub fn Key.hear(mut k: Key, m: [u8], t: f64) needs { std.sys.Env, std.sys.Fs } {
+    if m.len == 2 && m[0] == remote.MSG_LOCK && k.saved {
+        let was = k.lock
+        k.lock = .Some(m[1])
+        let locked = m[1] == remote.LOCK_CLOCK || m[1] == remote.LOCK_PIN
+        let before = was is .Some(w) && (w == remote.LOCK_CLOCK || w == remote.LOCK_PIN || w == remote.LOCK_OTHER)
+        if locked && !before && k.step == .Idle { k.said = .Some(("The PC is locked", "Control-Option-Command-U unlocks it with Touch ID")) }
+    }
+    if k.step == .Sent && remote.unpack_pin_news(m) is .Some((number, how)) && number == k.number {
+        k.got_it = true
+        k.wipe()
+        match how {
+            remote.PIN_TRYING => {}
+            remote.PIN_GOOD => k.quit()
+            remote.PIN_BAD => { k.drop_pin(); k.end("Windows didn't accept the PIN", "It's deleted here, so it won't be tried again. Save the right one to go on") }
+            remote.PIN_UNUSED => k.end("The PIN wasn't entered", "Windows didn't take it. Look at what it says there, or try again")
+            _ => k.end("It isn't clear whether that worked", "If the PC is still locked, look at what Windows says there")
+        }
+    }
+}
+
+/// What to do now: messages for the PC, and whether to press Escape there, which opens the page behind the clock.
+pub fn Key.go_on(mut k: Key, live: bool, t: f64) -> (Vec<Vec<u8>>, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Random, Sys, Cf, Queue, Vault, std.Unsafe } {
+    let out: Vec<Vec<u8>> = []
+    let answer = k.answer()
+    if k.step == .Idle { return (out, false) }
+    if !live { k.end("The connection broke off", "The PC may still be locked"); return (out, false) }
+    let ready = k.lock is .Some(remote.LOCK_PIN)
+    let escape = false
+    if k.step == .Opening || k.step == .Again {
+        if k.lock is .Some(remote.LOCK_OPEN) { k.quit(); return (out, false) }
+        if ready {
+            if k.step == .Opening { k.touch(t) } else {
+                k.number = std.bytes.load_u32_le(std.sys.Random.bytes(4) ?? { k.end("Nothing was sent", "This Mac has no random numbers"); return (out, false) }, 0)
+                k.got_it = false
+                k.asked = 0.0
+                k.go(.Sent, t)
+            }
+        } else if k.lock is .Some(remote.LOCK_CLOCK) && t > k.asked + 1.5 { k.asked = t; escape = true }
+        else if t > k.since + 5.0 {
+            if k.lock is .None { k.end("This needs a newer server", "Update server.exe on the PC") }
+            else { k.end("Windows isn't asking for the PIN", "Choose the PIN under Sign-in options there, then try again") }
+        }
+    }
+    if k.step == .Touching && answer is .Some(a) {
+        match a {
+            .Pin(p) => { k.pin = p; k.go(.Again, t) }
+            .No => k.end("The PC stays locked", "Touch ID didn't approve it. If fingers were added to it since, save the PIN again")
+            .Broken(code) => k.end("The saved PIN can't be opened ($code)", "Fingers may have been added to Touch ID since. Save the PIN again")
+        }
+    }
+    if k.step == .Sent && t > k.asked + 0.25 {
+        k.asked = t
+        // Until the PC has it. Then it's gone from here, and this only asks how it goes.
+        out.push(remote.pack_pin(k.number, k.pin))
+        if t > k.since + 45.0 || (!k.got_it && t > k.since + 5.0) { k.end("The PC doesn't answer", "It may still be locked") }
+    }
+    (out, escape)
+}
+
+enum Answer { Pin(Vec<u8>), No, Broken(i64) }
+
+/// Ask for the finger, on another thread, since that takes as long as the person does.
+fn Key.touch(mut k: Key, t: f64) needs { std.sys.Env, std.sys.Fs, Sys, Queue, Vault, std.Unsafe } {
+    let (wrapped, locked) = read_sealed(std.sys.Fs.read_text(ours(pin_file(k.id)) ?? "") ?? "") ?? { k.saved = false; k.end("The saved PIN is damaged", "Save it again"); return }
+    k.shared = Sys.calloc(4, 8)
+    let p = std.ffi.MutPtr.from_raw<u64>(k.shared)
+    p.write_at(0, wrapped)
+    p.write_at(1, locked)
+    k.stale = false
+    k.go(.Touching, t)
+    Queue.run(k.thread, k.shared, Queue.open_pin())
+}
+
+/// The other thread's answer, once it has one.
+fn Key.answer(mut k: Key) -> Option<Answer> needs { Sys, Cf, Vault, std.Unsafe } {
+    if k.shared == 0 { return .None }
+    let p = std.ffi.MutPtr.from_raw<u64>(k.shared)
+    let got = p.read_at(2)
+    if got == 0 { return .None }
+    std.sync.fence(.Acquire)
+    let code = 0 - p.read_at(3).to_i64()
+    for i in 0..2u64 { Cf.release(p.read_at(i)) }
+    Sys.free(k.shared)
+    k.shared = 0
+    let a: Answer = if got == 1 { if refused(code) { .No } else { .Broken(code) } } else {
+        let pin = bytes_of(got)
+        // Not left lying around in memory
+        let at = std.ffi.MutPtr.from_raw<u8>(Vault.data_at(got))
+        for i in 0..pin.len() { at.write_at(i, 0) }
+        Cf.release(got)
+        .Pin(pin)
+    }
+    if k.stale { k.stale = false; return .None }
+    .Some(a)
+}
+
+/// Whether the person said no, or it wasn't them. -128 is Cancel, -25293 that it wasn't approved, and the small ones are
+/// Touch ID's own: the wrong finger, Cancel twice over, macOS needing the screen, and too many wrong fingers.
+fn refused(code: i64) -> bool { code == -128 || code == -25293 || code == -8 || (code < 0 && code >= -4) }
+
+test "no approval isn't the same as a file that can't be opened" { assert refused(0 - 128) && refused(0 - 2) && !refused(0 - 7) && !refused(0 - 50) && !refused(0) }
+
+/// Runs on another thread. `shared` has the file's two parts, and gets the answer: the PIN, or 1 and an error's number
+/// without its sign.
+@c_fn("remote_open_pin")
+pub fn open_pin(shared: u64) {
+    provide { Sys, Cf, Vault, std.Unsafe } {
+        let p = std.ffi.MutPtr.from_raw<u64>(shared)
+        let answer = try { open_sealed(p.read_at(0), p.read_at(1))? } catch { AppleError { status, .. } => { p.write_at(3, (0 - status.to_i64()).to_u64()); 1 } }
+        std.sync.fence(.Release)
+        p.write_at(2, answer)
+    }
+}
+
+/// The window that asks for the PIN.
+pub fn Panel.ask_pin(mut p: Panel, name: str, wrong: str) needs { Sys, App, Cf, Menu, Box, Kit, std.Unsafe } {
+    p.begin(480.0, 236.0)
+    p.words("Keep the PIN of $name for Touch ID?", .Title, Rect { x: 20.0, y: 18.0, w: 440.0, h: 20.0 })
+    p.words("Mesmer can then type the PIN on the PC's lock screen, each time you approve it with Touch ID. This Mac could then unlock the PC by itself. Without it, nothing is stored and you type the PIN yourself.", .Body, Rect { x: 20.0, y: 44.0, w: 440.0, h: 52.0 })
+    p.secret(SAVE_PIN, Rect { x: 20.0, y: 108.0, w: 200.0, h: 24.0 })
+    p.words(if wrong.is_empty() { "The PIN of Windows Hello, not a password." } else { wrong }, .Small, Rect { x: 232.0, y: 112.0, w: 228.0, h: 30.0 })
+    p.words("It's locked by this Mac's Secure Enclave and only opens for the fingers that Touch ID knows now. If Windows doesn't accept it once, it's deleted.", .Small, Rect { x: 20.0, y: 144.0, w: 440.0, h: 32.0 })
+    p.button("Cancel", NO_PIN, "\u{1b}", Rect { x: 276.0, y: 190.0, w: 90.0, h: 28.0 })
+    p.button("Keep", SAVE_PIN, "\r", Rect { x: 370.0, y: 190.0, w: 90.0, h: 28.0 })
+    p.show("Unlock with Touch ID")
+    p.front()
+}
+
+test "an unlocking waits for Windows, and gives up when it should" {
+    let k = Key { id: "x", saved: true, lock: .None, step: .Idle, since: 0.0, asked: 0.0, shared: 0, thread: 0, stale: false, pin: [], number: 0, got_it: false, said: .None }
+    k.begin(false, 1.0)
+    assert k.step == .Idle && k.news() is .Some((h, _)) && h == "Not connected to the PC" && k.news() is .None
+    k.lock = .Some(remote.LOCK_OPEN)
+    k.begin(true, 1.0)
+    assert k.step == .Idle && k.news() is .Some((h, _)) && h == "The PC isn't locked"
+    k.lock = .Some(remote.LOCK_CLOCK)
+    k.begin(true, 1.0)
+    assert k.step == .Opening && !k.busy()
+    // The PC calls anew while the PIN is on its way
+    k.go(.Sent, 2.0)
+    k.pin = [49, 50]
+    assert k.busy()
+    k.fresh()
+    assert k.step == .Idle && k.pin.len() == 0 && k.lock is .None
+    // The finger's answer isn't wanted any more
+    k.go(.Touching, 3.0)
+    k.end("a", "b")
+    assert k.stale && k.step == .Idle
+}

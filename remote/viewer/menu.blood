@@ -56,6 +56,9 @@ pub const NERDS: i64 = 69
 pub const NEARER: i64 = 30
 pub const FARTHER: i64 = 31
 pub const WHOLE: i64 = 32
+/// Unlocking the PC with Touch ID, and whether the PIN for that is kept here.
+pub const UNLOCK: i64 = 33
+pub const KEEP_PIN: i64 = 34
 /// The PCs count up from here, and so do the buttons that rename and forget each.
 pub const PCS: i64 = 70
 pub const RENAMES: i64 = 80
@@ -65,6 +68,9 @@ pub const BACK: i64 = 100
 pub const DO: i64 = 101
 pub const COPY_THAT: i64 = 102
 pub const CLOSE_ABOUT: i64 = 103
+/// Save the PIN, or don't.
+pub const SAVE_PIN: i64 = 104
+pub const NO_PIN: i64 = 105
 /// Resolutions to choose from. Their items count up from 20. The PC uses the closest it has.
 pub const SIZES: [(u16, u16); 6] = [(3840, 2160), (5120, 1440), (2560, 1600), (2560, 1440), (1920, 1200), (1920, 1080)]
 
@@ -119,6 +125,8 @@ pub fn title_of(tag: i64) -> str {
         NEARER => "Magnify More"
         FARTHER => "Magnify Less"
         WHOLE => "Show the Whole Screen"
+        UNLOCK => "Unlock with Touch ID"
+        KEEP_PIN => "Keep This PC's PIN for Touch ID"
         PAIR => "Pair Another PC…"
         MANAGE => "Manage PCs…"
         _ => ""
@@ -193,11 +201,15 @@ fn add_item(m: Obj, title: str, tag: i64, action: u64, target: u64) needs { Sys,
     Menu.add(m, i)
 }
 
-/// List the PCs, with a check mark at the one that's shown.
-pub fn Menus.list(m: Menus, names: Vec<str>, now: u64) needs { Sys, App, Menu, std.Unsafe } {
+/// List the PCs, with a check mark at the one that's shown. `pin` is whether its PIN is kept here.
+pub fn Menus.list(m: Menus, names: Vec<str>, now: u64, pin: bool) needs { Sys, App, Menu, std.Unsafe } {
     Menu.empty(m.pcs)
     for i in 0..names.len() { add_item(m.pcs, names[i], PCS + i.to_i64(), m.action, m.target) }
     if Menu.find(m.pcs, PCS + now.to_i64()) is .Some(i) { Menu.check(i, 1) }
+    Menu.add(m.pcs, Menu.line(Menu.item_class()))
+    add_item(m.pcs, "${title_of(UNLOCK)} (Control-Option-Command-U)", UNLOCK, m.action, m.target)
+    add_item(m.pcs, title_of(KEEP_PIN), KEEP_PIN, m.action, m.target)
+    if Menu.find(m.pcs, KEEP_PIN) is .Some(i) { Menu.check(i, if pin { 1 } else { 0 }) }
     Menu.add(m.pcs, Menu.line(Menu.item_class()))
     for tag in [MANAGE, PAIR] { add_item(m.pcs, title_of(tag), tag, m.action, m.target) }
 }
@@ -315,7 +327,7 @@ pub fn read_choice(s: str) -> Choice {
 test "choices are stored and understood" {
     let c = FIRST
     for item in [OWN, MATCH, SHARE, FIT, HUSH, PADS, MOUSE, HDR, FOLD, STRIP, STRIP, FOLD, NERDS, 43i64, 20, 25] { c = c.after(item); assert read_choice(c.words()) == c }
-    assert c.after(26) == c && c.after(12) == c && c.after(46) == c && c.after(GATHER) == c && c.after(PAD_TEST) == c && c.after(ABOUT) == c
+    assert c.after(26) == c && c.after(12) == c && c.after(46) == c && c.after(GATHER) == c && c.after(PAD_TEST) == c && c.after(ABOUT) == c && c.after(UNLOCK) == c && c.after(KEEP_PIN) == c
     assert c.view(3) == remote.View { zoom: 150, fit: false, gather: 3 }
     assert c.wish((1, 2)) == remote.Wish { w: 1920, h: 1080, share: false }
     assert c.after(MATCH).wish((3024, 1964)) == remote.Wish { w: 3024, h: 1964, share: false }

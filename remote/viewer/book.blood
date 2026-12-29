@@ -213,6 +213,7 @@ pub fn Book.pick(mut b: Book, tag: i64) -> News needs { std.sys.Env, std.sys.Fs,
             b.now = if shown { 0 } else if b.now > gone { b.now - 1 } else { b.now }
             save(b.all)?
             std.sys.Fs.remove(ours("settings-$id")?) ?? ()
+            forget_pin(id)
             // The file from before there was a list may hold the same key
             std.sys.Fs.remove(ours("paired")?) ?? ()
             b.go(.List)

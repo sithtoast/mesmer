@@ -5,6 +5,8 @@ pub extern service Kit {
     @objc_class("NSView") fn view_class() -> Obj;
     @objc_class("NSButton") fn button_class() -> Obj;
     @objc_class("NSTextField") fn field_class() -> Obj;
+    /// Shows dots, and keeps other programs from listening to the keyboard meanwhile.
+    @objc_class("NSSecureTextField") fn secret_class() -> Obj;
     @objc_class("NSImageView") fn picture_class() -> Obj;
     @objc("initWithFrame:") fn init(v: Obj, move r: Rect) -> Obj;
     @objc("setFrame:") fn place(v: Obj, move r: Rect);
@@ -71,8 +73,16 @@ pub fn Panel.button(p: Panel, title: str, tag: i64, key: str, r: Rect) needs { S
 }
 
 /// Return in it counts as a click on the button `tag`.
-pub fn Panel.entry(mut p: Panel, s: str, tag: i64, r: Rect) needs { Sys, App, Cf, Menu, Kit, std.Unsafe } {
-    let f = Kit.init(App.alloc(Kit.field_class()), r)
+pub fn Panel.entry(mut p: Panel, s: str, tag: i64, r: Rect) needs { Sys, App, Cf, Menu, Kit, std.Unsafe } { p.field_of(Kit.field_class(), s, tag, r) }
+
+/// The same for something that nobody should see.
+pub fn Panel.secret(mut p: Panel, tag: i64, r: Rect) needs { Sys, App, Cf, Menu, Kit, std.Unsafe } { p.field_of(Kit.secret_class(), "", tag, r) }
+
+/// Empty the field.
+pub fn Panel.wipe(p: Panel) needs { Sys, App, Kit, std.Unsafe } { if p.field is .Some(f) { Kit.put(f, text("")) } }
+
+fn Panel.field_of(mut p: Panel, class: Obj, s: str, tag: i64, r: Rect) needs { Sys, App, Cf, Menu, Kit, std.Unsafe } {
+    let f = Kit.init(App.alloc(class), r)
     Kit.put(f, text(s))
     Menu.set_tag(f, tag)
     Menu.target(f, p.target)

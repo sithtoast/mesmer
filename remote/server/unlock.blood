@@ -1,0 +1,181 @@
+/// Types the Hello PIN on the sign-in page, when the viewer sends it. A small program on the sign-in desktop does it. It
+/// only exists while the PC is locked and the viewer wants to know about that, which is off unless someone turned it on.
+///
+/// The PIN box is checked before every key. The PIN is never logged or stored here.
+namespace server
+
+/// Between keys, in milliseconds.
+const KEY_GAP: u32 = 15
+/// How long Windows may take to sign in or to object, in microseconds. The first time after a start takes longest.
+const SIGN_IN: u64 = 30000000
+
+struct SignIn { ui: u64, windows: str }
+
+fn SignIn.sees(d: SignIn) -> Focus needs { Sys, Com, Reader, std.Unsafe } { look_at_focus(d.ui) }
+fn SignIn.asks(d: SignIn) -> bool needs { Sys, Com, Reader, std.Unsafe } { d.sees().is_pin(d.windows) }
+
+/// Press and let go of a key by its number, or type a letter as it is, whatever the keyboard's layout.
+fn tap(key: u16, letter: u16, ctrl: bool) needs { Sys, std.Unsafe } {
+    let list = Sys.calloc(4, 40)
+    defer Sys.free(list)
+    // 0x11: Control. 2: up, 4: a letter.
+    let kind: u32 = if letter != 0 { 4 } else { 0 }
+    let one = key.to_u32() | (letter.to_u32() << 16)
+    let all: Vec<(u32, u32)> = if ctrl { [(0x11, 0), (one, kind), (one, kind | 2), (0x11, 2)] } else { [(one, kind), (one, kind | 2)] }
+    for i in 0..all.len() {
+        let p = std.ffi.MutPtr.from_raw<u32>(list + i * 40)
+        p.write_at(0, 1)
+        p.write_at(2, all[i].0)
+        p.write_at(3, all[i].1)
+    }
+    let _ = Sys.send_input(all.len().to_u32(), list, 40)
+}
+
+/// Empty the box, and make sure of it. Windows doesn't always show that it holds something, so this deletes anyway.
+fn SignIn.empty(d: SignIn) -> bool needs { Sys, Com, Reader, std.Unsafe } fails { WinError } {
+    for _ in 0..5 {
+        if !d.asks() { return false }
+        // Control-A, then Delete
+        tap(0x41, 0, true)
+        tap(0x2E, 0, false)
+        Sys.sleep(100)
+        if !is_filled(d.ui)? { return d.asks() }
+    }
+    false
+}
+
+/// Type the PIN and see what Windows makes of it.
+fn SignIn.enter(d: SignIn, pin: str) -> u8 needs { Sys, Com, Reader, std.Unsafe } fails { WinError } {
+    // Nothing that's still held may change the letters
+    release_all()
+    if !d.empty()? { return remote.PIN_UNUSED }
+    let typed = false
+    for letter in std.sys.utf8_to_utf16_nul(pin) {
+        if letter == 0 { break }
+        // Windows doesn't wait for Return once a PIN is as long as the real one. If something else came up instead, stop.
+        if !d.asks() { break }
+        tap(0, letter, false)
+        typed = true
+        Sys.sleep(KEY_GAP)
+    }
+    if !typed { return remote.PIN_UNUSED }
+    let (start, sent) = (now(), false)
+    while now() < start + SIGN_IN {
+        let f = d.sees()
+        if f.lock(d.windows) == remote.LOCK_OPEN { return remote.PIN_GOOD }
+        if f.objects(d.windows) { return remote.PIN_BAD }
+        if !sent && now() > start + 700000 && f.is_pin(d.windows) {
+            // Windows drops letters if it only wants digits. Then there's nothing to send.
+            if !is_filled(d.ui)? { return remote.PIN_UNUSED }
+            sent = true
+            tap(0x0D, 0, false)
+        }
+        Sys.sleep(20)
+    }
+    remote.PIN_UNSURE
+}
+
+/// The small program. Runs until the screen part closes the pipe or ends it.
+pub fn run_unlock(reader: u64, writer: u64) needs { Sys, Media, Com, Reader, std.Unsafe } {
+    let (from, to) = (Pipe.new(reader), Pipe.new(writer))
+    try {
+        let ui = open_reader()?
+        defer drop(ui)
+        let buf: Vec<u16> = Vec.filled(300, 0u16)
+        let n = Sys.windows_folder(mut buf, 300).to_u64()
+        let d = SignIn { ui, windows: std.utf16.utf16_to_utf8_lossy(buf.view_of()[0..std.num.min(n, 299)]) }
+        let told = remote.LOCK_UNKNOWN
+        while !from.broken && !to.broken {
+            for m in from.take() {
+                if m.kind == N_PIN && remote.unpack_pin(m.body) is .Some((number, pin)) {
+                    let how = try { d.enter(pin)? } catch { WinError { step, code } => { to.send(N_LOG, std.bytes.of_str("Could not $step (code ${code_text(code)})")); remote.PIN_UNUSED } }
+                    to.send(N_PIN, remote.pack_pin(number, [how]))
+                }
+            }
+            let is = d.sees().lock(d.windows)
+            if is != told { told = is; to.send(N_LOCK, [is]) }
+            Sys.sleep(30)
+        }
+    } catch { WinError { step, code } => to.send(N_LOG, std.bytes.of_str("The lock screen can't be watched: could not $step (code ${code_text(code)})")) }
+}
+
+/// The screen part's side. `starts` counts how often the program was started without a word from it, `want` is
+/// whether the viewer asked for this, `is` how the lock screen is, and `told` what the
+/// viewer knows. `trying` is the number of the PIN that's being typed, since `since`.
+pub struct Unlocker { process: u64, to: Pipe, from: Pipe, starts: u64, want: bool, is: u8, told: u8, trying: Option<u32>, since: u64, next: u64 }
+
+pub fn Unlocker.new() -> Unlocker {
+    Unlocker { process: 0, to: Pipe.new(0), from: Pipe.new(0), starts: 0, want: false, is: remote.LOCK_UNKNOWN, told: remote.LOCK_UNKNOWN, trying: .None, since: 0, next: 0 }
+}
+
+pub fn Unlocker.wants(mut u: Unlocker, yes: bool) needs { Sys } {
+    if !yes { u.stop() }
+    u.want = yes
+    u.starts = 0
+    u.told = remote.LOCK_UNKNOWN
+    u.next = 0
+}
+
+/// End the small program, whatever it's doing.
+pub fn Unlocker.stop(mut u: Unlocker) needs { Sys } {
+    if u.process != 0 {
+        let _ = Sys.kill(u.process, 0)
+        for h in [u.to.h, u.from.h, u.process] { let _ = Sys.close(h) }
+    }
+    u.process = 0
+    u.trying = .None
+    u.is = remote.LOCK_UNKNOWN
+}
+
+/// Pass a PIN on to be typed. Returns the answer if that's not possible.
+pub fn Unlocker.enter(mut u: Unlocker, m: [u8]) -> Option<Vec<u8>> needs { Sys } {
+    let .Some((number, pin)) = remote.unpack_pin(m) else { return .None }
+    if pin.is_empty() { return .None }
+    if !u.want || u.process == 0 || u.trying is .Some(_) || u.is != remote.LOCK_PIN { return .Some(remote.pack_pin(number, [remote.PIN_UNUSED])) }
+    u.trying = .Some(number)
+    u.since = now()
+    u.to.send(N_PIN, m)
+    .None
+}
+
+/// Keep it going. Returns what the viewer should hear. `desk` is the desktop that's showing.
+pub fn Unlocker.step(mut u: Unlocker, desk: str) -> Vec<Note> needs { Sys, Rights, std.sys.Fs, std.Unsafe } {
+    let out: Vec<Note> = []
+    if !u.want || now() < u.next { return out }
+    u.next = now() + 20000
+    if u.process != 0 {
+        for n in u.from.take() {
+            if n.kind == N_LOG { log(std.text.from_utf8_lossy(n.body)) }
+            if n.kind == N_LOCK && n.body.len() == 1 { u.is = n.body[0]; u.starts = 0 }
+            if n.kind == N_PIN && remote.unpack_pin_news(n.body) is .Some((_, how)) {
+                u.trying = .None
+                log(match how { remote.PIN_GOOD => "Unlocked from the Mac", remote.PIN_BAD => "Windows didn't accept the PIN from the Mac", remote.PIN_UNUSED => "The PIN from the Mac wasn't entered, because Windows didn't ask for it or didn't take it", _ => "It isn't clear whether Windows accepted the PIN from the Mac" })
+                out.push(Note { kind: N_PIN, body: n.body.clone() })
+            }
+        }
+        if u.from.broken || u.to.broken || now() > u.since + SIGN_IN + 10000000 {
+            if u.trying is .Some(number) { out.push(Note { kind: N_PIN, body: remote.pack_pin(number, [remote.PIN_UNSURE]) }); u.stop() }
+            else if u.from.broken || u.to.broken { u.stop(); u.next = now() + 1000000 }
+        }
+    }
+    if desk == "Winlogon" {
+        // If it keeps failing before it says anything, leave it until the viewer asks anew
+        if u.process == 0 && u.starts < 3 {
+            u.starts += 1
+            try {
+                let own = own_token(Sys.console_session())?
+                defer { let _ = Sys.close(own) }
+                let (p, to, from) = start_helper_on(own, "unlock", "winsta0\\Winlogon", 4096, "watch the lock screen")?
+                u.process = p
+                u.to = Pipe.new(to)
+                u.from = Pipe.new(from)
+            } catch { WinError { step, code } => log("Could not $step (code ${code_text(code)})") }
+        }
+    } else if desk == "Default" && u.trying is .None {
+        // Open. Nobody has to watch until it's locked again.
+        u.stop()
+        u.is = remote.LOCK_OPEN
+    }
+    if u.is != u.told { u.told = u.is; out.push(Note { kind: N_LOCK, body: [u.is] }) }
+    out
+}

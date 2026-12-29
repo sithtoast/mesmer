@@ -11,7 +11,7 @@ pub struct Options { max_w: u32, max_h: u32, bitrate: u32, soft: bool }
 /// `desk` is the desktop we're on: "Default", or "Winlogon" for the sign-in page and admin prompts.
 struct Seat { pipe: Pipe, live: bool, need_key: bool, desk: str, desk_h: u64, checked: u64, shows: bool, screen_w: u32, pointed: bool, jumped: bool, win: bool
     /// What the viewer asked for, whether the resolution is borrowed, when the viewer left, and if on purpose.
-    wish: remote.Wish, borrowed: bool, left_at: u64, closed: bool, clip: Clipboard, paster: Paster, sound: Sound, hear: remote.Hear, pad: Padder, still: Still
+    wish: remote.Wish, borrowed: bool, left_at: u64, closed: bool, clip: Clipboard, paster: Paster, sound: Sound, hear: remote.Hear, pad: Padder, still: Still, unlocker: Unlocker
     /// The share of the bitrate that the network can take, in thousandths. Whether the encoder refused to
     /// change, and the resolution we last switched to.
     share_now: u64, pause_until: u64, stiff: bool, using: (u32, u32)
@@ -98,6 +98,8 @@ fn Seat.listen(mut s: Seat) needs { Sys, Rights, Clip, std.sys.Fs, std.Unsafe } 
             s.sound.stop()
             // An older viewer has no switch for it
             s.still.want(true)
+            // It says whether it wants this
+            s.unlocker.wants(false)
             // Nor for this, and it couldn't show HDR
             s.rich = false
             s.dull = 0
@@ -120,6 +122,8 @@ fn Seat.listen(mut s: Seat) needs { Sys, Rights, Clip, std.sys.Fs, std.Unsafe } 
         if n.kind == N_PAD && s.live { s.pad.tell(n.body) }
         if n.kind == N_PAD_TEST && s.live { start_pad_test() }
         if n.kind == N_MOUSE && n.body.len() == 1 { s.still.want(n.body[0] == 1) }
+        if n.kind == N_LOCK && n.body.len() == 1 && s.live { s.unlocker.wants(n.body[0] == 1) }
+        if n.kind == N_PIN && s.live && s.unlocker.enter(n.body) is .Some(answer) { s.pipe.send(N_PIN, answer) }
         if n.kind == N_HDR && n.body.len() == 1 { s.rich = n.body[0] == 1; s.dull = 0 }
         if n.kind == N_WISH && remote.unpack_wish(n.body) is .Some(w) {
             // Another resolution means starting over
@@ -167,10 +171,11 @@ fn Seat.point(mut s: Seat, mut screen: Screen) needs { Sys, std.Unsafe } {
     s.pipe.send(N_POINTER, b.view_of())
 }
 
-/// Keep the clipboard, the sound and our own mouse going. Copied text is passed along, but never while the PC is locked or asks for permission.
+/// Keep the clipboard, the sound, our own mouse and the watch on the lock screen going. Copied text is passed along, but never while the PC is locked or asks for permission.
 fn Seat.share(mut s: Seat) needs { Sys, Rights, Clip, Dev, Trace, std.sys.Fs, std.Unsafe } {
     s.sound.step(s.hear)
     s.still.step()
+    for n in s.unlocker.step(s.desk) { s.pipe.send(n.kind, n.body) }
     if s.still.news() is .Some(is) { s.pipe.send(N_MOUSE, [is]) }
     let mode = if !s.live || !s.wish.share { CLIP_OFF } else if s.desk == "Default" { CLIP_ON } else { CLIP_WAIT }
     if s.clip.step(mode) is .Some(t) { s.pipe.send(N_COPIED, t) }
@@ -395,13 +400,14 @@ pub fn run_screen(name: str, mut o: Options) needs { Sys, Rights, std.sys.Fs, Me
     if sounds == NO_HANDLE { log("No sound: could not reach the network part (code ${code_text(Sys.last_error())})") }
     start_windows()?
     let s = Seat { pipe: Pipe.new(h), live: false, need_key: true, desk: "", desk_h: 0, checked: 0, shows: true, screen_w: 0, pointed: false, jumped: false, win: false,
-        wish: NO_WISH, borrowed: false, left_at: 0, closed: true, clip: Clipboard.new(), paster: Paster.new(), sound: Sound.new(sounds), hear: remote.Hear { on: false, quiet: false }, pad: Padder.new(), still: Still.new(), share_now: 1000, pause_until: 0, stiff: false, using: (0, 0),
+        wish: NO_WISH, borrowed: false, left_at: 0, closed: true, clip: Clipboard.new(), paster: Paster.new(), sound: Sound.new(sounds), hear: remote.Hear { on: false, quiet: false }, pad: Padder.new(), still: Still.new(), unlocker: Unlocker.new(), share_now: 1000, pause_until: 0, stiff: false, using: (0, 0),
         view: remote.View { zoom: 0, fit: false, gather: 0 }, zoomed: 0, kept: false, asked: false, refused: 0, retry_at: 0, keeper: Keeper.new(), gathered: .None, rich: false, dull: 0 }
     defer release_all()
     defer s.give_back()
     defer s.sound.stop()
     defer s.pad.stop()
     defer s.still.hide()
+    defer s.unlocker.stop()
     let full = std.bytes.Bytes.with_capacity(4)
     full.push_u32_le(o.bitrate)
     s.pipe.send(N_FULL, full.view_of())

@@ -1,11 +1,12 @@
 /// Tells whether Windows is asking for the Hello PIN right now. It uses what Windows offers to screen readers, and
 /// only ever looks: nothing here presses a key, and what a box contains is never read.
 ///
-/// It has to run in a program of its own that starts on the sign-in desktop. Windows ties the part for screen readers
-/// to one desktop, and the screen part moves between them.
+/// It has to run in a program of its own that starts on the sign-in desktop, see unlock.blood. Windows ties the part
+/// for screen readers to one desktop, and the screen part moves between them.
 namespace server
 
 pub extern service Reader {
+    fn new_text(@ptr s: [u16]) -> u64 = "SysAllocString";
     fn free_text(s: u64) = "SysFreeString";
     fn open(access: u32, inherit: i32, id: u32) -> u64 = "OpenProcess";
     fn path(process: u64, flags: u32, @ptr mut to: [u16], mut n: u32) -> i32 = "QueryFullProcessImageNameW";
@@ -18,8 +19,10 @@ pub struct Focus { desk: str, exe: str, kind: u32, id: str, class: str, name: st
 
 const NOWHERE: Focus = Focus { desk: "", exe: "", kind: 0, id: "", class: "", name: "", secret: false, enabled: false, hidden: true, keys: false }
 
-/// 50004: a box to type in.
+/// 50004: a box to type in, 50000: a button, 50032: a window.
 const EDIT: u32 = 50004
+const BUTTON: u32 = 50000
+const WINDOW: u32 = 50032
 
 /// The box for the Hello PIN is the sixth field of its page. The password's is the third.
 const PIN_FIELD: str = "PasswordField_5"
@@ -27,10 +30,22 @@ const PIN_FIELD: str = "PasswordField_5"
 /// Whether it's the PIN box on Windows' own sign-in page, ready to type in. Everything has to be as expected, so that
 /// a changed Windows leads to "no". `windows` is the folder that Windows is in.
 pub fn Focus.is_pin(f: Focus, windows: str) -> bool {
-    f.desk == "Winlogon" && same_file(f.exe, "$windows\\System32\\LogonUI.exe")
+    f.is_sign_in(windows)
         && f.kind == EDIT && f.class == "PasswordBox" && f.id == PIN_FIELD && says_pin(f.name)
         && f.secret && f.enabled && !f.hidden && f.keys
 }
+
+fn Focus.is_sign_in(f: Focus, windows: str) -> bool { f.desk == "Winlogon" && same_file(f.exe, "$windows\\System32\\LogonUI.exe") }
+
+/// How the lock screen is, for the viewer. The clock is a window without anything in it that takes keys.
+pub fn Focus.lock(f: Focus, windows: str) -> u8 {
+    if f.desk == "Default" { return remote.LOCK_OPEN }
+    if f.is_pin(windows) { return remote.LOCK_PIN }
+    if f.is_sign_in(windows) && f.kind == WINDOW && f.class == "LogonUI Logon Window" { remote.LOCK_CLOCK } else { remote.LOCK_OTHER }
+}
+
+/// Whether Windows says something that has to be confirmed first. After a PIN was typed, that's what was wrong with it.
+pub fn Focus.objects(f: Focus, windows: str) -> bool { f.is_sign_in(windows) && f.kind == BUTTON && f.id == "OKButton" }
 
 /// Windows doesn't tell capitals apart in paths.
 fn same_file(a: str, b: str) -> bool { std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
@@ -62,6 +77,13 @@ test "only the PIN box of the sign-in page counts" {
     assert !(Focus { hidden: true, ..pin.clone() }).is_pin(w)
     assert !(Focus { keys: false, ..pin.clone() }).is_pin(w)
     assert !NOWHERE.is_pin(w)
+    // The same places, as the viewer hears of them
+    let clock = Focus { kind: 50032, class: "LogonUI Logon Window", id: "", name: "Windows sign-in", secret: false, ..pin.clone() }
+    let ok = Focus { kind: 50000, class: "Button", id: "OKButton", name: "OK", secret: false, ..pin.clone() }
+    assert pin.lock(w) == remote.LOCK_PIN && clock.lock(w) == remote.LOCK_CLOCK && ok.lock(w) == remote.LOCK_OTHER && NOWHERE.lock(w) == remote.LOCK_OTHER
+    assert (Focus { exe: r"C:\Windows\System32\consent.exe", ..clock.clone() }).lock(w) == remote.LOCK_OTHER
+    assert (Focus { desk: "Default", ..pin.clone() }).lock(w) == remote.LOCK_OPEN
+    assert ok.objects(w) && !pin.objects(w) && !clock.objects(w) && !(Focus { desk: "Default", ..ok.clone() }).objects(w)
 }
 
 test "PIN has to be a word of its own" { assert says_pin("PIN") && says_pin("PIN eingeben") && !says_pin("PINK") && !says_pin("") && !says_pin("pin") }
@@ -113,25 +135,24 @@ fn look_at_focus(ui: u64) -> Focus needs { Sys, Com, Reader, std.Unsafe } {
     }
 }
 
-/// `server asking SECONDS`, for testing: say what has the keyboard each time that changes.
-pub fn watch_asking(seconds: u64) needs { std.sys.Stdio, Sys, Media, Com, Reader, std.Unsafe } fails { WinError } {
-    let ui = open_reader()?
-    defer drop(ui)
-    let buf: Vec<u16> = Vec.filled(300, 0u16)
-    let n = Sys.windows_folder(mut buf, 300).to_u64()
-    let windows = std.utf16.utf16_to_utf8_lossy(buf.view_of()[0..std.num.min(n, 299)])
-    let (start, last) = (now(), NOWHERE)
-    let (looks, longest): (u64, u64) = (0, 0)
-    while now() < start + seconds * 1000000 {
-        let t = now()
-        let f = look_at_focus(ui)
-        looks += 1
-        if looks > 1 { longest = std.num.max(longest, now() - t) }
-        if f != last {
-            say("${(t - start) / 1000} ms  ${if f.is_pin(windows) { "PIN  " } else { "no   " }} desk=${f.desk} exe=${f.exe} kind=${f.kind} id=${f.id} class=${f.class} name=${f.name} secret=${f.secret} enabled=${f.enabled} hidden=${f.hidden} keys=${f.keys}")
-            last = f
-        }
-        Sys.sleep(20)
-    }
-    say("$looks looks, the longest took ${longest / 1000} ms")
+/// Whether the box holds something. Windows then offers to show it, with a button that is otherwise not there.
+fn is_filled(ui: u64) -> bool needs { Sys, Com, Reader, std.Unsafe } fails { WinError } {
+    let step = "see whether the PIN box is empty"
+    let name = Reader.new_text(wide("RevealButton"))
+    defer Reader.free_text(name)
+    // A VARIANT. 8: text.
+    let v = Sys.calloc(3, 8)
+    defer Sys.free(v)
+    std.ffi.MutPtr.from_raw<u16>(v).write_at(0, 8)
+    std.ffi.MutPtr.from_raw<u64>(v).write_at(1, name)
+    let (named, top, found): (u64, u64, u64) = (0, 0, 0)
+    // 30011: the programmer's name
+    hr(Com.get2(slot(ui, 23), ui, 30011, v, mut named), step)?
+    defer drop(named)
+    hr(Com.get0(slot(ui, 5), ui, mut top), step)?
+    defer drop(top)
+    // 4: anywhere inside
+    hr(Com.get2(slot(top, 5), top, 4, named, mut found), step)?
+    drop(found)
+    found != 0
 }

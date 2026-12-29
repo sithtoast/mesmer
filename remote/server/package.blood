@@ -186,6 +186,7 @@ Package {
             "CoInitializeEx",
             "AvSetMmThreadCharacteristicsW",
             "CoCreateInstance",
+            "SysAllocString",
             "SysFreeString",
             "OpenProcess",
             "QueryFullProcessImageNameW",

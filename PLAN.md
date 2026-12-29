@@ -497,21 +497,25 @@ Multiple monitors, AV1 and sharper color. Standard H.264 video softens colored t
 
 **Done when** a controller plugged into the Mac plays a game on the real PC.
 
-**Unlock with Touch ID (optional, off by default).** The Mac keeps your Hello PIN in its Keychain and sends it after you approve with Touch ID. Without it, you type the PIN on the PC's lock screen as usual.
+**Unlock with Touch ID (optional, off by default). Built on 29 December 2026, tested in the VM without the real PIN. Not yet tried with a finger, a PIN that Windows accepts, or the real PC.** The Mac keeps the Hello PIN and has the PC type it after you approve with Touch ID. Without it, you type the PIN on the PC's lock screen as usual.
 
-- Turning it on explains the catch: this Mac could then unlock the PC by itself.
-- The PIN is sent only when the PC is locked, the sign-in page is showing, and the PIN box is confirmed as selected. There is a way to confirm that last part, see below. Without one, this wouldn't ship.
-- One attempt per approval. If Windows rejects the PIN, it is not sent again until you re-enter it.
-- Turning it off, or unpairing the PC, deletes the saved PIN. The PC never stores it.
+- **What it costs:** this Mac could then unlock the PC by itself. The window that asks for the PIN says so.
+- **Where the PIN is:** in a file of its own, encrypted to a key in the Secure Enclave, like the pairing keys. It only opens for the fingers that Touch ID knew when it was saved, not for the Mac's password. The plan said Keychain, but as far as I know that protection needs a signed app there.
+- **When it's sent:** only while the PC says that the PIN box has the keyboard. If the clock is showing, the Mac presses Escape first. The finger comes before the sending, and the PC is asked again after it.
+- **One attempt per approval.** Each has a random number, and the PC types a number once at most. If Windows says no, the Mac deletes the PIN. If it isn't clear how it went, the PIN stays and nothing is repeated.
+- Turning it off or forgetting the PC deletes the PIN. The PC never stores it, and neither side logs it.
 
-**Finding the PIN box: works on the VM's lock screen (29 December 2026).** `server/asking.blood` only looks. It presses nothing, and never reads what a box contains. No PIN has been stored, sent or typed yet.
+How the PC does it (`server/asking.blood` looks, `server/unlock.blood` types):
 
-- **How it knows:** Windows tells screen readers what has the keyboard. The PIN box is a password field named "PIN", number 5 on its page, in `System32\LogonUI.exe`, on the protected sign-in desktop. All of that has to match, or the answer is no. A Windows that changes any of it turns the feature off rather than fooling it.
-- **Checked, all answers right:** the clock before the sign-in page, the PIN box, the password box (number 2, "Password"), the buttons for choosing between them, the sign-in options link, the language, accessibility and power buttons, the open power menu, and the clock coming back by itself after half a minute.
-- **Speed:** a look normally takes a few milliseconds, 73 at worst, so the box can be checked again before every digit.
-- **It needs a program of its own,** started on the sign-in desktop. Started on the ordinary one, it never sees the box.
-- **The box may already hold something,** such as a space pressed to wake the screen. Whether it does can't be read, so it has to be emptied before the PIN is typed.
-- **Not checked yet:** a PIN that Windows rejects, an admin prompt on the protected desktop, the page after a restart, several accounts, Windows in another language, and the real PC.
+- **Finding the box:** Windows tells screen readers what has the keyboard. The PIN box is a password field named "PIN", number 5 on its page, in `System32\LogonUI.exe`, on the protected sign-in desktop. All of that has to match, or the answer is no. A Windows that changes any of it turns the feature off rather than fooling it.
+- **A program of its own,** on the sign-in desktop. Started on the ordinary one, it never sees the box. It only runs while the PC is locked and the Mac has a PIN for it.
+- **Before every key** it looks again. A look takes a few milliseconds, 73 at worst.
+- **The box is always emptied first.** Windows shows a "Show Password" button when the box holds something, but not after the keyboard was elsewhere in between, so the button alone isn't enough.
+- **Return is only pressed if something is in the box.** A box for digits drops letters, and an empty one makes Windows object just as it does to a wrong PIN.
+
+**Checked in the VM:** every place the keyboard can be on the sign-in page, a PIN that Windows rejects (a single 0, too short to be a real one), leftovers in the box, the box losing the keyboard, 30% of packets lost (3 of 3 passed on exactly once), and 5 connections in a row to a locked PC. That last one found a mistake: after three, the PC stopped watching.
+
+**Not checked yet:** a finger and an accepted PIN, an admin prompt on the protected desktop, the page after a restart, several accounts, Windows in another language, and the real PC.
 
 #### HDR (28 December 2026)
 
@@ -566,7 +570,7 @@ This program can see the lock screen and type on it, so a flaw could hand over t
 - **Use it only on your LAN or a VPN such as Tailscale or WireGuard.** Never open a port to the internet. Blood's cryptography is unaudited, and its ownership checker has known gaps.
 - **Split it in two.** The part that reads network data runs with few privileges. A small SYSTEM helper only captures the screen and injects input.
 - **Unpaired devices get no reply.** Pairing must be started at the PC.
-- **PINs and keystrokes are never logged.**
+- **PINs and keystrokes are never logged.** A PIN is only stored if you turn on unlocking with Touch ID, and then only on the Mac.
 
 ## Risks
 

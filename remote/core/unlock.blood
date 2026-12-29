@@ -1,0 +1,79 @@
+/// Unlocking the PC with a PIN that the Mac keeps. The PC says how its lock screen is, so that the PIN only leaves the
+/// Mac while Windows asks for it. Every PIN has a number of its own, and the PC types each number once at most,
+/// however often the message arrives.
+namespace remote
+
+/// Viewer to PC: 1 if it wants to know about the lock screen, else 0. PC to viewer: one of `LOCK_`. Servers before
+/// 0.10.0 say nothing.
+pub const MSG_LOCK: u8 = 32
+/// Not locked.
+pub const LOCK_OPEN: u8 = 0
+/// The clock is showing. Escape opens the page behind it.
+pub const LOCK_CLOCK: u8 = 1
+/// The PIN box has the keyboard.
+pub const LOCK_PIN: u8 = 2
+/// Something else, such as the password box or an admin prompt.
+pub const LOCK_OTHER: u8 = 3
+/// The PC hasn't looked yet.
+pub const LOCK_UNKNOWN: u8 = 4
+
+/// Viewer to PC: a number and the PIN, or only the number to ask how it went. PC to viewer: the number and one of `PIN_`.
+pub const MSG_PIN: u8 = 33
+pub const PIN_TRYING: u8 = 0
+/// The PC is unlocked.
+pub const PIN_GOOD: u8 = 1
+/// Windows didn't accept it.
+pub const PIN_BAD: u8 = 2
+/// Windows never got it, because the PIN box wasn't there or didn't take it.
+pub const PIN_UNUSED: u8 = 3
+/// It was typed, at least in part, but how that went isn't known.
+pub const PIN_UNSURE: u8 = 4
+
+/// What Windows allows for a PIN.
+const SHORTEST_PIN: u64 = 4
+const LONGEST_PIN: u64 = 127
+
+/// Whether this can be a PIN: digits, and letters and signs if Windows is set up for them.
+pub fn is_pin(s: str) -> bool {
+    let n: u64 = 0
+    for c in s.chars() {
+        // Nothing that would act as a key, and nothing that Windows splits in two
+        if c <= ' ' || c == '\u{7f}' || c > '\u{ffff}' { return false }
+        n += 1
+    }
+    n >= SHORTEST_PIN && n <= LONGEST_PIN
+}
+
+test "what can be a PIN" {
+    assert is_pin("1234") && is_pin("aB3$é") && !is_pin("123") && !is_pin("") && !is_pin("12 34") && !is_pin("1234\n") && !is_pin("1234\u{1f600}")
+}
+
+pub fn pack_pin(number: u32, pin: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(pin.len + 5)
+    b.push_byte(MSG_PIN)
+    b.push_u32_le(number)
+    b.push_bytes(pin)
+    b.into_vec()
+}
+
+/// The number, and the PIN or nothing.
+pub fn unpack_pin(m: [u8]) -> Option<(u32, str)> {
+    if m.len < 5 || m.len > 5 + LONGEST_PIN * 3 || m[0] != MSG_PIN { return .None }
+    let s = std.text.from_utf8(m[5..m.len].to_vec()) ?? return .None
+    if !s.is_empty() && !is_pin(s) { return .None }
+    .Some((std.bytes.load_u32_le(m, 1), s))
+}
+
+/// The answer: the number, and how it's going.
+pub fn unpack_pin_news(m: [u8]) -> Option<(u32, u8)> {
+    if m.len != 6 || m[0] != MSG_PIN || m[5] > PIN_UNSURE { return .None }
+    .Some((std.bytes.load_u32_le(m, 1), m[5]))
+}
+
+test "a PIN and its answer arrive as they were sent" {
+    assert unpack_pin(pack_pin(70000, std.bytes.of_str("12ab"))) is .Some((n, s)) && n == 70000 && s == "12ab"
+    assert unpack_pin(pack_pin(7, [])) is .Some((n, s)) && n == 7 && s == ""
+    assert unpack_pin(pack_pin(7, [49, 50])) is .None && unpack_pin(pack_pin(7, [255, 255, 255, 255])) is .None && unpack_pin([MSG_PIN, 1]) is .None
+    assert unpack_pin_news(pack_pin(9, [PIN_BAD])) is .Some((n, how)) && n == 9 && how == PIN_BAD
+    assert unpack_pin_news(pack_pin(9, [])) is .None && unpack_pin_news(pack_pin(9, [77])) is .None
+}
