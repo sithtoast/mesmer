@@ -410,6 +410,7 @@ Multiple monitors, AV1 and sharper color. Standard H.264 video softens colored t
 
 [angiogram](https://github.com/sithtoast/angiogram) 0.3.1 replaces our own calls to VideoToolbox. It hands over the same pictures without copying them, in plain color and in HDR.
 
+- **Tried with the real PC:** HDR, plain color and changing the resolution all work.
 - **Same pictures:** 3,000 frames in five clips came out identical, with the same notes about their colors, also for HDR video that doesn't mention its colors.
 - **As fast, within what can be measured.** Milliseconds per frame at 120 a second on the M5 Pro, with both decoders getting the same 599 frames in turns:
 
