@@ -39,7 +39,7 @@ keyboard/mouse injection               <== UDP ==   keyboard/mouse
 | Encode | Hardware H.264: no B-frames, no lookahead, no regular keyframes | Same. Start with Media Foundation because it covers NVIDIA, AMD and Intel. Call the GPU vendor's API directly if that's too slow |
 | Network | Our own UDP protocol. Always favor the newest frame; never queue old ones | UDP exists on both systems |
 | Encryption | Standard Noise IK handshake (X25519, ChaCha20-Poly1305, SHA-256) | The building blocks are in `std.crypto`; we write the handshake |
-| Decode | Apple VideoToolbox | Direct framework calls |
+| Decode | Apple VideoToolbox | Through [angiogram](https://github.com/sithtoast/angiogram), a package in Blood |
 | Draw | Our own Metal window, with Apple's Core Image converting the color | Proven in experiment C with no C and no shader. `pkg/ui` has no documented video surface and uses Objective-C inside, so we skip it for the stream |
 
 Blood's `pkg/quic` is ruled out because it wraps C libraries (ngtcp2 and OpenSSL).
@@ -404,7 +404,25 @@ Checked with [experiment D](experiments/d_rdp/README.md), which goes as far as t
 **Done when** the RDP app on this Mac can connect, show the screen and control the PC, with Hello-only on.
 
 ### 6. Extras
-Decoding with [angiogram](https://github.com/sithtoast/angiogram) instead of our own code, once it can give 10-bit pictures and hand them over without copying them. Then multiple monitors, AV1 and sharper color. Standard H.264 video softens colored text, which matters more for desktop work than for games.
+Multiple monitors, AV1 and sharper color. Standard H.264 video softens colored text, which matters more for desktop work than for games.
+
+**Decoding with angiogram. Built and measured on the Mac on 28 December 2026. Not yet tried with the real PC.**
+
+[angiogram](https://github.com/sithtoast/angiogram) 0.3.1 replaces our own calls to VideoToolbox. It hands over the same pictures without copying them, in plain color and in HDR.
+
+- **Same pictures:** 3,000 frames in five clips came out identical, with the same notes about their colors, also for HDR video that doesn't mention its colors.
+- **As fast, within what can be measured.** Milliseconds per frame at 120 a second on the M5 Pro, with both decoders getting the same 599 frames in turns:
+
+| Clip | Middle, old | angiogram | 99%, old | angiogram | Worst, old | angiogram |
+|---|---|---|---|---|---|---|
+| HDR, 4K, 30 Mbps | 2.61 | 2.67 | 3.56 | 3.30 | 4.17 | 3.73 |
+| Plain, 4K, 30 Mbps | 2.55 | 2.57 | 3.17 | 3.44 | 20.71 | 21.43 |
+| HDR, 1440p, 60 Mbps | 1.98 | 2.00 | 2.86 | 2.99 | 7.10 | 7.24 |
+| Plain, 1440p, 60 Mbps | 2.52 | 2.59 | 4.55 | 3.72 | 23.82 | 22.69 |
+
+- **The worst ones** in plain color are the frames right after the first, with both decoders.
+- **Plain 4K may be about 0.1 ms slower.** Each decoder by itself, in 14 rounds each, took 2.74 and 2.84 ms on average, while single rounds differed by 0.6 ms. angiogram doesn't ask macOS for real-time decoding, as our code did. Asking for it made no lasting difference.
+- **What's lost:** when macOS can't decode a frame, the message no longer has macOS's number for why.
 
 **Pictures on the clipboard. Built and tested in the VM on 26 December 2026. Not yet tried on the real PC.**
 

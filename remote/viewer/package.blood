@@ -2,7 +2,11 @@
 Package {
     name: "viewer"
     entry: "viewer.main"
-    deps: [Dep { name: "remote", source: .Path { path: "../core" } }]
+    deps: [
+        Dep { name: "remote", source: .Path { path: "../core" } },
+        // Decodes the video
+        Dep { name: "angiogram", source: .Git { url: "https://github.com/sithtoast/angiogram", tag: "v0.3.1" }, allow_ffi: true, allow_callbacks: ["angiogram_got_frame", "angiogram_got_picture"] },
+    ]
     ffi: Ffi {
         symbols: [
             "calloc",
@@ -18,19 +22,12 @@ Package {
             "CGColorSpaceCreateDeviceRGB",
             "CIContext",
             "CIImage",
-            "CMBlockBufferCreateWithMemoryBlock",
-            "CMBlockBufferReplaceDataBytes",
-            "CMSampleBufferCreateReady",
             "MTLCreateSystemDefaultDevice",
             "NSApplication",
             "NSNull",
             "NSProcessInfo",
             "NSString",
             "NSWindow",
-            "VTDecompressionSessionCreate",
-            "VTDecompressionSessionDecodeFrame",
-            "VTDecompressionSessionInvalidate",
-            "VTSessionSetProperty",
             "activateIgnoringOtherApps:",
             "alloc",
             "beginActivityWithOptions:reason:",
@@ -49,17 +46,11 @@ Package {
             "isMiniaturized",
             "isVisible",
             "kCFBooleanFalse",
-            "kCFBooleanTrue",
             "kCFTypeDictionaryKeyCallBacks",
             "kCFTypeDictionaryValueCallBacks",
             "kCIContextCacheIntermediates",
             "kCIContextWorkingColorSpace",
             "kCIImageColorSpace",
-            "kCVPixelBufferIOSurfacePropertiesKey",
-            "kCVPixelBufferMetalCompatibilityKey",
-            "kCVPixelBufferPixelFormatTypeKey",
-            "kVTDecompressionPropertyKey_RealTime",
-            "kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder",
             "layer",
             "makeKeyAndOrderFront:",
             "newCommandQueue",
@@ -74,7 +65,6 @@ Package {
             "processInfo",
             "presentedTime",
             "remote_fetch_buffer",
-            "remote_on_decoded",
             "width",
             "render:toMTLTexture:commandBuffer:bounds:colorSpace:",
             "sendEvent:",
@@ -320,9 +310,8 @@ Package {
             "objectForKey:",
             "windowNumber",
             "setLevel:",
-            "CMVideoFormatDescriptionCreateFromH264ParameterSets",
-            "CMVideoFormatDescriptionCreateFromHEVCParameterSets",
             "CVBufferSetAttachment",
+            "CVPixelBufferGetWidth",
             "kCVImageBufferYCbCrMatrixKey",
             "kCVImageBufferYCbCrMatrix_ITU_R_2020",
             "CGColorSpaceCreateWithName",
@@ -335,6 +324,6 @@ Package {
             "HDR10MetadataWithMinLuminance:maxLuminance:opticalOutputScale:",
             "maximumPotentialExtendedDynamicRangeColorComponentValue",
         ]
-        macos: Link { frameworks: ["CoreFoundation", "CoreVideo", "CoreMedia", "VideoToolbox", "QuartzCore", "Metal", "AppKit", "CoreImage", "CoreGraphics", "Security", "SystemConfiguration", "AudioToolbox", "ImageIO", "GameController"] }
+        macos: Link { frameworks: ["CoreFoundation", "CoreVideo", "QuartzCore", "Metal", "AppKit", "CoreImage", "CoreGraphics", "Security", "SystemConfiguration", "AudioToolbox", "ImageIO", "GameController"] }
     }
 }

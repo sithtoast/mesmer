@@ -329,7 +329,7 @@ struct Shown { buffer: Obj, drawn: u64, pc: u64 }
 ///
 /// `lose` throws away that many of every 1000 packets, to test recovery.
 fn watch(all: Vec<Pairing>, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
-    needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.Unsafe, Sys, Cf, Vt, Gpu, App, Input, Queue, Vault, Menu, Board, Box, Audio, Image, Play, Art, Kit }
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.Unsafe, Sys, Cf, angiogram.Mac, Gpu, App, Input, Queue, Vault, Menu, Board, Box, Audio, Image, Play, Art, Kit }
     fails { AppleError, std.NotFound, std.sys.IoError, std.os.Errno, remote.BadPacket } {
     let first = Gpu.pool_push()
     let win = open_window("Mesmer")?
@@ -363,7 +363,8 @@ fn watch(all: Vec<Pairing>, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
     let meter = remote.Meter.new()
     let stats = Stats.new()
     let pace = Pace.new(Sys.now(), std.sys.Fs.read_text(timing_file() ?? "") ?? "")
-    let dec: Option<Decoder> = .None
+    let dec = new_decoder()
+    defer dec.close()
     let on_way: Vec<Shown> = []
     let packet = std.bytes.Bytes.with_capacity(2048)
     let start: f64 = 0.0
@@ -626,7 +627,7 @@ fn watch(all: Vec<Pairing>, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
                 let got = micros(Sys.now())
                 if img != 0 { Cf.release(img); img = 0; stats.skipped += 1 }
                 try {
-                    img = show_frame(mut dec, f)?
+                    img = dec.decode(f)?
                     info = f.info
                     arrived = got
                     decoded = micros(Sys.now())
@@ -692,23 +693,8 @@ fn watch(all: Vec<Pairing>, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
     say("Packets: ${d.session.arrived} arrived, ${d.session.missing()} did not. ${saved + asm.saved} frames were saved by sending pieces again.")
 }
 
-/// Decode a frame, starting a new decoder when the video's settings change.
-fn show_frame(mut dec: Option<Decoder>, f: remote.Frame) -> u64 needs { Sys, Cf, Vt, std.Unsafe } fails { AppleError } {
-    let u = remote.unpack_video(f.data, f.info.hdr)
-    if u.settings.len() > 0 {
-        let same = if dec is .Some(d) { d.hdr == f.info.hdr && d.settings == u.settings } else { false }
-        if !same {
-            if dec is .Some(d) { d.close() }
-            dec = .None
-            dec = .Some(open_decoder(u.settings, f.info.hdr)?)
-        }
-    }
-    let .Some(d) = dec else { fail AppleError { step: "decode before a complete picture", status: 0 } }
-    d.decode(u.body)?
-}
-
 fn run(args: Vec<str>) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Net, std.Unsafe, Sys, Cf, Vt, Gpu, App, Input, Queue, Vault, Menu, Board, Box, Audio, Image, Play, Art, Kit }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Net, std.Unsafe, Sys, Cf, angiogram.Mac, Gpu, App, Input, Queue, Vault, Menu, Board, Box, Audio, Image, Play, Art, Kit }
     fails { AppleError, std.NotFound, std.sys.IoError, std.os.Errno, std.Malformed, remote.BadPacket } {
     if args.len() > 0 && args[0] == "pads" { list_pads(); return 0 }
     let paired = is_paired()?
@@ -750,7 +736,7 @@ fn problem(what: str) needs { std.sys.Stdio, Sys, Cf, Gpu, App, std.Unsafe } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.Unsafe, Sys, Cf, Vt, Gpu, App, Input, Queue, Vault, Menu, Board, Box, Audio, Image, Play, Art, Kit } {
+    provide { std.sys.Host, std.Unsafe, Sys, Cf, angiogram.Mac, Gpu, App, Input, Queue, Vault, Menu, Board, Box, Audio, Image, Play, Art, Kit } {
         try { run(std.os.args())? } catch {
             AppleError { step, status } => { problem("Could not $step ($status)."); 1 }
             std.sys.IoError { path, .. } => { problem("A problem with a file or the network: $path. Is another viewer open?"); 1 }

@@ -1,0 +1,14 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "angiogram"
+      url: "https://github.com/sithtoast/angiogram"
+      version: "0.3.1"
+      ref: "refs/tags/v0.3.1"
+      commit: "342a819cfdbb8dbdd9ab9fbc6af87e415ac31984"
+      hash: "blake3:f9cb47088d73131a58915f554d4f007232aecc800fbb6b06b7d6a306f8a52988"
+      allow_ffi: true
+      allow_callbacks: ["angiogram_got_frame", "angiogram_got_picture"]
+    }
+  ]
+}

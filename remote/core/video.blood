@@ -466,44 +466,6 @@ test "half the pieces lost at random still gives every frame" {
     assert a.lost == 0 && shown >= 58
 }
 
-/// One frame unpacked for Apple's decoder: settings apart, and each piece prefixed by its length. H.264 has two
-/// settings, for the sequence and for pictures. HEVC has one more before those.
-pub struct Unpacked { settings: Vec<Vec<u8>>, body: Vec<u8> }
-
-/// Encoders on Windows separate the pieces with 00 00 01 marks instead of lengths.
-pub fn unpack_video(d: [u8], hevc: bool) -> Unpacked {
-    // What the settings are numbered, in order. Right after them come the marks between pictures and at the end, and
-    // padding, up to `skip`. Apple doesn't want those.
-    let (first, last, skip): (u8, u8, u8) = if hevc { (32, 34, 38) } else { (7, 8, 12) }
-    let settings: Vec<Vec<u8>> = [[] for _ in first..last + 1]
-    let body = std.bytes.Bytes.with_capacity(d.len + 64)
-    let start = next_mark(d, 0)
-    while start < d.len {
-        let from = start + 3
-        let next = next_mark(d, from)
-        let to = next
-        // Zeros before the next mark belong to the mark
-        while to > from && d[to - 1] == 0 { to -= 1 }
-        if to > from {
-            let kind = if hevc { (d[from] >> 1) & 63 } else { d[from] & 31 }
-            if kind >= first && kind <= last { settings[(kind - first).to_u64()] = copy_of(d[from..to]) }
-            else if kind < first || kind > skip {
-                body.push_u32_be((to - from).to_u32())
-                body.push_bytes(d[from..to])
-            }
-        }
-        start = next
-    }
-    for s in settings { if s.len() == 0 { return Unpacked { settings: [], body: body.into_vec() } } }
-    Unpacked { settings, body: body.into_vec() }
-}
-
-fn copy_of(d: [u8]) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(d.len)
-    b.push_bytes(d)
-    b.into_vec()
-}
-
 /// Where the next 00 00 01 starts, or the end.
 fn next_mark(d: [u8], from: u64) -> u64 {
     let i = from + 2
@@ -514,20 +476,6 @@ fn next_mark(d: [u8], from: u64) -> u64 {
         else { i += 1 }
     }
     d.len
-}
-
-test "H.264 pieces are found and relabelled" {
-    let d: Vec<u8> = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 9, 0, 0, 3, 1, 7, 0, 0, 1, 0x41, 5]
-    let u = unpack_video(d, false)
-    assert u.settings[0] == [0x67, 1, 2]
-    assert u.settings[1] == [0x68, 3]
-    assert u.body == [0, 0, 0, 7, 0x65, 9, 0, 0, 3, 1, 7, 0, 0, 0, 2, 0x41, 5]
-    assert unpack_video([], false).body.len() == 0
-    let h: Vec<u8> = [0, 0, 1, 0x46, 1, 0, 0, 1, 0x40, 1, 0, 0, 1, 0x42, 2, 0, 0, 1, 0x44, 3, 0, 0, 1, 0x26, 4]
-    let v = unpack_video(h, true)
-    assert v.settings.len() == 3 && v.settings[1] == [0x42, 2] && v.body == [0, 0, 0, 2, 0x26, 4]
-    // Settings only count together
-    assert unpack_video([0, 0, 1, 0x42, 2, 0, 0, 1, 0x26, 4], true).settings.len() == 0
 }
 
 /// The frame without padding (kind 12), which some encoders add to keep a steady bitrate.

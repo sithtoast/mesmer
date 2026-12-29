@@ -1,82 +1,95 @@
-/// Apple's hardware decoder for H.264, and for HEVC with 10 bits, giving frames that stay in GPU memory.
+/// Has angiogram decode, on the Mac's video chip. Frames stay in GPU memory.
 namespace viewer
 
-const NO_TIME: CmTime = CmTime { value: 0, timescale: 0, flags: 0, epoch: 0 }
+/// `chip` has one at most: a decoder for plain color, or one for HDR. It takes in changed settings by itself.
+pub linear struct Decoder { chip: Vec<angiogram.Decoder>, hdr: bool }
 
-/// `result` holds the decoded frame, then the status.
-pub struct Decoder { session: u64, format: u64, result: u64, settings: Vec<Vec<u8>>, hdr: bool }
+pub fn new_decoder() -> Decoder { Decoder { chip: Vec.new_linear<angiogram.Decoder>(), hdr: false } }
 
-@c_fn("remote_on_decoded")
-pub fn on_decoded(result: u64, _src: u64, status: i32, _flags: u32, img: u64, move _pts: CmTime, move _dur: CmTime) {
-    provide { Cf, std.Unsafe } {
-        let p = std.ffi.MutPtr.from_raw<u64>(result)
-        if img != 0 { p.write_at(0, Cf.retain(img)) }
-        p.write_at(1, status.to_i64().to_u64())
+/// Decode one frame. The caller releases the result. After a failure, the next one has to be a complete picture.
+pub fn Decoder.decode(mut d: Decoder, f: remote.Frame) -> u64 needs { Cf, angiogram.Mac, std.Unsafe } fails { AppleError } {
+    try { d.picture(f)? } catch {
+        angiogram.Error { what, code } => { d.again(); fail AppleError { step: "decode a frame: $what", status: code } }
+        AppleError { step, status } => { d.again(); fail AppleError { step, status } }
     }
 }
 
-pub fn open_decoder(settings: Vec<Vec<u8>>, hdr: bool) -> Decoder needs { Sys, Cf, Vt, std.Unsafe } fails { AppleError } {
-    let n = settings.len()
-    // First where each of them is, then how long
-    let lists = Sys.calloc(n * 2, 8)
-    defer Sys.free(lists)
-    let l = std.ffi.MutPtr.from_raw<u64>(lists)
-    defer { for i in 0..n { Sys.free(l.read_at(i)) } }
-    for i in 0..n {
-        l.write_at(i, to_c(settings[i]))
-        l.write_at(n + i, settings[i].len())
+fn Decoder.again(mut d: Decoder) needs { angiogram.Mac } { if !d.chip.is_empty() { d.chip[0].restart() } }
+
+fn Decoder.picture(mut d: Decoder, f: remote.Frame) -> u64 needs { Cf, angiogram.Mac, std.Unsafe } fails { AppleError, angiogram.Error } {
+    let hdr = f.info.hdr
+    if d.chip.is_empty() || d.hdr != hdr {
+        d.stop()
+        d.chip.push_linear(angiogram.open_decoder(if hdr { .Hevc } else { .H264 }, true, hdr)?)
+        d.hdr = hdr
     }
-    let format: u64 = 0
-    let made = if hdr { Vt.hevc_from(0, n, lists, lists + n * 8, 4, 0, mut format) } else { Vt.format_from(0, n, lists, lists + n * 8, 4, mut format) }
-    ok(made, "read the video's settings")?
-
-    let spec = new_dict()
-    defer Cf.release(spec)
-    Cf.dict_set(spec, Vt.k_need_hw().read(), Cf.yes().read())
-    let attrs = new_dict()
-    defer Cf.release(attrs)
-    // Video range, with 10 bits or 8: the decoder's own layout
-    let layout: i32 = if hdr { 0x78343230 } else { 0x34323076 }
-    let number = Cf.number(0, 3, mut layout)
-    defer Cf.release(number)
-    let surface = new_dict()
-    defer Cf.release(surface)
-    Cf.dict_set(attrs, Cf.k_format().read(), number)
-    Cf.dict_set(attrs, Cf.k_metal().read(), Cf.yes().read())
-    Cf.dict_set(attrs, Cf.k_surface().read(), surface)
-    let result = Sys.calloc(2, 8)
-    let session: u64 = 0
-    ok(Vt.new(0, format, spec, attrs, DecodeCallback { func: Vt.on_decoded().raw(), refcon: result }, mut session), "open the hardware decoder")?
-    ok(Vt.set(session, Vt.k_realtime().read(), Cf.yes().read()), "set real-time decoding")?
-    Decoder { session, format, result, settings: settings.clone(), hdr }
-}
-
-/// Decode one frame. The caller releases the result.
-pub fn Decoder.decode(d: Decoder, body: [u8]) -> u64 needs { Cf, Vt, std.Unsafe } fails { AppleError } {
-    let block: u64 = 0
-    // 1: allocate the memory now, so the bytes can be copied in
-    ok(Vt.block(0, 0, body.len, 0, 0, 0, body.len, 1, mut block), "create a block")?
-    defer Cf.release(block)
-    ok(Vt.fill(body, block, 0, body.len), "fill a block")?
-    let sample: u64 = 0
-    ok(Vt.sample(0, block, d.format, 1, 1, CmTiming { duration: NO_TIME, pts: NO_TIME, dts: NO_TIME }, 0, 0, mut sample), "create a sample")?
-    defer Cf.release(sample)
-    let p = std.ffi.MutPtr.from_raw<u64>(d.result)
-    p.write_at(0, 0)
-    p.write_at(1, 0)
-    // Flags 0: the callback has run by the time this returns
-    ok(Vt.decode(d.session, sample, 0, 0, 0), "decode a frame")?
-    ok(p.read_at(1).to_i64().to_i32(), "finish decoding a frame")?
-    if p.read_at(0) == 0 { fail AppleError { step: "get the decoded frame", status: 0 } }
-    let img = p.read_at(0)
+    // The times are for videos whose pictures come in another order. Here each is shown as soon as it's there.
+    d.chip[0].push(f.data, 0, 0)?
+    let .Some(p) = d.chip[0].take_raw()? else { fail AppleError { step: "decode a frame", status: 0 } }
+    let img = Cf.retain(p.buffer)
+    p.close()
+    // Without the video chip it would be slow. Which one it is can only change with a complete picture.
+    if f.info.key && !d.chip[0].uses_chip() { Cf.release(img); fail AppleError { step: "decode with the video chip", status: 0 } }
     // Not every encoder says how its colors were made
-    if d.hdr { Vt.note(img, Vt.k_matrix().read(), Vt.wide_matrix().read(), 1) }
+    if hdr { Cf.note(img, Cf.k_matrix().read(), Cf.wide_matrix().read(), 1) }
     img
 }
 
-pub fn Decoder.close(d: Decoder) needs { Sys, Cf, Vt } {
-    Vt.end(d.session)
-    Cf.release(d.session)
-    Cf.release(d.format)
-    Sys.free(d.result)
+fn Decoder.stop(mut d: Decoder) needs { angiogram.Mac } {
+    let old = std.mem.replace(mut d.chip, Vec.new_linear<angiogram.Decoder>())
+    Vec.drain_with(move old) { move c => angiogram.Decoder.close(move c) }
 }
+
+pub fn Decoder.close(move d: Decoder) needs { angiogram.Mac } {
+    let Decoder { chip, .. } = move d
+    Vec.drain_with(move chip) { move c => angiogram.Decoder.close(move c) }
+}
+
+/// Tiny videos of one color: a complete picture, and what changes after it. 320x192 in plain color, one picture of
+/// 352x192, and 320x192 in HDR.
+fn sample(kind: u64) -> Vec<str> {
+    if kind == 0 { return [
+        "0000000167640015acb40a0cd80880000003008000003c078b1750000000000168ef0f2c8b0000000165888408fffec76fe658da370fee29703024cb0b5bb33752dd25c8f2c4b587ef00004931a8439ac53feeed3007f80000f30d8b65048694e23ab900",
+        "00000001419a26211ffde10000ee8000",
+        "00000001419a4623fffc840003a7",
+    ] }
+    if kind == 1 { return [
+        "0000000167640015acb202c3360220000003002000000f01e2c5c9000000000168ebc3cb22c0000000016588841ffffec27fe658c9e95544376caa43b0a4c7fcf240036d8694e322ab6b00000475466bf41be36437700020c0000f215eeacfeb3de7b66631",
+    ] }
+    [
+        "0000000140010c01ffff02200000030090000003000003003cba0240000000000142010102200000030090000003000003003ca00a080c1365ba924caf016a12201208000003000800000301e04000000000014401c172b46240000000012801af0a596688fa36a35ffce286a23b9852da590d712f1d052923a97fe60690c93958c0930e551000113000",
+        "000000010201d0097e10c614b69cfac512f56b6a11d69b8200",
+        "000000010201d011ff8431850da7fac512f56b6a11d69b82",
+    ]
+}
+
+fn sample_frame(kind: u64, i: u64) -> remote.Frame fails { remote.BadPacket } {
+    let info = remote.FrameInfo { id: i.to_u32(), key: i == 0, hdr: kind == 2, w: 320, h: 192, at: 0, capture: 0, convert: 0, encode: 0 }
+    remote.Frame { info, data: remote.unhex(sample(kind)[i])? }
+}
+
+/// How wide the decoded picture is, or 0 if there is none.
+fn try_frame(mut d: Decoder, f: remote.Frame) -> u64 needs { Cf, angiogram.Mac, std.Unsafe } {
+    let img = try { d.decode(f)? } catch { AppleError { .. } => 0 }
+    if img == 0 { return 0 }
+    let w = Cf.width(img)
+    Cf.release(img)
+    w
+}
+
+test "frames are decoded, also after a change of size or color, and after damage" { provide { Cf, angiogram.Mac, std.Unsafe } {
+    let d = new_decoder()
+    defer d.close()
+    // Nothing to build on yet
+    assert try_frame(mut d, sample_frame(0, 1)?) == 0
+    for i in 0..3u64 { assert try_frame(mut d, sample_frame(0, i)?) == 320 }
+    assert try_frame(mut d, sample_frame(1, 0)?) == 352
+    for i in 0..3u64 { assert try_frame(mut d, sample_frame(2, i)?) == 320 }
+    for i in 0..2u64 { assert try_frame(mut d, sample_frame(0, i)?) == 320 }
+    let broken = sample_frame(0, 2)?
+    broken.data = [0, 0, 0, 1, 0x41, 255, 255, 255, 255]
+    assert try_frame(mut d, broken) == 0
+    // From here on it takes a complete picture
+    assert try_frame(mut d, sample_frame(0, 2)?) == 0
+    for i in 0..3u64 { assert try_frame(mut d, sample_frame(0, i)?) == 320 }
+} }
