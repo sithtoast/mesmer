@@ -7,9 +7,16 @@ pub extern service C {
     /// Settings for a device: a number, or what's behind an address.
     fn set(fd: i32, what: u64, value: u64) -> i32 fails { std.os.Errno } = "ioctl";
     fn describe(fd: i32, what: u64, @ptr about: [u8]) -> i32 fails { std.os.Errno } = "ioctl";
+    /// As `describe`, and the answer goes into `about`.
+    fn ask(fd: i32, what: u64, @ptr mut about: [u8]) -> i32 fails { std.os.Errno } = "ioctl";
+    /// Facts about an open file.
+    fn look(fd: i32, @ptr mut about: [u8]) -> i32 fails { std.os.Errno } = "fstat";
+    fn calloc(n: u64, size: u64) -> u64 = "calloc";
+    fn free(p: u64) = "free";
     fn write(fd: i32, @ptr b: [u8], n: u64) -> i64 = "write";
     fn recv(fd: i32, @ptr mut b: [u8], n: u64, flags: i32) -> i64 fails { std.os.Errno } = "recv";
     fn send(fd: i32, @ptr b: [u8], n: u64, flags: i32) -> i64 fails { std.os.Errno } = "send";
+    fn option(fd: i32, level: i32, what: i32, @ptr value: [u8], n: u32) -> i32 = "setsockopt";
     fn poll(@ptr mut list: [u64], n: u64, ms: i32) -> i32 = "poll";
     fn pair(family: i32, kind: i32, protocol: i32, @ptr mut both: [i32]) -> i32 fails { std.os.Errno } = "socketpair";
     fn fork() -> i32 fails { std.os.Errno } = "fork";

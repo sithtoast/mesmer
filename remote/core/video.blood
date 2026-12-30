@@ -22,9 +22,9 @@ const HEAD: u64 = 34
 const SPARE_HEAD: u64 = 40
 const MAX_CHUNKS: u64 = 8192
 
-/// What the PC says about a frame. With `hdr` it's 10-bit HEVC in HDR10, and otherwise H.264. Times are in microseconds: `at` on the PC's clock, the rest durations.
+/// What the PC says about a frame. With `hdr` it's 10-bit HEVC in HDR10, with `av1` it's AV1, and otherwise H.264. AV1 can come out larger than `w` and `h`, with what's too much on the right and at the bottom. Times are in microseconds: `at` on the PC's clock, the rest durations.
 @derive(Copy)
-pub struct FrameInfo { id: u32, key: bool, hdr: bool, w: u16, h: u16, at: u64, capture: u32, convert: u32, encode: u32 }
+pub struct FrameInfo { id: u32, key: bool, hdr: bool, w: u16, h: u16, at: u64, capture: u32, convert: u32, encode: u32, av1: bool = false }
 
 pub struct Frame { info: FrameInfo, data: Vec<u8> }
 
@@ -43,8 +43,8 @@ pub fn split_frame(f: FrameInfo, data: [u8]) -> Vec<Vec<u8>> {
     out
 }
 
-/// As sent: 1 for a complete picture, plus 2 for HDR.
-pub fn FrameInfo.flags(f: FrameInfo) -> u8 { (if f.key { 1 } else { 0 }) + (if f.hdr { 2 } else { 0 }) }
+/// As sent: 1 for a complete picture, plus 2 for HDR, plus 4 for AV1.
+pub fn FrameInfo.flags(f: FrameInfo) -> u8 { (if f.key { 1 } else { 0 }) + (if f.hdr { 2 } else { 0 }) + (if f.av1 { 4 } else { 0 }) }
 
 fn push_head(mut b: std.bytes.Bytes, kind: u8, f: FrameInfo, index: u64, count: u64) {
     b.push_byte(kind)
@@ -171,7 +171,7 @@ fn Assembler.slot(mut a: Assembler, m: [u8], now: u64) -> Option<u64> {
     let id = std.bytes.load_u32_le(m, 2)
     let count = std.bytes.load_u16_le(m, 8).to_u64()
     let info = FrameInfo {
-        id, key: m[1] & 1 != 0, hdr: m[1] & 2 != 0, w: std.bytes.load_u16_le(m, 10), h: std.bytes.load_u16_le(m, 12),
+        id, key: m[1] & 1 != 0, hdr: m[1] & 2 != 0, av1: m[1] & 4 != 0, w: std.bytes.load_u16_le(m, 10), h: std.bytes.load_u16_le(m, 12),
         at: std.bytes.load_u64_le(m, 14), capture: std.bytes.load_u32_le(m, 22),
         convert: std.bytes.load_u32_le(m, 26), encode: std.bytes.load_u32_le(m, 30),
     }
@@ -315,7 +315,7 @@ pub fn Outbox.find(o: Outbox, request: [u8]) -> Vec<Vec<u8>> {
     out
 }
 
-fn test_info(id: u32, key: bool) -> FrameInfo { FrameInfo { id, key, hdr: id % 3 == 1, w: 1920, h: 1080, at: 5, capture: 1, convert: 2, encode: 3 } }
+fn test_info(id: u32, key: bool) -> FrameInfo { FrameInfo { id, key, hdr: id % 3 == 1, av1: id % 3 == 2, w: 1920, h: 1080, at: 5, capture: 1, convert: 2, encode: 3 } }
 
 fn test_data(n: u64, seed: u64) -> Vec<u8> { [((i * 7 + seed) % 251).to_u8() for i in 0..n] }
 

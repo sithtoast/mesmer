@@ -2,13 +2,13 @@ Lock {
   deps: [
     LockedDep {
       name: "angiogram"
-      url: "https://github.com/sithtoast/angiogram"
-      version: "0.3.1"
-      ref: "refs/tags/v0.3.1"
-      commit: "342a819cfdbb8dbdd9ab9fbc6af87e415ac31984"
-      hash: "blake3:f9cb47088d73131a58915f554d4f007232aecc800fbb6b06b7d6a306f8a52988"
+      url: "/Users/wmh/Dev/heparin/angiogram"
+      version: "0.6.0"
+      commit: "02a4086e416af93fe705f658bce6fa5ac992b5e0"
+      hash: "blake3:c6440b6d07e87f9d4e39a599a2c0b34f9d7591ce39e37a91ca1615b795c2f13b"
+      caps: [.Scheduler]
       allow_ffi: true
-      allow_callbacks: ["angiogram_got_frame", "angiogram_got_picture"]
+      allow_callbacks: ["angiogram_got_frame", "angiogram_got_picture", "angiogram_nvidia_coded", "angiogram_nvidia_header", "angiogram_nvidia_shown"]
     }
   ]
 }

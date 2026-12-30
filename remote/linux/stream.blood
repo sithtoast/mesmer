@@ -1,0 +1,141 @@
+/// The part that sees the screen and presses keys. It never touches the network.
+namespace linux
+
+/// Bits per second for a good network. The network part says how much of it there's room for.
+const BITRATE: u64 = 30000000
+/// After motion stops, a few repeats sharpen the still picture.
+const REPEATS: u64 = 6
+/// A picture that stays is sent again after this long, in microseconds. Linux's text screens draw into the same one all the time.
+const STILL: u64 = 500000
+
+/// `share` is how much of the bitrate to use, in thousandths.
+struct Seat { relay: Line, hands: Hands, live: bool, need_key: bool, share: u64, pause_until: u64 }
+
+/// Do what the network part passed on. Waits up to `ms` for something.
+fn Seat.listen(mut s: Seat, ms: i32) needs { std.sys.Stdio, std.sys.Clock, C } {
+    wait_for_any([s.relay.fd], ms)
+    for n in s.relay.take() {
+        if n.kind == N_LOG { say(std.text.from_utf8_lossy(n.body)) }
+        if n.kind == N_LIVE {
+            s.hands.release()
+            s.live = n.body == [1]
+            s.need_key = true
+            s.share = 1000
+            s.pause_until = 0
+        }
+        if n.kind == N_NEED_KEY { s.need_key = true }
+        if n.kind == N_SHARE && n.body.len() == 4 {
+            s.share = std.bytes.load_u16_le(n.body, 0).to_u64()
+            s.pause_until = now() + std.bytes.load_u16_le(n.body, 2).to_u64() * 1000
+        }
+        if n.kind == N_EVENT && unpack_event(n.body) is .Some((e, place)) { s.hands.act(e, place) }
+    }
+}
+
+fn part_of(share: u64) -> u64 { std.num.max(BITRATE * share / 1000, 100000) }
+
+fn gap(from: u64, to: u64) -> u32 { if to > from { (to - from).to_u32() } else { 0 } }
+
+/// Stream until the viewer leaves, the screen changes its size, or something breaks.
+fn Seat.stream(mut s: Seat, mut told: str) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, C, angiogram.Chip, std.Unsafe } fails { Trouble, angiogram.Error } {
+    let screen = open_screen()?
+    defer screen.close()
+    // The encoder wants even numbers
+    let (w, h) = (screen.w / 2 * 2, screen.h / 2 * 2)
+    let share = s.share
+    let e = angiogram.open_encoder(angiogram.Options { width: w, height: h, codec: .Av1, bitrate: part_of(share), rate: screen.rate, key_seconds: 3600, live: true, card: screen.node })?
+    defer e.close()
+    let round = Round.new()
+    defer round.close()
+    let about = "Screen ${w}x$h, sending it as AV1 at up to ${BITRATE / 1000000} Mbps, planned for ${screen.rate} frames per second, from graphics card ${screen.node}"
+    s.need_key = true
+    let last: u32 = 0
+    let (repeats, sent_at, dark): (u64, u64, u64) = (0, 0, 0)
+    let (counted, drew, sent): (u64, u64, u64) = (now(), 0, 0)
+    // Times only go up
+    let stamp: i64 = 0
+    loop {
+        // Short waits. A key or a click ends them early.
+        s.listen(1)
+        if !s.live || s.relay.broken { return }
+        if s.share != share { share = s.share; e.set_bitrate(part_of(share))? }
+        let t = now()
+        if t >= counted + 1000000 {
+            s.relay.send(N_PACE, remote.pack_pace(drew, sent))
+            counted = t
+            drew = 0
+            sent = 0
+        }
+        // Let the network's queue empty
+        if t < s.pause_until { continue }
+        let picture = screen.picture()
+        if picture == 0 {
+            // For a moment that's normal, such as while the resolution changes
+            if dark == 0 { dark = t }
+            if t > dark + 300000 { return }
+            continue
+        }
+        dark = 0
+        let new = picture != last
+        if !new && !s.need_key {
+            let wait = if repeats == REPEATS { 50000 } else if repeats > 0 { 16000 } else { STILL }
+            if t < sent_at + wait { continue }
+            repeats = std.num.max(repeats, 1) - 1
+        }
+        // It can be gone by now. Then there's a newer one.
+        let shot = screen.take(picture) ?? { if t > sent_at + 1000000 && sent_at != 0 { return }; continue }
+        if shot.width != screen.w || shot.height != screen.h { close_files(shot); return }
+        if new { drew += 1; repeats = REPEATS; last = picture }
+        let ours = round.find(move shot, picture, mut e)?
+        let got = now()
+        stamp = std.num.max(stamp + 1, (t * 9 / 100).to_i64())
+        let key = s.need_key
+        s.need_key = false
+        e.push_shared(ours, stamp, key)?
+        while e.take()? is .Some(p) {
+            let done = now()
+            // Only new ones have a time for that. The viewer counts by it.
+            let info = remote.FrameInfo { id: 0, key: p.key, hdr: false, av1: true, w: w.to_u16(), h: h.to_u16(), at: t, capture: if new { std.num.max(gap(t, got), 1) } else { 0 }, convert: 0, encode: gap(got, done) }
+            s.relay.send(N_FRAME, pack_frame(info, p.data))
+            sent += 1
+        }
+        sent_at = now()
+        // Said once it really works
+        if about != told { say(about); told = about.clone() }
+    }
+}
+
+/// Runs until the network part is gone.
+pub fn run_screen(line: i32) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, C, angiogram.Chip, std.Unsafe } fails { Trouble, remote.BadPacket } {
+    let hands = try { new_hands()? } catch { std.os.Errno { code } => fail Trouble { step: "make a keyboard and a mouse", code } }
+    let s = Seat { relay: Line.new(line), hands, live: false, need_key: true, share: 1000, pause_until: 0 }
+    let nothing = blank()?
+    let full = std.bytes.Bytes.with_capacity(4)
+    full.push_u32_le(BITRATE.to_u32())
+    s.relay.send(N_FULL, full.view_of())
+    say("Calling the Mac. Press Ctrl+C to stop.")
+    let problem = ""
+    let told = ""
+    let failed: u64 = 0
+    while !s.relay.broken {
+        // Without a viewer, leave the screen and the graphics card alone
+        if !s.live { problem = ""; told = ""; s.listen(1000); continue }
+        let p = try { s.stream(mut told)?; "" } catch {
+            Trouble { step, code } => "Nothing to see: could not $step ($code)"
+            angiogram.Error { what, code } => "Nothing to see: $what ($code)"
+        }
+        let fine = p == ""
+        if !fine && p != problem { say(p); told = "" }
+        problem = move p
+        if fine || !s.live { continue }
+        // Once can happen. Only then is there really nothing to see.
+        let again = now() < failed + 2000000
+        failed = now()
+        if !again { s.listen(20); continue }
+        s.relay.send(N_FRAME, nothing)
+        // Keys and moves go on, and may wake the screen
+        let until = now() + 500000
+        while s.live && !s.relay.broken && now() < until { s.listen(100) }
+    }
+    s.hands.release()
+}

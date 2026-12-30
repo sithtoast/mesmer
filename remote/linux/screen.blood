@@ -1,0 +1,205 @@
+/// The screen, straight from the graphics driver: whatever the monitor shows, also the lock screen. The picture stays on the
+/// card. It takes an administrator, and changes nothing.
+namespace linux
+
+/// `file` is the card, and `node` its number for encoding. `part` is the part of the screen that has the picture. Others can lie
+/// over it, such as the pointer.
+pub struct Screen { file: i32, node: u64, part: u32, w: u64, h: u64, rate: u64 }
+
+fn room(n: u64, first: u32) -> Vec<u8> { let d = Vec.zeroed_u8(n); set(mut d, 0, first); d }
+fn set(mut d: Vec<u8>, at: u64, v: u32) { for i in 0..4u32 { d[at + i.to_u64()] = ((v >> (i * 8)) & 255).to_u8() } }
+fn get(d: [u8], at: u64) -> u32 { std.bytes.load_u32_le(d, at) }
+
+/// The numbers of all parts of all screens on a card.
+fn parts_of(file: i32) -> Vec<u32> needs { C, std.Unsafe } {
+    let most: u64 = 256
+    let list = C.calloc(most, 4)
+    defer C.free(list)
+    let d = Vec.zeroed_u8(16)
+    set(mut d, 0, (list & 0xffffffff).to_u32())
+    set(mut d, 4, (list >> 32).to_u32())
+    set(mut d, 8, most.to_u32())
+    let ok = try { let _ = C.ask(file, 0xc01064b5, mut d)?; true } catch { std.os.Errno { .. } => false }
+    if !ok { return [] }
+    [std.ffi.Ptr.from_raw<u32>(list).read_at(i) for i in 0..std.num.min(get(d, 8).to_u64(), most)]
+}
+
+/// Which picture a part shows now, and on which screen. 0 if it shows none.
+fn shown(file: i32, part: u32) -> (u32, u32) needs { C } {
+    let d = room(32, part)
+    try { let _ = C.ask(file, 0xc02064b6, mut d)?; (get(d, 8), get(d, 4)) } catch { std.os.Errno { .. } => (0, 0) }
+}
+
+/// "type", with the zero after it.
+const TYPE: [u8; 5] = [116, 121, 112, 101, 0]
+
+/// Whether a part has the screen's main picture. The pointer has a part of its own, and it stays when the main one goes dark.
+fn is_main(file: i32, part: u32) -> bool needs { C, std.Unsafe } {
+    let most: u64 = 128
+    let list = C.calloc(most, 12)
+    defer C.free(list)
+    // Which properties it has go to the first quarter, and what they are to the rest
+    let values = list + most * 4
+    let d = Vec.zeroed_u8(32)
+    for (at, place) in [(0u64, list), (8u64, values)] { set(mut d, at, (place & 0xffffffff).to_u32()); set(mut d, at + 4, (place >> 32).to_u32()) }
+    set(mut d, 16, most.to_u32())
+    set(mut d, 20, part)
+    // The number for parts of a screen
+    set(mut d, 24, 0xeeeeeeee)
+    try { let _ = C.ask(file, 0xc02064b9, mut d)? } catch { std.os.Errno { .. } => return false }
+    for i in 0..std.num.min(get(d, 16).to_u64(), most) {
+        let q = Vec.zeroed_u8(64)
+        set(mut q, 16, std.ffi.Ptr.from_raw<u32>(list).read_at(i))
+        let known = try { let _ = C.ask(file, 0xc04064aa, mut q)?; true } catch { std.os.Errno { .. } => false }
+        // 1 is the main one, 0 is for what lies over it, and 2 for the pointer
+        if known && q.view_of()[24..29] == TYPE { return std.ffi.Ptr.from_raw<u64>(values).read_at(i) == 1 }
+    }
+    false
+}
+
+/// The size of a picture, by its number.
+fn size_of(file: i32, picture: u32) -> (u64, u64) needs { C } {
+    let shot = share(file, picture) ?? return (0, 0)
+    close_files(shot)
+    (shot.width, shot.height)
+}
+
+/// Get at a picture in the card's memory. Its files have to be closed. It fails if the picture is gone by now.
+fn share(file: i32, picture: u32) -> angiogram.Shared needs { C } fails { Trouble } {
+    let d = room(104, picture)
+    try { let _ = C.ask(file, 0xc06864ce, mut d)? } catch { std.os.Errno { code } => fail Trouble { step: "look at the screen", code } }
+    let made = angiogram.Shared {
+        width: get(d, 4).to_u64(), height: get(d, 8).to_u64(), format: get(d, 12),
+        // All ones but the first byte: the kernel didn't say how the dots are arranged
+        modifier: if get(d, 16) & 2 != 0 { std.bytes.load_u64_le(d, 72) } else { 0x00ffffffffffffff }, parts: [],
+    }
+    let known: Vec<(u32, i32)> = []
+    let wrong: Option<i32> = .None
+    for i in 0..4u64 {
+        let h = get(d, 20 + i * 4)
+        if h == 0 { break }
+        let f: i32 = -1
+        for (have, its) in known { if have == h { f = its } }
+        if f < 0 {
+            // A file for this piece of memory
+            let e = room(12, h)
+            set(mut e, 4, 0x80002)
+            try { let _ = C.ask(file, 0xc00c642d, mut e)?; f = get(e, 8).to_i32() } catch { std.os.Errno { code } => { wrong = .Some(code) } }
+            known.push((h, f))
+        }
+        if f >= 0 { made.parts.push(angiogram.SharedPart { file: f, offset: get(d, 52 + i * 4).to_u64(), pitch: get(d, 36 + i * 4).to_u64() }) }
+    }
+    // The files keep the memory, so these can go
+    for (h, _) in known { let e = room(8, h); try { let _ = C.ask(file, 0x40086409, mut e)? } catch { std.os.Errno { .. } => () } }
+    if wrong is .Some(code) { close_files(made); fail Trouble { step: "share the screen's picture", code } }
+    if known.is_empty() { fail Trouble { step: "see the screen's memory", code: 1 } }
+    made
+}
+
+fn close_files(s: angiogram.Shared) needs { C } {
+    let done: Vec<i32> = []
+    for p in s.parts { if !done.contains(p.file) { let _ = C.close(p.file); done.push(p.file) } }
+}
+
+/// The card's other number, under which it encodes. 0 if it has none.
+fn node_of(card: u64) -> u64 needs { std.sys.Fs } {
+    for n in 128..192u64 { if std.sys.Fs.exists("/sys/class/drm/card$card/device/drm/renderD$n") ?? false { return n } }
+    0
+}
+
+/// How often a screen is drawn in a second.
+fn rate_of(file: i32, screen: u32) -> u64 needs { C } {
+    let d = Vec.zeroed_u8(104)
+    set(mut d, 12, screen)
+    let rate = try { let _ = C.ask(file, 0xc06864a1, mut d)?; get(d, 60).to_u64() } catch { std.os.Errno { .. } => 0 }
+    if rate == 0 || rate > 500 { 60 } else { rate }
+}
+
+/// Find the screen: the largest main picture that any card shows.
+pub fn open_screen() -> Screen needs { C, std.sys.Fs, std.Unsafe } fails { Trouble } {
+    let best = Screen { file: -1, node: 0, part: 0, w: 0, h: 0, rate: 60 }
+    for n in 0..16u64 {
+        let file = C.open(with_zero("/dev/dri/card$n"), 0x80002) ?? continue
+        // If no desktop runs, the first to open a card is in charge of its screens. That has to stay free.
+        try { let _ = C.set(file, 0x641f, 0)? } catch { std.os.Errno { .. } => () }
+        // Tell of all parts of a screen: 2 is that wish, 1 is yes
+        let d = room(16, 2)
+        set(mut d, 8, 1)
+        try { let _ = C.ask(file, 0x4010640d, mut d)? } catch { std.os.Errno { .. } => () }
+        let node = node_of(n)
+        let better = false
+        for part in parts_of(file) {
+            let (picture, screen) = shown(file, part)
+            if picture == 0 || screen == 0 || node == 0 || !is_main(file, part) { continue }
+            let (w, h) = size_of(file, picture)
+            if w * h <= best.w * best.h { continue }
+            if !better { best.close() }
+            better = true
+            best = Screen { file, node, part, w, h, rate: rate_of(file, screen) }
+        }
+        if !better { let _ = C.close(file) }
+    }
+    if best.file < 0 { fail Trouble { step: "find a screen that shows something. Is the monitor on?", code: 0 } }
+    best
+}
+
+pub fn Screen.close(s: Screen) needs { C } { if s.file >= 0 { let _ = C.close(s.file) } }
+
+/// The number of the picture that's on the screen now, or 0.
+pub fn Screen.picture(s: Screen) -> u32 needs { C } { let (picture, _) = shown(s.file, s.part); picture }
+
+pub fn Screen.take(s: Screen, picture: u32) -> angiogram.Shared needs { C } fails { Trouble } { share(s.file, picture)? }
+
+/// A picture that the encoder knows. A desktop goes round in a few. `number` is the kernel's, and `ours` the encoder's.
+struct Known { number: u32, ours: u64, mark: Vec<u64>, picture: angiogram.Shared }
+
+/// Those pictures, the one used last at the end.
+pub struct Round { known: Vec<Known> }
+
+/// More than a desktop uses. Full-screen programs bring their own.
+const MOST_KNOWN: u64 = 12
+
+pub fn Round.new() -> Round { Round { known: [] } }
+
+/// What tells a picture from all others. The kernel uses its numbers again, but as long as a file is open, no other memory gets
+/// the same mark.
+fn mark_of(s: angiogram.Shared) -> Vec<u64> needs { C } fails { Trouble } {
+    let out: Vec<u64> = [s.width, s.height, s.format.to_u64(), s.modifier]
+    for p in s.parts {
+        let d = Vec.zeroed_u8(256)
+        try { let _ = C.look(p.file, mut d)? } catch { std.os.Errno { code } => fail Trouble { step: "tell the screen's pictures apart", code } }
+        out.push(std.bytes.load_u64_le(d, 8))
+        out.push(p.offset)
+        out.push(p.pitch)
+    }
+    out
+}
+
+/// The encoder's number for a picture. It gets to know new ones.
+pub fn Round.find(mut r: Round, move p: angiogram.Shared, number: u32, mut e: angiogram.Encoder) -> u64 needs { C, angiogram.Chip } fails { Trouble, angiogram.Error } {
+    let mark = try { mark_of(p)? } catch { Trouble { step, code } => { close_files(p); fail Trouble { step, code } } }
+    for i in 0..r.known.len() {
+        if r.known[i].mark != mark { continue }
+        // Its files are open already
+        close_files(p)
+        let k = r.known.remove(i) ?? break
+        let ours = k.ours
+        r.known.push(k)
+        return ours
+    }
+    // Whatever had this number before is gone
+    let i: u64 = 0
+    while i < r.known.len() { if r.known[i].number == number || r.known.len() >= MOST_KNOWN { r.forget(i, mut e) } else { i += 1 } }
+    let ours = try { e.add_shared(p)? } catch { angiogram.Error { what, code } => { close_files(p); fail angiogram.Error { what, code } } }
+    r.known.push(Known { number, ours, mark, picture: move p })
+    ours
+}
+
+fn Round.forget(mut r: Round, i: u64, mut e: angiogram.Encoder) needs { C, angiogram.Chip } {
+    let k = r.known.remove(i) ?? return
+    e.drop_shared(k.ours)
+    close_files(k.picture)
+}
+
+/// Close all files. The encoder forgets its part when it's closed.
+pub fn Round.close(mut r: Round) needs { C } { for k in r.known { close_files(k.picture) }; r.known.clear() }

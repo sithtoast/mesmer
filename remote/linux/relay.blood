@@ -32,7 +32,10 @@ pub fn drop_rights() needs { C, std.sys.Fs } fails { Trouble } {
 }
 
 /// The connection to one viewer. `places` are the Mac's addresses, called in turn. `hellos` are the latest calls that nobody has answered.
-struct Link { me: [u8; 32], peer: [u8; 32], to: std.sys.SocketAddr, places: Vec<std.sys.SocketAddr>, tries: u64, hellos: Vec<(std.sys.SocketAddr, remote.Handshake)>, session: remote.Session, live: bool, asked: u64, heard: u64, outbox: remote.Outbox, again: u64, unsent: u64, id: u32, hands: remote.InputIn }
+struct Link { me: [u8; 32], peer: [u8; 32], to: std.sys.SocketAddr, places: Vec<std.sys.SocketAddr>, tries: u64, hellos: Vec<(std.sys.SocketAddr, remote.Handshake)>, session: remote.Session, live: bool, asked: u64, heard: u64, outbox: remote.Outbox, again: u64, unsent: u64, id: u32, hands: remote.InputIn
+    /// How the network is doing, the share of the bitrate that the screen part knows of, all of it, and how many bits went out.
+    health: remote.Governor, told: u64, full: u64, bits: u64
+}
 
 /// Send a packet. False if Linux wouldn't take it, which is no problem: lost pieces are asked for again.
 fn post(fd: std.os.Fd, to: std.sys.SocketAddr, packet: [u8]) -> bool needs { std.sys.Net } { (std.sys.Net.send_to(fd, to, packet) ?? 0) > 0 }
@@ -87,6 +90,8 @@ fn Link.handle(mut l: Link, fd: std.os.Fd, mut screen: Line, p: [u8]) needs { st
         l.hands = remote.InputIn.new()
         l.again = 0
         l.unsent = 0
+        l.health = remote.Governor.new()
+        l.told = 1000
         screen.send(N_LOG, std.bytes.of_str("Viewer connected at ${to.ip()}"))
         // The screen part lets go of everything and starts with a complete picture
         screen.send(N_LIVE, [1])
@@ -99,6 +104,19 @@ fn Link.handle(mut l: Link, fd: std.os.Fd, mut screen: Line, p: [u8]) needs { st
     l.heard = now()
     if m.len() == 0 { return }
     if m[0] == remote.MSG_NEED_KEY { screen.send(N_NEED_KEY, []) }
+    if m[0] == remote.MSG_REPORT {
+        l.health.hear(m, l.session.sent, l.bits, l.full, now())
+        let s = l.health.share
+        // Small steps up aren't worth a message each
+        if (s != l.told || l.health.pause > 0) && (s < l.told || l.health.pause > 0 || s == 1000 || s >= l.told + l.told / 30) {
+            l.told = s
+            let b = std.bytes.Bytes.with_capacity(4)
+            b.push_u16_le(s.to_u16())
+            b.push_u16_le((l.health.pause / 1000).to_u16())
+            l.health.pause = 0
+            screen.send(N_SHARE, b.view_of())
+        }
+    }
     if m[0] == remote.MSG_AGAIN { for part in l.outbox.find(m) { l.again += 1; l.send(fd, part)? } }
     if m[0] == remote.MSG_INPUT || m[0] == remote.MSG_MOVE {
         for e in l.hands.take(m) { let (p, place) = e.plain(); screen.send(N_EVENT, pack_event(p, place)) }
@@ -136,13 +154,30 @@ fn Link.send(mut l: Link, fd: std.os.Fd, m: [u8]) needs { std.sys.Net } fails { 
     if !post(fd, l.to, p) { l.unsent += 1 }
 }
 
-/// Pass a frame on, and keep its messages in case some get lost.
-fn Link.pass(mut l: Link, fd: std.os.Fd, n: Note) needs { std.sys.Net } fails { remote.BadPacket } {
-    if n.kind != N_FRAME || !l.live || n.body.len() < 5 { return }
-    let b = n.body.view_of()
-    let info = remote.FrameInfo { id: l.id, key: b[0] & 1 != 0, hdr: b[0] & 2 != 0, w: std.bytes.load_u16_le(b, 1), h: std.bytes.load_u16_le(b, 3), at: 0, capture: 0, convert: 0, encode: 0 }
-    let parts = remote.split_frame(info, b[5..b.len])
-    for m in parts { l.send(fd, m)? }
+/// Above this many bits per microsecond, big frames are spread out so that the network can keep up.
+const PACE: u64 = 500
+/// Packets that may always go out at once.
+const BURST: u64 = 64
+
+/// Pass on what the screen part made.
+fn Link.pass(mut l: Link, fd: std.os.Fd, n: Note) needs { std.sys.Net, std.sys.Clock } fails { remote.BadPacket } {
+    if n.kind == N_FULL && n.body.len() == 4 { l.full = std.bytes.load_u32_le(n.body, 0).to_u64() }
+    if n.kind == N_PACE && n.body.len() == 5 { l.send(fd, n.body)? }
+    if n.kind != N_FRAME || !l.live { return }
+    let .Some(info) = unpack_frame(n.body, l.id) else { return }
+    let video = n.body.view_of()[25..n.body.len()]
+    let parts = remote.split_frame(info, video)
+    let since = now()
+    let (sent, bits): (u64, u64) = (0, 0)
+    for m in parts {
+        l.send(fd, m)?
+        sent += 1
+        bits += m.len() * 8
+        if sent > BURST { while now() < since + bits / PACE {} }
+    }
+    for m in remote.spare_pieces(info, video, l.health.spare()) { l.send(fd, m)?; bits += m.len() * 8 }
+    l.bits += bits
+    // Kept in case some get lost anyway
     l.outbox.keep(l.id, parts)
     l.id += 1
 }
@@ -155,8 +190,10 @@ pub fn run_relay(line: i32, secret: [u8; 32], mac: Mac) needs { std.sys.Net, std
     let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?
     defer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
+    // Room for a whole big frame. Linux may give less, and then lost pieces are sent again.
+    let _ = C.option(fd.borrow().raw_fd(), 1, 7, [0, 0, 64, 0], 4)
     let raw = fd.borrow().raw_fd()
-    let l = Link { me: secret, peer: remote.arr32(remote.unhex(mac.key)?), to: places[0], places, tries: 0, hellos: [], session: remote.Session.unused(), live: false, asked: 0, heard: 0, outbox: remote.Outbox.new(), again: 0, unsent: 0, id: 0, hands: remote.InputIn.new() }
+    let l = Link { me: secret, peer: remote.arr32(remote.unhex(mac.key)?), to: places[0], places, tries: 0, hellos: [], session: remote.Session.unused(), live: false, asked: 0, heard: 0, outbox: remote.Outbox.new(), again: 0, unsent: 0, id: 0, hands: remote.InputIn.new(), health: remote.Governor.new(), told: 1000, full: 30000000, bits: 0 }
     // Frame numbers must not wrap around, so start afresh long before
     while !screen.broken && l.id < 4000000000 {
         wait_for_any([raw, line], 50)

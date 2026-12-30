@@ -607,10 +607,12 @@ fn Window.ask(mut s: Window) needs { Queue } {
 
 /// Draw a decoded frame into `buffer` and wait for the GPU to finish. The buffer later knows when it
 /// reached the display. Release it after use.
-pub fn Window.draw(mut s: Window, img: u64, buffer: Obj) needs { Gpu, App, Queue } fails { AppleError } {
+pub fn Window.draw(mut s: Window, img: u64, buffer: Obj) needs { Gpu, App, Cf, Queue } fails { AppleError } {
     let cmd = need(Gpu.commands(s.queue), "create GPU commands")?
     let pic = need(Gpu.image(Gpu.image_class(), img, s.ci_opts), "wrap a frame")?
-    Gpu.render(s.ci, pic, App.texture(buffer), cmd, move Rect { x: 0.0, y: 0.0, w: s.w.to_f64(), h: s.h.to_f64() }, s.rgb)
+    // Some cards make AV1 larger than the screen, with what's too much at the bottom. Here rows count from there.
+    let extra = std.num.max(Cf.height(img), s.h) - s.h
+    Gpu.render(s.ci, pic, App.texture(buffer), cmd, move Rect { x: 0.0, y: extra.to_f64(), w: s.w.to_f64(), h: s.h.to_f64() }, s.rgb)
     Gpu.present(cmd, buffer)
     Gpu.commit(cmd)
     Gpu.wait(cmd)

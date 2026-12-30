@@ -29,6 +29,7 @@ pub extern service Cf {
     @c_symbol("kCFBooleanFalse") fn no() -> std.ffi.Ptr<u64>;
     fn note(buffer: u64, k: u64, v: u64, mode: u32) = "CVBufferSetAttachment";
     fn width(buffer: u64) -> u64 = "CVPixelBufferGetWidth";
+    fn height(buffer: u64) -> u64 = "CVPixelBufferGetHeight";
     @c_symbol("kCVImageBufferYCbCrMatrixKey") fn k_matrix() -> std.ffi.Ptr<u64>;
     @c_symbol("kCVImageBufferYCbCrMatrix_ITU_R_2020") fn wide_matrix() -> std.ffi.Ptr<u64>;
 }

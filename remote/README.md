@@ -318,6 +318,6 @@ BLOOD_CC=... BLOOD_CPU=generic blood build linux.main --release --target x86_64-
 |---|---|
 | `core` | Encryption, pairing, packets, video frames, input and controllers that survive lost packets, sound, pointer pictures. Shared by both sides. Also the colors and shapes for the icon and the phone |
 | `server` | Windows: the service, screen capture, encoding, recording sound, sending, pressing keys, moving the mouse and showing a controller |
-| `linux` | Linux, not finished: pairing, keyboard and mouse work, the screen comes next |
+| `linux` | Linux, not finished: pairing, the screen as AV1, keyboard and mouse. No sound, clipboard or files yet |
 | `icon` | Draws the app's icon while `make-app.sh` runs |
 | `viewer` | Mac: key storage, receiving, decoding, drawing, playing sound, reading the keyboard, mouse and controllers |

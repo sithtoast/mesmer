@@ -523,13 +523,18 @@ How the PC does it (`server/asking.blood` looks, `server/unlock.blood` types):
 The user's PC runs Fedora from a live system, with GNOME on Wayland. It has a Radeon RX 7900 XTX with the monitor on it, and Intel graphics. On the branch `linux-server`.
 
 - **Picture:** straight from the graphics driver, as administrator, so it also covers the lock screen. The [test](experiments/f_linux_screen/README.md) worked on the PC: about half a millisecond to take a picture and convert it on the card.
-- **Video:** AV1, because Fedora's drivers leave out encoding H.264 and HEVC. Angiogram gets it in a chat of its own, through VA-API. The Mac app has to learn AV1 as well, for which angiogram 0.3.1 has to be updated.
+- **Video:** AV1, because Fedora's drivers leave out encoding H.264 and HEVC. Angiogram does it through VA-API, and the picture never leaves the card. The Mac app decodes AV1 on its video chip, which takes an M3 or later. A bit in each frame says that it's AV1.
+- **Angiogram isn't released with this yet.** Both sides use commit 02a4086 of its branch `claude/amd-intel-d63e8c`, from the copy on this Mac. Before a release it has to be a version of its own.
+- **AMD makes AV1 a bit too large:** 3840x1080 comes out with 1082 rows. The Mac cuts off what's too much at the bottom.
+- **Which picture is on the screen** is asked every millisecond. The kernel uses the numbers of its pictures again, so each one's file stays open, and its own mark tells it from others. Only main layers count: the pointer has a layer of its own.
+- **A dark monitor** gives the viewer a picture of a single color, so a key or a move can still wake the PC.
 - **Keyboard and mouse:** devices of our own from the kernel's uinput. One mouse goes to places and another moves by distances, for games. No driver to install.
 - **Two parts, as on Windows.** The one that reads the network gives up every right first: it runs as a user that owns nothing, in an empty folder, and can't get anything back. The other never touches the network.
-- **Built in `remote/linux`:** pairing, the connection, keyboard and mouse. Until there's a picture, the viewer gets one of a single color.
-- **Checked on the Mac,** in a container with a real Linux kernel and a stand-in for the viewer: pairing, every kind of event as the kernel hands it on, letting go when the network goes silent or the viewer closes, connecting again, and that both parts end together. Not checked: GNOME, a real PC, and the real viewer.
-- **Not there yet:** the screen, the pointer's picture, looking the Mac up by its name, starting with the PC, sound, the clipboard, and changing the resolution. Some code is the same as in the Windows server and should move to `core` once this works.
-- **Before a release** it has to be linked with Debian's or Fedora's own startup files. The test builds use small ones of ours in assembly and C.
+- **Built in `remote/linux`:** pairing, the connection, the screen, keyboard and mouse. The bitrate follows the network, with spare pieces against loss, as on Windows.
+- **Checked on the Mac,** in a container with a real Linux kernel and a stand-in for the viewer: pairing, every kind of event as the kernel hands it on, letting go when the network goes silent or the viewer closes, connecting again, and that both parts end together.
+- **The picture was checked there too,** with a stand-in for the graphics card and angiogram's stand-in driver: motion, a picture that stays, a number used again, a dark monitor, another resolution, and an encoder that fails. No packets or open files were lost. The Mac's own chip decoded all 138 pictures that arrived. Not checked: the real card in this program, GNOME, and the real viewer's window.
+- **Not there yet:** HDR, the pointer's picture (the Mac shows its own arrow), looking the Mac up by its name, starting with the PC, sound, the clipboard, and changing the resolution. Some code is the same as in the Windows server and should move to `core` once this works.
+- **Before a release** it has to be linked with Debian's or Fedora's own startup files. The test builds now use Debian's.
 
 #### HDR (28 December 2026)
 

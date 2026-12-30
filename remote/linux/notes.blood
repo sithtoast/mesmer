@@ -8,8 +8,12 @@ pub const N_LIVE: u8 = 1
 pub const N_NEED_KEY: u8 = 2
 pub const N_EVENT: u8 = 3
 pub const N_LOG: u8 = 4
-/// Screen to network: a frame.
+/// How much of the bitrate the network can take, in thousandths, and how many milliseconds to pause first.
+pub const N_SHARE: u8 = 7
+/// Screen to network: a frame. How many pictures there were in the last second, ready for the viewer. The full bitrate.
 pub const N_FRAME: u8 = 10
+pub const N_FULL: u8 = 14
+pub const N_PACE: u8 = 46
 /// The longest message. Even a complete 4K picture is far smaller.
 const MOST: u64 = 16777216
 
@@ -93,4 +97,26 @@ test "events survive the way" {
     let e = remote.Event { kind: 2, down: true, code: 0xE05B, x: 1, y: 65535 }
     assert unpack_event(pack_event(e, true)) is .Some((f, p)) && f == e && p
     assert unpack_event([1]) is .None
+}
+
+/// A frame's description without its number, which the network part gives it, then the video.
+pub fn pack_frame(f: remote.FrameInfo, data: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(data.len + 25)
+    b.push_byte(f.flags())
+    b.push_u16_le(f.w)
+    b.push_u16_le(f.h)
+    b.push_u64_le(f.at)
+    b.push_u32_le(f.capture)
+    b.push_u32_le(f.convert)
+    b.push_u32_le(f.encode)
+    b.push_bytes(data)
+    b.into_vec()
+}
+
+pub fn unpack_frame(b: [u8], id: u32) -> Option<remote.FrameInfo> {
+    if b.len <= 25 { return .None }
+    .Some(remote.FrameInfo {
+        id, key: b[0] & 1 != 0, hdr: b[0] & 2 != 0, av1: b[0] & 4 != 0, w: std.bytes.load_u16_le(b, 1), h: std.bytes.load_u16_le(b, 3), at: std.bytes.load_u64_le(b, 5),
+        capture: std.bytes.load_u32_le(b, 13), convert: std.bytes.load_u32_le(b, 17), encode: std.bytes.load_u32_le(b, 21),
+    })
 }
