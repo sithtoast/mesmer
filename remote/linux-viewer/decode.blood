@@ -1,0 +1,134 @@
+/// Has angiogram decode, on the graphics card. The pictures come as copies in the computer's memory.
+namespace linux_viewer
+
+/// Something that didn't work, in words, with a number for why.
+pub struct Trouble { step: str, code: i32 }
+
+/// `chip` has one at most, for one kind of video. `card` is the graphics card, or 0 for the first that can. `count` numbers the
+/// pictures: angiogram leaves out those that don't have a later time than the one before.
+pub linear struct Decoder { chip: Vec<angiogram.Decoder>, kind: angiogram.Codec, card: u64, count: i64 }
+
+pub fn kind_of(f: remote.FrameInfo) -> angiogram.Codec { if f.av1 { .Av1 } else if f.hdr { .Hevc } else { .H264 } }
+
+pub fn name_of(c: angiogram.Codec) -> str { match c { .Av1 => "AV1", .Hevc => "HEVC", _ => "H.264" } }
+
+pub fn Decoder.new(card: u64) -> Decoder { Decoder { chip: Vec.new_linear<angiogram.Decoder>(), kind: .H264, card, count: 0 } }
+
+/// Decode one frame. After a failure, the next one has to be a complete picture.
+pub fn Decoder.decode(mut d: Decoder, f: remote.Frame) -> angiogram.Picture needs { angiogram.Chip } fails { Trouble } {
+    try { d.picture(f)? } catch {
+        angiogram.Error { what, code } => { d.again(); fail Trouble { step: "decode a picture: $what", code } }
+        Trouble { step, code } => { d.again(); fail Trouble { step, code } }
+    }
+}
+
+fn Decoder.again(mut d: Decoder) needs { angiogram.Chip } { if !d.chip.is_empty() { d.chip[0].restart() } }
+
+fn Decoder.picture(mut d: Decoder, f: remote.Frame) -> angiogram.Picture needs { angiogram.Chip } fails { Trouble, angiogram.Error } {
+    let kind = kind_of(f.info)
+    if d.chip.is_empty() || d.kind != kind {
+        d.stop()
+        d.chip.push_linear(angiogram.open_decoder(kind, true, f.info.hdr, d.card)?)
+        d.kind = kind
+    }
+    d.count += 1
+    d.chip[0].push(f.data, d.count, d.count)?
+    let .Some(p) = d.chip[0].take()? else { fail Trouble { step: "decode a picture", code: 0 } }
+    // AV1 can come out a bit larger, and whoever shows it cuts that off
+    let (w, h) = (f.info.w.to_u64(), f.info.h.to_u64())
+    if p.width < w || p.height < h || !f.info.av1 && (p.width != w || p.height != h) { fail Trouble { step: "get a picture of ${w}x$h: it's ${p.width}x${p.height}", code: 0 } }
+    p
+}
+
+/// Whether the graphics card does it. It's only known after a picture.
+pub fn Decoder.on_card(d: Decoder) -> bool needs { angiogram.Chip } { !d.chip.is_empty() && d.chip[0].uses_chip() }
+
+fn Decoder.stop(mut d: Decoder) needs { angiogram.Chip } {
+    let old = std.mem.replace(mut d.chip, Vec.new_linear<angiogram.Decoder>())
+    Vec.drain_with(move old) { move c => angiogram.Decoder.close(move c) }
+}
+
+pub fn Decoder.close(move d: Decoder) needs { angiogram.Chip } {
+    let Decoder { chip, .. } = move d
+    Vec.drain_with(move chip) { move c => angiogram.Decoder.close(move c) }
+}
+
+/// Whether all of a picture has the same brightness, going by about a thousand of its dots. A decoder that fails without saying so
+/// tends to give those, but so does a dark screen.
+pub fn is_flat(p: angiogram.Picture) -> bool { one_brightness(p.pixels.view_of(), p.width * p.height, p.deep) }
+
+fn one_brightness(b: [u8], all: u64, deep: bool) -> bool {
+    // With 10 bits, a dot has two bytes, and the upper one says enough
+    let size: u64 = if deep { 2 } else { 1 }
+    // Not a divisor of usual widths, so that it doesn't stay in the same columns
+    let step = all / 1000 | 1
+    let first = b[size - 1]
+    let i: u64 = 0
+    while i < all { if b[i * size + size - 1] != first { return false }; i += step }
+    true
+}
+
+test "a picture of one brightness is noticed" {
+    let dots: u64 = 64 * 64
+    let plain: Vec<u8> = Vec.filled(dots * 3 / 2, 16u8)
+    assert one_brightness(plain, dots, false)
+    let half = plain.clone()
+    for i in 0..dots / 2 { half[i] = 200 }
+    assert !one_brightness(half, dots, false)
+    // Colors aren't looked at
+    let color = plain.clone()
+    for i in dots..dots * 3 / 2 { color[i] = 90 }
+    assert one_brightness(color, dots, false)
+    // With 10 bits, only the upper byte counts
+    let deep: Vec<u8> = [(if i % 2 == 0 { i / 2 % 4 * 64 } else { 50 }).to_u8() for i in 0..dots * 3]
+    assert one_brightness(deep, dots, true)
+}
+
+/// The same tiny videos of one color as in the Mac's viewer, 320x192: a complete picture, and what changes after it.
+priv fn sample(kind: angiogram.Codec) -> Vec<str> {
+    match kind {
+        .Av1 => [
+            "12000a0b02000004a1e7f7e257c802321910008f201248820200000a0583dce8a40c8f492a74b5b5ed70",
+            "120032143002000000002a6400000080008000aabc2db040",
+            "120032143004008000002a5a80000080008000aabc2db040",
+        ]
+        .Hevc => [
+            "0000000140010c01ffff02200000030090000003000003003cba0240000000000142010102200000030090000003000003003ca00a080c1365ba924caf016a12201208000003000800000301e04000000000014401c172b46240000000012801af0a596688fa36a35ffce286a23b9852da590d712f1d052923a97fe60690c93958c0930e551000113000",
+            "000000010201d0097e10c614b69cfac512f56b6a11d69b8200",
+            "000000010201d011ff8431850da7fac512f56b6a11d69b82",
+        ]
+        _ => [
+            "0000000167640015acb40a0cd80880000003008000003c078b1750000000000168ef0f2c8b0000000165888408fffec76fe658da370fee29703024cb0b5bb33752dd25c8f2c4b587ef00004931a8439ac53feeed3007f80000f30d8b65048694e23ab900",
+            "00000001419a26211ffde10000ee8000",
+            "00000001419a4623fffc840003a7",
+        ]
+    }
+}
+
+priv fn sample_frame(kind: angiogram.Codec, i: u64) -> remote.Frame fails { remote.BadPacket } {
+    let info = remote.FrameInfo { id: i.to_u32(), key: i == 0, hdr: kind == .Hevc, av1: kind == .Av1, w: 320, h: 192, at: 0, capture: 0, convert: 0, encode: 0 }
+    remote.Frame { info, data: remote.unhex(sample(kind)[i])? }
+}
+
+/// How wide the decoded picture is, or 0 if there is none.
+priv fn try_frame(mut d: Decoder, f: remote.Frame) -> u64 needs { angiogram.Chip } { try { d.decode(f)?.width } catch { Trouble { .. } => 0 } }
+
+test "frames are decoded, also after another kind of video and after damage" { provide { angiogram.Chip, std.sys.Host } {
+    // Only what a card here can do
+    let card = card_with_monitor()
+    let can: Vec<angiogram.Codec> = []
+    try { for c in angiogram.find_chips()? { if c.card == card || card == 0 { can = c.decodes.clone(); break } } } catch { angiogram.Error { .. } => { can = [] } }
+    let d = Decoder.new(card)
+    defer d.close()
+    for kind in [angiogram.Codec.Av1, .Hevc, .H264, .Av1] {
+        if !can.contains(kind) { continue }
+        for i in 0..3u64 { assert try_frame(mut d, sample_frame(kind, i)?) == 320 }
+        assert d.on_card()
+        let broken = sample_frame(kind, 2)?
+        broken.data = [1, 2, 3, 4, 5]
+        assert try_frame(mut d, broken) == 0
+        // From here on it takes a complete picture
+        assert try_frame(mut d, sample_frame(kind, 1)?) == 0
+        for i in 0..3u64 { assert try_frame(mut d, sample_frame(kind, i)?) == 320 }
+    }
+} }

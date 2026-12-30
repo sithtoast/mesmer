@@ -312,6 +312,14 @@ BLOOD_CC=... BLOOD_CPU=generic blood build linux.main --release --target x86_64-
 
 `BLOOD_CC` is a script that runs clang with `--sysroot` and `-fuse-ld=lld` on a folder with Linux's C library, as Heparin's `docker/build` does. On the PC, `sudo ./mesmer pair MAC-ADDRESS` and then `sudo ./mesmer run`. With `run stats`, it also says every 10 seconds how the graphics card is doing. Its keys are in `/etc/mesmer`. Copy and paste takes GNOME there. Files from the Mac are first kept in `~/.cache/mesmer` and deleted when a viewer connects again.
 
+**The Linux client** isn't finished: it has no window and only counts pictures. This builds it on the Linux PC, in this folder. `mesmer-viewer pair` gets to know a computer, and `mesmer-viewer watch` receives its pictures. Its key is in `~/.config/mesmer`, which only you can read.
+
+```
+blood build linux_viewer.main --release -o out/mesmer-viewer
+```
+
+To test it without a server, `linux-viewer/stand-in` sends it a video from a file, on the same computer.
+
 **A new release:** change the number in `core/version.blood`, commit, build both programs, and tag that commit, such as `git tag v0.6.0`.
 
 `server.exe check` lists the PC's graphics cards and encoders and times them. `blood test` runs the tests. The encryption is checked against a published Noise test vector.
@@ -321,5 +329,6 @@ BLOOD_CC=... BLOOD_CPU=generic blood build linux.main --release --target x86_64-
 | `core` | Encryption, pairing, packets, video frames, input and controllers that survive lost packets, sound, pointer pictures. Shared by both sides. Also the colors and shapes for the icon and the phone |
 | `server` | Windows: the service, screen capture, encoding, recording sound, sending, pressing keys, moving the mouse and showing a controller |
 | `linux` | Linux, not finished: pairing, the screen as AV1, keyboard and mouse. With GNOME also the resolution, and copying text, pictures and files. No sound yet |
+| `linux-viewer` | Linux, not finished: pairing, receiving, decoding on the graphics card, and counting. No window yet. In `stand-in` is a server for tests |
 | `icon` | Draws the app's icon while `make-app.sh` runs |
 | `viewer` | Mac: key storage, receiving, decoding, drawing, playing sound, reading the keyboard, mouse and controllers |

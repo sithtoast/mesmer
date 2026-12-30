@@ -1,5 +1,5 @@
-/// Remote desktop: servers for Windows and Linux, and a Mac viewer.
+/// Remote desktop: servers for Windows and Linux, and viewers for the Mac and Linux.
 Workspace {
-    members: ["core", "server", "linux", "viewer", "mouse", "icon"]
+    members: ["core", "server", "linux", "linux-viewer", "linux-viewer/stand-in", "viewer", "mouse", "icon"]
     toolchain: "0.0.22"
 }

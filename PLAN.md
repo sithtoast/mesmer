@@ -566,6 +566,29 @@ Asked for by the user, for after the Linux server's clipboard. Nothing is built.
 - **To see it from the Linux PC,** a chat there builds a Linux client at the same time. [LINUX-CLIENT.md](LINUX-CLIENT.md) says who does what.
 - **What the two need from each other:** the Linux client decodes HEVC on the card with angiogram 0.8.0 and RPM Fusion's drivers. The pictures come through the computer's memory so far.
 
+#### A Linux client (begun 30 December 2026)
+
+On the branch `linux-client`, in `remote/linux-viewer`. [LINUX-CLIENT.md](LINUX-CLIENT.md) has the order of work. So far there's a program without a window. It pairs, receives, decodes on the graphics card and counts.
+
+- **It only watches.** The stand-in for a server lists every kind of message it gets: signs of life, requests for a complete picture or lost pieces, reports about the network, the question about the version, and goodbye. No keys, mouse, clipboard or resolution.
+- **RPM Fusion's drivers are on the PC already,** so H.264 and HEVC work on the card too, HEVC with 10 bits.
+- **The card with the monitor decodes.** By itself, angiogram takes the first one that can, which is Intel's on this PC.
+- **Each picture needs a later time than the one before,** or angiogram leaves it out on Linux. The Mac's viewer gives all of them 0, which only works there.
+- **Decoding with the copy to memory, on the Radeon,** with ffmpeg's moving test picture at 60 a second and about 40 Mbps, in milliseconds (middle of about 240 pictures):
+
+| | AV1 | H.264 | HEVC, 10 bits |
+|---|---|---|---|
+| 1920x1080 | 6.0 | 6.5 | 7.9 |
+| 3840x2160 | 15.2 | 12.8 | 19.9 |
+| 7680x2160 | 16.5 to 19 | Not tried | 44 at 40 a second |
+
+- **The card saves power here too.** At 7680x2160 with only 40 pictures a second, AV1 took 33 ms instead of 16.5: the card's video part ran at 812 of 2934 MHz. On the PC's own server that's switched off while someone watches, but a client that looks at another computer has no right to do that.
+- **The copy costs about as much as decoding.** With ffmpeg at full speed, a picture of 7680x2160 in AV1 took 6.5 ms without the copy and 12.8 with it. So pictures should stay on the card, which angiogram can't do on Linux yet.
+- **When decoding can't keep up, the delay grows,** to over a second in the tests at 7680x2160. Nothing limits that yet.
+- **Intel's graphics** took 15.1 ms for AV1 at 7680x2160 with 40 a second, and 8.3 at 3840x2160 with 60.
+- **Lost packets:** with 3% and with 20% thrown away, no picture was given up.
+- **Not checked:** a real server, whether the pictures are right (only their size, and that they aren't a single color), and the network.
+
 #### HDR (28 December 2026)
 
 With HDR on in Windows, the picture looked washed out: the old way to capture squeezes HDR into 8 bits, and everything after it was made for plain color. Now the server captures light itself (`DuplicateOutput1`, 16-bit floats), and either sends HDR10 as 10-bit HEVC or turns it into correct plain color.

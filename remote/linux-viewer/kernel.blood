@@ -1,0 +1,30 @@
+/// What this asks of Linux, through the C library.
+namespace linux_viewer
+
+pub extern service C {
+    fn poll(@ptr mut list: [u64], n: u64, ms: i32) -> i32 = "poll";
+    fn option(fd: i32, level: i32, what: i32, @ptr value: [u8], n: u32) -> i32 = "setsockopt";
+}
+
+pub fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+/// Microseconds on a steady clock.
+pub fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000 }
+
+/// Wait until one of these files has something to read, or for `ms`. Says for each whether it has.
+pub fn wait_for(fds: Vec<i32>, ms: i32) -> Vec<bool> needs { C } {
+    // The file in the lower half, and 1 for reading above it. The answer comes above that.
+    let list: Vec<u64> = [fd.to_u64() | 0x100000000 for fd in fds]
+    let n = list.len()
+    if C.poll(mut list, n, ms) <= 0 { return Vec.filled(n, false) }
+    [x >> 48 != 0 for x in list]
+}
+
+/// Wait for calls on Mesmer's port. With `here`, only programs on this computer can reach it.
+pub fn listen(here: bool) -> std.os.Fd needs { std.sys.Net, C } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(if here { std.sys.SocketAddr.localhost(remote.PORT) } else { std.sys.SocketAddr.unspecified(remote.PORT) })?
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+    // Room for 4 MB: a complete picture arrives as hundreds of packets at once
+    let _ = C.option(fd.borrow().raw_fd(), 1, 8, [0, 0, 64, 0], 4)
+    fd
+}

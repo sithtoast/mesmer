@@ -1,0 +1,61 @@
+/// The Linux client of Mesmer.
+namespace linux_viewer
+
+const USAGE: str = "Mesmer for Linux, to see another computer. There's no window yet: it only counts pictures.
+
+  mesmer-viewer pair              get to know a computer, in the place of the one before
+  mesmer-viewer watch [SECONDS]   receive its pictures, decode and count them. It sends no keys and no mouse
+  mesmer-viewer version           say which version this is
+
+These can come after pair and watch:
+  here         only programs on this computer can call, to test with a server that runs here
+These can come after watch:
+  card NUMBER  decode with this graphics card, such as 128 for /dev/dri/renderD128, and not the one with the monitor"
+
+@derive(Copy, Eq)
+struct Wish { here: bool, seconds: u64, card: u64 }
+
+/// What comes after `pair` and `watch`, or nothing if it makes no sense.
+fn wish_in(args: Vec<str>) -> Option<Wish> {
+    let w = Wish { here: false, seconds: 0, card: 0 }
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "here" { w.here = true }
+        else if args[0] == "watch" && args[i] == "card" && i + 1 < args.len() { i += 1; w.card = std.num.parse_u64(args[i]) ?? return .None }
+        else if args[0] == "watch" { w.seconds = std.num.parse_u64(args[i]) ?? return .None }
+        else { return .None }
+        i += 1
+    }
+    .Some(w)
+}
+
+test "words after the command are understood" {
+    assert wish_in(["watch"]) == .Some(Wish { here: false, seconds: 0, card: 0 })
+    assert wish_in(["watch", "30", "here", "card", "128"]) == .Some(Wish { here: true, seconds: 30, card: 128 })
+    assert wish_in(["pair", "here"]) == .Some(Wish { here: true, seconds: 0, card: 0 })
+    assert wish_in(["watch", "card"]) is .None && wish_in(["watch", "x"]) is .None && wish_in(["pair", "30"]) is .None
+}
+
+fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Clock, C, angiogram.Chip }
+    fails { std.sys.IoError, std.os.Errno, std.NotFound, std.Malformed, remote.BadPacket } {
+    say("Mesmer ${remote.version()}")
+    let mode = if args.len() > 0 { args[0].clone() } else { "" }
+    if mode == "version" { return 0 }
+    let asked: Option<Wish> = if mode == "pair" || mode == "watch" { wish_in(args) } else { .None }
+    let .Some(w) = asked else { say(USAGE); return 2 }
+    if mode == "pair" { return if meet(w.here)? { 0 } else { 1 } }
+    let .Some(p) = load()? else { say("Not paired yet. Run first:  mesmer-viewer pair"); return 1 }
+    watch(p, w.here, w.seconds, if w.card != 0 { w.card } else { card_with_monitor() })?
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, C, angiogram.Chip } {
+        try { run(std.os.args())? } catch {
+            std.sys.IoError { path, .. } => { say("Failed on a file or the network: $path. Is another viewer open?"); 1 }
+            std.os.Errno { code } => { say("Failed ($code)"); 1 }
+            std.NotFound {} => { say("Failed: there's no home folder"); 1 }
+            std.Malformed { .. } | remote.BadPacket {} => { say("Failed: the pairing is damaged. Pair again"); 1 }
+        }
+    }
+}

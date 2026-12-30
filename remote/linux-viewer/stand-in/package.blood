@@ -1,0 +1,9 @@
+/// Only for tests: stands in for a server, and sends a video from a file to the Linux client on the same computer.
+Package {
+    name: "stand_in"
+    entry: "stand_in.main"
+    deps: [
+        Dep { name: "remote", source: .Path { path: "../../core" } },
+    ]
+    ffi: Ffi { symbols: ["poll"] }
+}

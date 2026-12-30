@@ -1,0 +1,48 @@
+/// The paired computer, and our secret key for it. They're in a file that only this user can read.
+namespace linux_viewer
+
+/// `me` is our secret key, and `other` the public one of the computer that's shown.
+@derive(Eq)
+pub struct Pairing { me: [u8; 32], other: [u8; 32] }
+
+fn Pairing.text(p: Pairing) -> str { "${remote.hex(p.me)} ${remote.hex(p.other)}\n" }
+
+fn pairing_from(text: str) -> Pairing fails { remote.BadPacket } {
+    let l = std.text.split(text.trim(), " ")
+    if l.len() != 2 || l[0].len() != 64 || l[1].len() != 64 { fail remote.BadPacket {} }
+    Pairing { me: remote.arr32(remote.unhex(l[0])?), other: remote.arr32(remote.unhex(l[1])?) }
+}
+
+test "a pairing survives, and a damaged one is noticed" {
+    let p = Pairing { me: std.crypto.sha256([1]), other: std.crypto.sha256([2]) }
+    assert (try { pairing_from(p.text())? == p } catch { remote.BadPacket {} => false })
+    for bad in ["", "ab cd", p.text()[0..100].clone(), std.text.replace(p.text(), " ", "x")] {
+        assert (try { let _ = pairing_from(bad)?; false } catch { remote.BadPacket {} => true })
+    }
+}
+
+/// Our folder, usually `~/.config/mesmer`.
+fn folder() -> str needs { std.sys.Env } fails { std.NotFound } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(c) && c.starts_with("/") { return "$c/mesmer" }
+    "${std.sys.home_dir() ?? fail std.NotFound {}}/.config/mesmer"
+}
+
+fn file() -> str needs { std.sys.Env } fails { std.NotFound } { "${folder()?}/computer" }
+
+/// The paired computer, if there is one.
+pub fn load() -> Option<Pairing> needs { std.sys.Env, std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, remote.BadPacket } {
+    if !std.sys.Fs.exists(file()?)? { return .None }
+    .Some(pairing_from(std.sys.Fs.read_text(file()?)?)?)
+}
+
+/// Remember this one, in the place of any other.
+pub fn save(p: Pairing) needs { std.sys.Env, std.sys.Fs } fails { std.NotFound, std.sys.IoError } {
+    let home = folder()?
+    if !std.sys.Fs.exists(home)? {
+        std.sys.Fs.make_dir_all(std.path.parent(home)?)?
+        std.sys.Fs.create_dir_mode(home, 0o700)?
+    }
+    let f = std.sys.AtomicFile.create(file()?, 0o600)?
+    try { f.write_all(std.bytes.of_str(p.text()))? } catch { e => { std.sys.AtomicFile.abort(move f); fail e } }
+    std.sys.AtomicFile.commit(move f)?
+}

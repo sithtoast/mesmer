@@ -1,0 +1,178 @@
+/// Stands in for a server, to test the Linux client without a screen, a second computer or an administrator. It calls 127.0.0.1 only.
+namespace stand_in
+
+const USAGE: str = "stand-in pair FOLDER                      pair with a client that waits here
+stand-in serve FOLDER FILE WIDTH HEIGHT RATE [LOSE]
+    send FILE to it until it says goodbye. FILE is .obu for AV1, .h264, or .hevc with 10 bits, in one piece of video
+    that only begins with a complete picture. LOSE is how many of 1000 packets to throw away"
+
+extern service C { fn poll(@ptr mut list: [u64], n: u64, ms: i32) -> i32 = "poll"; }
+
+fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000 }
+fn wait(fd: std.os.Fd, ms: i32) needs { C } { let list: Vec<u64> = [fd.borrow().raw_fd().to_u64() | 0x100000000]; let _ = C.poll(mut list, 1, ms) }
+
+fn door() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+    fd
+}
+
+/// Pairs as `linux/setup.blood` does, but says yes by itself.
+fn pair(folder: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Clock, C } fails { std.sys.IoError, std.os.Errno } {
+    let to = std.sys.SocketAddr.localhost(remote.PORT)
+    let secret = remote.arr32(std.sys.Random.bytes(32)?)
+    let p = remote.PairPc.new(secret, remote.arr32(std.sys.Random.bytes(32)?))
+    let fd = door()?
+    defer std.sys.Net.close_quiet(move fd)
+    let b = std.bytes.Bytes.with_capacity(2048)
+    let end = now() + 20000000
+    while now() < end {
+        let _ = std.sys.Net.send_to(fd, to, p.message()) ?? 0
+        wait(fd, 100)
+        b.clear()
+        let got = std.sys.Net.recv_from(fd, mut b, 2048) ?? continue
+        if got.len == 0 { continue }
+        if p.hear(b.view_of()) is .Some(r) {
+            say("Code: ${r.code}")
+            std.sys.write_text("$folder/stand-in.keys", "${remote.hex(secret)} ${remote.hex(r.key)}")?
+            return 0
+        }
+    }
+    say("No answer")
+    1
+}
+
+/// Where the pictures of a video begin. AV1 has a mark of its own for that, and in the others each picture is a single piece here.
+fn cut(d: Vec<u8>, name: str) -> Vec<Vec<u8>> {
+    let starts: Vec<u64> = []
+    if name.ends_with(".obu") {
+        let i: u64 = 0
+        while i < d.len() {
+            // Every part says how long it is
+            let (n, at, shift): (u64, u64, u32) = (0, i + (if d[i] & 4 != 0 { 2 } else { 1 }), 0)
+            loop { let x = d[at]; n = n | ((x & 127).to_u64() << shift); shift += 7; at += 1; if x < 128 { break } }
+            if (d[i] >> 3) & 15 == 2 { starts.push(i) }
+            i = at + n
+        }
+    } else {
+        let hevc = name.ends_with(".hevc")
+        // Settings before a picture belong to it
+        let (i, from): (u64, Option<u64>) = (0, .None)
+        while i + 4 < d.len() {
+            if d[i] != 0 || d[i + 1] != 0 || d[i + 2] != 1 { i += 1; continue }
+            let k: u8 = if hevc { (d[i + 3] >> 1) & 63 } else { d[i + 3] & 31 }
+            if from is .None { from = .Some(i) }
+            let picture = if hevc { k < 32 } else { k >= 1 && k <= 5 }
+            if picture { starts.push(from ?? i); from = .None }
+            i += 4
+        }
+    }
+    let out: Vec<Vec<u8>> = []
+    for n in 0..starts.len() { out.push(d.view_of()[starts[n]..(if n + 1 < starts.len() { starts[n + 1] } else { d.len() })].to_vec()) }
+    out
+}
+
+fn serve(folder: str, name: str, w: u16, h: u16, rate: u64, lose: u64) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Clock, C } fails { std.sys.IoError, std.os.Errno, std.Malformed, remote.BadPacket } {
+    let to = std.sys.SocketAddr.localhost(remote.PORT)
+    let keys = std.text.split(std.sys.Fs.read_text("$folder/stand-in.keys")?, " ")
+    let (me, peer) = (remote.arr32(remote.unhex(keys[0])?), remote.arr32(remote.unhex(keys[1])?))
+    let video = cut(std.sys.Fs.read(name)?, name)
+    say("${video.len()} pictures in the file")
+    let fd = door()?
+    defer std.sys.Net.close_quiet(move fd)
+    let b = std.bytes.Bytes.with_capacity(2048)
+    let hello: Option<remote.Handshake> = .None
+    let s = remote.Session.unused()
+    let (live, called, due, heard): (bool, u64, u64, u64) = (false, 0, 0, 0)
+    let (id, at): (u32, u64) = (0, 0)
+    let outbox = remote.Outbox.new()
+    let dice: u64 = 1
+    // Which kinds of messages the client sent, and how many of each
+    let kinds: Vec<u64> = Vec.filled(256, 0u64)
+    let end = now() + 120000000
+    while now() < end {
+        let t = now()
+        if !live && t > called + 500000 {
+            called = t
+            let (state, msg) = remote.write_hello(me, remote.arr32(std.sys.Random.bytes(32)?), peer, std.bytes.of_str(remote.VERSION), [])?
+            hello = .Some(state)
+            let p: Vec<u8> = [remote.HELLO]
+            for x in msg { p.push(x) }
+            let _ = std.sys.Net.send_to(fd, to, p) ?? 0
+        }
+        let send: Vec<Vec<u8>> = []
+        if live && t > heard + 5000000 { say("The client is gone without a goodbye"); return 1 }
+        if live && t >= due {
+            due = std.num.max(due + 1000000 / rate, t)
+            let info = remote.FrameInfo { id, key: at == 0, hdr: name.ends_with(".hevc"), av1: name.ends_with(".obu"), w, h, at: t, capture: 1, convert: 0, encode: 0 }
+            let parts = remote.split_frame(info, video[at])
+            outbox.keep(id, parts.clone())
+            for p in parts { send.push(p.clone()) }
+            id += 1
+            at = (at + 1) % video.len()
+        }
+        for _ in 0..256 {
+            b.clear()
+            let got = std.sys.Net.recv_from(fd, mut b, 2048) ?? break
+            if got.len == 0 { continue }
+            let p = b.view_of()
+            if p[0] == remote.REPLY && !live && hello is .Some(state) {
+                let call = state.clone()
+                let (k, _) = call.read_reply(p[1..p.len])?
+                s = remote.Session.new(k, true)
+                live = true
+                heard = now()
+                send.push([remote.MSG_PING])
+                continue
+            }
+            if !live { continue }
+            let m = s.open(p) ?? continue
+            heard = now()
+            if m.len() == 0 { continue }
+            kinds[m[0].to_u64()] = kinds[m[0].to_u64()] + 1
+            if m[0] == remote.MSG_PING && m.len() == 9 {
+                let r = std.bytes.Bytes.with_capacity(17)
+                r.push_byte(remote.MSG_PONG)
+                r.push_bytes(m.view_of()[1..9])
+                r.push_u64_le(now())
+                send.push(r.into_vec())
+            }
+            if m[0] == remote.MSG_NEED_KEY { at = 0 }
+            if m[0] == remote.MSG_AGAIN { for x in outbox.find(m) { send.push(x.clone()) } }
+            if m[0] == remote.MSG_ABOUT { send.push(remote.pack_version()) }
+            if m[0] == remote.MSG_BYE {
+                let list: Vec<str> = []
+                for k in 0..256u64 { if kinds[k] > 0 { list.push("$k (${kinds[k]} times)") } }
+                say("Sent $id pictures. Kinds of messages from the client: ${std.text.join(list, ", ")}")
+                return 0
+            }
+        }
+        for m in send {
+            // Sealed first, so that the client can tell that one is missing
+            let p = s.seal(m)?
+            dice = (dice * 1103515245 + 12345) % 2147483648
+            if lose > 0 && dice / 65536 % 1000 < lose { continue }
+            let _ = std.sys.Net.send_to(fd, to, p) ?? 0
+        }
+        wait(fd, 1)
+    }
+    say("Time is up")
+    1
+}
+
+fn run(a: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Clock, C } fails { std.sys.IoError, std.os.Errno, std.Malformed, std.Overflow, remote.BadPacket } {
+    if a.len() == 2 && a[0] == "pair" { return pair(a[1])? }
+    if a.len() < 6 || a[0] != "serve" { say(USAGE); return 2 }
+    serve(a[1], a[2], std.num.parse_u64(a[3])?.to_u16(), std.num.parse_u64(a[4])?.to_u16(), std.num.parse_u64(a[5])?, if a.len() > 6 { std.num.parse_u64(a[6])? } else { 0 })?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, C } {
+        try { run(std.os.args())? } catch {
+            std.sys.IoError { path, .. } => { say("Failed on $path"); 1 }
+            _ => { say("Failed"); 1 }
+        }
+    }
+}

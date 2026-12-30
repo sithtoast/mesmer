@@ -1,0 +1,11 @@
+/// The Linux client, not finished: without a window so far. It pairs, receives, decodes and counts pictures.
+Package {
+    name: "linux_viewer"
+    entry: "linux_viewer.main"
+    deps: [
+        Dep { name: "remote", source: .Path { path: "../core" } },
+        // Decodes the video
+        Dep { name: "angiogram", source: .Git { url: "https://github.com/sithtoast/angiogram", tag: "v0.8.0" }, allow_ffi: true, caps: [.Scheduler], allow_callbacks: ["angiogram_got_picture", "angiogram_got_frame", "angiogram_nvidia_header", "angiogram_nvidia_coded", "angiogram_nvidia_shown"] },
+    ]
+    ffi: Ffi { symbols: ["poll", "setsockopt"] }
+}

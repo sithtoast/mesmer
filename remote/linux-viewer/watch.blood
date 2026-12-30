@@ -1,0 +1,161 @@
+/// Receives and decodes pictures, and counts them. There's no window yet.
+///
+/// It only watches. What it sends is on this list and nothing else: a sign of life with the time, a request for a complete picture or
+/// for lost pieces, how the network is doing, a question about the other side's version, and goodbye. Without a wish, the server
+/// changes no resolution and shares nothing that's copied.
+namespace linux_viewer
+
+@derive(Copy)
+/// The other computer's clock compared with ours, from the quickest recent round trip.
+struct Clocks { offset: i64, best: u64, age: u64, trip: u64 }
+
+fn Clocks.new() -> Clocks { Clocks { offset: 0, best: std.u64.MAX, age: 0, trip: 0 } }
+
+fn Clocks.pong(mut c: Clocks, m: [u8], t: u64) {
+    if m.len != 17 { return }
+    let sent = std.bytes.load_u64_le(m, 1)
+    if sent > t { return }
+    let trip = t - sent
+    // The usual round trip, evened out
+    c.trip = if c.trip == 0 { trip } else { (c.trip * 7 + trip) / 8 }
+    c.age += 1
+    // Start over now and then, because clocks drift
+    if trip <= c.best || c.age > 50 {
+        c.best = trip
+        c.age = 0
+        c.offset = std.bytes.load_u64_le(m, 9).to_i64() - (sent + trip / 2).to_i64()
+    }
+}
+
+test "the quickest round trip tells how far the clocks are apart" {
+    let c = Clocks.new()
+    for (sent, back, theirs) in [(1000u64, 9000u64, 505000u64), (20000, 21000, 520500), (30000, 39000, 533000)] {
+        let b = std.bytes.Bytes.with_capacity(17)
+        b.push_byte(remote.MSG_PONG)
+        b.push_u64_le(sent)
+        b.push_u64_le(theirs)
+        c.pong(b.view_of(), back)
+    }
+    assert c.offset == 500000 && c.best == 1000
+}
+
+/// What was counted. `flat` are pictures of a single brightness. `opening` is how long the first picture of a connection took,
+/// which includes starting the decoder.
+struct Counts { stages: Vec<Tally>, pictures: u64, complete: u64, flat: u64, bytes: u64, failed: u64, opening: u64 }
+
+fn Counts.new() -> Counts { Counts { stages: [Tally.new(n) for n in ["capture", "convert", "encode", "network", "decode and copy", "total"]], pictures: 0, complete: 0, flat: 0, bytes: 0, failed: 0, opening: 0 } }
+
+/// Watch until Ctrl+C, or for `seconds` after the first picture if that isn't 0. `card` is the graphics card that decodes.
+pub fn watch(p: Pairing, here: bool, seconds: u64, card: u64)
+    needs { std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Clock, C, angiogram.Chip } fails { std.sys.IoError, remote.BadPacket } {
+    let fd = listen(here)?
+    defer std.sys.Net.close_quiet(move fd)
+    let raw = fd.borrow().raw_fd()
+    say("Waiting for the other computer to call. This only watches: no keys and no mouse are sent. Press Ctrl+C to stop.")
+    let d = Door.new(p)
+    let dec = Decoder.new(card)
+    defer dec.close()
+    let asm = remote.Assembler.new()
+    let clocks = Clocks.new()
+    let meter = remote.Meter.new()
+    let all = Counts.new()
+    let packet = std.bytes.Bytes.with_capacity(2048)
+    let (start, pinged, asked, wondered): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    // When the last line was printed, and how many pictures and bytes there were by then
+    let (told, had, weighed): (u64, u64, u64) = (0, 0, 0)
+    let (lost, saved, healed): (u64, u64, u64) = (0, 0, 0)
+    let version: Option<str> = .None
+    // What the pictures are like, to say it when it changes
+    let look = ""
+    // Whether the decoder has made a picture yet
+    let warm = false
+    loop {
+        let t = now()
+        if seconds > 0 && start > 0 && t > start + seconds * 1000000 { break }
+        if d.live && t > d.heard + 5000000 { d.live = false; say("The connection is lost. Waiting for another call.") }
+        if d.live {
+            if t > pinged + 200000 {
+                pinged = t
+                let b = std.bytes.Bytes.with_capacity(9)
+                b.push_byte(remote.MSG_PING)
+                b.push_u64_le(t)
+                d.send(fd, b.view_of())?
+            }
+            if t > asked + 100000 && asm.wants_key(t) { asked = t; d.send(fd, [remote.MSG_NEED_KEY])? }
+            if version is .None && t > wondered + 1000000 { wondered = t; d.send(fd, [remote.MSG_ABOUT])? }
+            if meter.report(d.session.replay.next, d.session.arrived, clocks.trip, t) is .Some(m) { d.send(fd, m)? }
+            for r in asm.requests(t) { d.send(fd, r)? }
+            if start > 0 && t > told + 5000000 {
+                let took = t - told
+                let mbps = (all.bytes - weighed) * 80 / took
+                say("${(all.pictures - had) * 1000000 / took} pictures a second, ${mbps / 10}.${mbps % 10} Mbps, ${all.pictures} so far")
+                told = t
+                had = all.pictures
+                weighed = all.bytes
+            }
+        }
+        let _ = wait_for([raw], 2)
+        for _ in 0..4096 {
+            packet.clear()
+            let from = std.sys.Net.recv_from(fd, mut packet, 2048) ?? break
+            if from.len == 0 { continue }
+            let m = d.handle(fd, from.addr, packet.view_of()) ?? continue
+            if d.fresh {
+                d.fresh = false
+                lost += asm.lost
+                saved += asm.saved
+                healed += asm.healed
+                asm = remote.Assembler.new()
+                clocks = Clocks.new()
+                meter = remote.Meter.new()
+                version = .None
+                say("The other computer called")
+            }
+            if m.len() == 0 { continue }
+            if m[0] == remote.MSG_PONG { clocks.pong(m, now()) }
+            if remote.read_version(m) is .Some(v) { if version is .None { say("It runs Mesmer $v") }; version = .Some(v) }
+            if m[0] == remote.MSG_VIDEO || m[0] == remote.MSG_SPARE { all.bytes += m.len() }
+            // The first piece of each frame tells whether the network has a queue
+            if m[0] == remote.MSG_VIDEO && m.len() > 34 && std.bytes.load_u16_le(m, 6) == 0 {
+                let sent = std.bytes.load_u64_le(m, 14)
+                for at in [22u64, 26, 30] { sent += std.bytes.load_u32_le(m, at).to_u64() }
+                meter.arrived(sent, now())
+            }
+            asm.trip = clocks.trip
+            let next = asm.add(m, now())
+            while next is .Some(f) {
+                let arrived = now()
+                try {
+                    let picture = dec.decode(f)?
+                    let done = now()
+                    let i = f.info
+                    all.pictures += 1
+                    if i.key { all.complete += 1 }
+                    if is_flat(picture) { all.flat += 1 }
+                    if start == 0 { start = done; told = done; weighed = all.bytes }
+                    let now_is = "${name_of(kind_of(i))}, ${i.w}x${i.h}, decoded as ${picture.width}x${picture.height} by ${if dec.on_card() { "the graphics card" } else { "the processor" }}"
+                    if now_is != look { say(now_is); look = now_is }
+                    // Starting the decoder takes much longer than a picture, and only happens once
+                    if !warm { warm = true; all.opening = done - arrived } else if clocks.best < std.u64.MAX {
+                        let there = i.capture.to_u64() + i.convert.to_u64() + i.encode.to_u64()
+                        let sent = ((i.at + there).to_i64() - clocks.offset).to_u64()
+                        let network = if arrived > sent { arrived - sent } else { 0 }
+                        let times = [i.capture.to_u64(), i.convert.to_u64(), i.encode.to_u64(), network, done - arrived, there + network + done - arrived]
+                        for n in 0..6 { all.stages[n].add(times[n]) }
+                    }
+                } catch { Trouble { step, code } => {
+                    all.failed += 1
+                    say("Could not $step ($code). Asking for a complete picture.")
+                    asm.need_key = true
+                } }
+                next = asm.ready()
+            }
+        }
+    }
+    // If these get lost, the server notices by itself
+    for _ in 0..3 { d.send(fd, [remote.MSG_BYE])? }
+    say("\n${all.pictures} pictures, ${all.complete} of them complete ones. ${all.failed} couldn't be decoded, ${all.flat} had a single brightness.")
+    say("The first took ${ms(all.opening)} ms, with starting the decoder. For the others, in milliseconds: middle, 99%, worst")
+    for s in all.stages { if s.n > 0 { say("  ${s.line()}") } }
+    say("Packets: ${d.session.arrived} arrived, ${d.session.missing()} did not. ${lost + asm.lost} pictures were given up, ${saved + asm.saved} saved by sending pieces again, and ${healed + asm.healed} pieces replaced by spare ones.")
+}

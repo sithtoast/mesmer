@@ -1,0 +1,75 @@
+/// The connection to the other computer, as in the Mac's viewer.
+namespace linux_viewer
+
+/// A caller only replaces the current connection after proving that it has the new keys, so replaying an old hello can't cut
+/// anyone off. The other computer may call at several of our addresses at once and uses the first answer it gets, so `pending`
+/// has the latest few. `fresh` is whether a new connection has just begun.
+pub struct Door { me: [u8; 32], peer: [u8; 32], session: remote.Session, live: bool, pending: Vec<remote.Session>, to: std.sys.SocketAddr, heard: u64, fresh: bool }
+
+pub fn Door.new(p: Pairing) -> Door {
+    Door { me: p.me, peer: p.other, session: remote.Session.unused(), live: false, pending: [], to: std.sys.SocketAddr.unspecified(0), heard: 0, fresh: false }
+}
+
+pub fn Door.send(mut d: Door, fd: std.os.Fd, m: [u8]) needs { std.sys.Net } fails { remote.BadPacket } {
+    if !d.live { return }
+    let p = d.session.seal(m)?
+    // If Linux won't take it, that's like a packet lost on the way
+    let _ = std.sys.Net.send_to(fd, d.to, p) ?? 0
+}
+
+/// Take in one packet. Returns its message, or nothing for a hello. Strangers get no answer.
+pub fn Door.handle(mut d: Door, fd: std.os.Fd, from: std.sys.SocketAddr, p: [u8]) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { remote.BadPacket, std.os.Errno } {
+    if p.len == 0 { fail remote.BadPacket {} }
+    if p[0] == remote.HELLO {
+        let (session, answer) = greet(d.me, d.peer, remote.arr32(std.sys.Random.bytes(32)?), p)?
+        if d.pending.len() >= 12 { d.pending = d.pending[1..d.pending.len()].to_vec() }
+        d.pending.push(session)
+        let _ = std.sys.Net.send_to(fd, from, answer) ?? 0
+        return []
+    }
+    if d.live {
+        let m: Option<Vec<u8>> = try { Option.Some(d.session.open(p)?) } catch { remote.BadPacket {} => .None }
+        if m is .Some(m) { d.heard = now(); return m }
+    }
+    let found: Option<(remote.Session, Vec<u8>)> = .None
+    for s in d.pending {
+        let caller = s.clone()
+        let m: Option<Vec<u8>> = try { Option.Some(caller.open(p)?) } catch { remote.BadPacket {} => .None }
+        if m is .Some(m) { found = .Some((caller, m)); break }
+    }
+    let .Some((session, m)) = found else { fail remote.BadPacket {} }
+    d.session = session
+    d.live = true
+    d.pending = []
+    d.fresh = true
+    d.to = from
+    d.heard = now()
+    m
+}
+
+/// Answer a hello, if it's from `peer`. `e` has to be random.
+fn greet(me: [u8; 32], peer: [u8; 32], e: [u8; 32], p: [u8]) -> (remote.Session, Vec<u8>) fails { remote.BadPacket } {
+    // Without a pairing the keys are all zeros, which anyone could know
+    if peer == [0; 32] { fail remote.BadPacket {} }
+    let (h, _) = remote.read_hello(me, e, peer, std.bytes.of_str(remote.VERSION), p[1..p.len])?
+    let (keys, msg) = h.write_reply([])?
+    let b = std.bytes.Bytes.with_capacity(msg.len() + 1)
+    b.push_byte(remote.REPLY)
+    b.push_bytes(msg)
+    (remote.Session.new(keys, false), b.into_vec())
+}
+
+test "only the paired computer gets an answer" {
+    let (me, other, stranger) = (std.crypto.sha256([1]), std.crypto.sha256([2]), std.crypto.sha256([3]))
+    try {
+        for (who, fine) in [(other, true), (stranger, false)] {
+            let (_, msg) = remote.write_hello(who, std.crypto.sha256([4]), std.crypto.x25519_public(me), std.bytes.of_str(remote.VERSION), [])?
+            let p: Vec<u8> = [remote.HELLO]
+            for x in msg { p.push(x) }
+            assert (try { let _ = greet(me, std.crypto.x25519_public(other), std.crypto.sha256([5]), p)?; true } catch { remote.BadPacket {} => false }) == fine
+            // Not paired with anyone
+            assert (try { let _ = greet(me, [0; 32], std.crypto.sha256([5]), p)?; false } catch { remote.BadPacket {} => true })
+        }
+    } catch { remote.BadPacket {} => assert false }
+}

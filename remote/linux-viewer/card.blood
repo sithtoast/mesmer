@@ -1,0 +1,32 @@
+/// Which graphics card decodes. It should be the one with the monitor on it, as the picture has to get there in the end.
+namespace linux_viewer
+
+const CARDS: str = "/sys/class/drm"
+
+/// The number of the card with a monitor, as in `renderD129`, or 0 if none is found. Then the first that can decode does it.
+pub fn card_with_monitor() -> u64 needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(CARDS) ?? [] {
+        let .Some(n) = number_in(e.name) else { continue }
+        // The same card has another name for its connectors, such as card2
+        for c in std.sys.Fs.list("$CARDS/${e.name}/device/drm") ?? [] {
+            if !c.name.starts_with("card") { continue }
+            for plug in std.sys.Fs.list("$CARDS/${c.name}") ?? [] {
+                if !plug.name.starts_with("${c.name}-") { continue }
+                let state = std.sys.Fs.read_text("$CARDS/${c.name}/${plug.name}/status") ?? ""
+                if state.trim() == "connected" { return n }
+            }
+        }
+    }
+    0
+}
+
+/// 129 for `renderD129`.
+fn number_in(name: str) -> Option<u64> {
+    if !name.starts_with("renderD") { return .None }
+    let n = std.num.parse_u64(name[7..name.len()]) ?? return .None
+    .Some(n)
+}
+
+test "cards are told from connectors" {
+    assert number_in("renderD129") == .Some(129) && number_in("card2") is .None && number_in("renderD") is .None && number_in("card2-DP-3") is .None
+}

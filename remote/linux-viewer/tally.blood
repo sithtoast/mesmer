@@ -1,0 +1,41 @@
+/// How long things take.
+namespace linux_viewer
+
+/// All durations of one kind, in microseconds, counted per tenth of a millisecond, so that hours take no more room than minutes.
+/// The last count is for everything above.
+pub struct Tally { name: str, counts: Vec<u64>, n: u64, worst: u64 }
+
+const MOST: u64 = 5000
+
+pub fn Tally.new(name: str) -> Tally { Tally { name: name.clone(), counts: Vec.filled(MOST + 1, 0u64), n: 0, worst: 0 } }
+
+pub fn Tally.add(mut t: Tally, us: u64) {
+    let at = std.num.min((us + 50) / 100, MOST)
+    t.counts[at] = t.counts[at] + 1
+    t.n += 1
+    t.worst = std.num.max(t.worst, us)
+}
+
+/// What this many of 1000 took at most, to a tenth of a millisecond.
+fn Tally.at(t: Tally, per_mille: u64) -> u64 {
+    let left = std.num.max((t.n * per_mille + 999) / 1000, 1)
+    for i in 0..MOST {
+        if t.counts[i] >= left { return i * 100 }
+        left -= t.counts[i]
+    }
+    t.worst
+}
+
+/// Milliseconds with one decimal.
+pub fn ms(us: u64) -> str { "${(us + 50) / 1000}.${((us + 50) / 100) % 10}" }
+
+/// Such as "decode: 8.1, 9.5, 12.0".
+pub fn Tally.line(t: Tally) -> str { "${t.name}: ${ms(t.at(500))}, ${ms(t.at(990))}, ${ms(t.worst)}" }
+
+test "the middle and the slowest are right" {
+    let t = Tally.new("x")
+    for i in 0..1000u64 { t.add(i * 7919 % 1000 * 100) }
+    assert t.at(500) == 49900 && t.at(990) == 98900 && t.worst == 99900
+    t.add(1129200)
+    assert t.line() == "x: 50.0, 99.0, 1129.2" && t.at(1000) == 1129200
+}

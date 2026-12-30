@@ -1,0 +1,61 @@
+/// Pairing: another computer calls, both show a code, and the person compares them.
+namespace linux_viewer
+
+/// How long to wait for the other computer and the person, in microseconds.
+const PATIENCE: u64 = 600000000
+
+/// This computer's name, as the other one will show it.
+fn name_here() -> str needs { std.sys.Fs } {
+    let name = (std.sys.Fs.read_text("/proc/sys/kernel/hostname") ?? "").trim()
+    remote.plain_name(std.bytes.of_str(name)) ?? "linux"
+}
+
+/// Where the other computer can reach this one, with spaces between.
+fn addresses() -> str needs { std.sys.Net } {
+    let out: Vec<str> = []
+    for a in std.sys.Net.local_addrs() ?? [] {
+        let t = a.text()
+        if !t.starts_with("127.") && !t.starts_with("169.254.") { out.push(t) }
+    }
+    std.text.join(out, " ")
+}
+
+/// Get to know another computer. True once that's done.
+pub fn meet(here: bool) -> bool needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Clock, C }
+    fails { std.sys.IoError, std.os.Errno, std.NotFound } {
+    let fd = listen(here)?
+    defer std.sys.Net.close_quiet(move fd)
+    let secret = remote.arr32(std.sys.Random.bytes(32)?)
+    let p = remote.PairMac.new(secret, remote.arr32(std.sys.Random.bytes(32)?), name_here())
+    say("On the computer that you want to see, run Mesmer's server with:  pair ${if here { "127.0.0.1" } else { addresses() }}\nWaiting for its call...")
+    let packet = std.bytes.Bytes.with_capacity(2048)
+    let other: Option<[u8; 32]> = .None
+    let end = now() + PATIENCE
+    while now() < end {
+        // The keyboard only counts once there's a code to compare
+        let ready = wait_for(if other is .Some(_) { [fd.borrow().raw_fd(), 0] } else { [fd.borrow().raw_fd()] }, 200)
+        // Go on answering while the person compares, in case an answer got lost
+        for _ in 0..64 {
+            packet.clear()
+            let from = std.sys.Net.recv_from(fd, mut packet, 2048) ?? break
+            if from.len == 0 { continue }
+            if p.answer(packet.view_of()) is .Some(m) { let _ = std.sys.Net.send_to(fd, from.addr, m) ?? 0 }
+        }
+        if other is .None && p.done() is .Some(r) {
+            other = .Some(r.key)
+            say("\n    ${r.code}\n\nDoes the other computer show the same code? Type yes if it does, then press Enter:")
+            continue
+        }
+        if ready.len() > 1 && ready[1] && other is .Some(key) {
+            let line = std.bytes.Bytes.with_capacity(64)
+            let _ = std.sys.Stdio.read_in(mut line)?
+            let answer = std.text.ascii_lower_str(std.text.from_utf8_lossy(line.view_of()).trim())
+            if answer != "yes" && answer != "y" { say("Not paired. Nothing was changed."); return false }
+            save(Pairing { me: secret, other: key })?
+            say("Paired. Say yes on the other computer too, and start its server.")
+            return true
+        }
+    }
+    say("Nobody called, or there was no answer. Nothing was changed.")
+    false
+}
