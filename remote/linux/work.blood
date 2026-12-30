@@ -26,7 +26,7 @@ fn read_work(about: str) -> Option<(u64, Work)> {
 pub fn work_so_far() -> Work needs { std.sys.Fs } {
     let (all, seen): (Work, Vec<u64>) = (Work { turn: 0, code: 0 }, [])
     for f in try { std.sys.Fs.list("/proc/self/fdinfo")? } catch { std.sys.IoError { .. } => [] } {
-        let about = try { std.sys.Fs.read_text("/proc/self/fdinfo/$f")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        let about = try { std.sys.Fs.read_text("/proc/self/fdinfo/${f.name}")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
         if read_work(about) is .Some((u, w)) && !seen.contains(u) { seen.push(u); all.turn += w.turn; all.code += w.code }
     }
     all
@@ -36,7 +36,7 @@ pub fn work_so_far() -> Work needs { std.sys.Fs } {
 pub fn counts_seen() -> str needs { std.sys.Fs } {
     let out: Vec<str> = []
     for f in try { std.sys.Fs.list("/proc/self/fdinfo")? } catch { std.sys.IoError { .. } => return "no list of open files" } {
-        let about = try { std.sys.Fs.read_text("/proc/self/fdinfo/$f")? } catch { std.sys.IoError { .. } => "unreadable: x", std.Malformed { .. } => "odd: x" }
+        let about = try { std.sys.Fs.read_text("/proc/self/fdinfo/${f.name}")? } catch { std.sys.IoError { .. } => "unreadable: x", std.Malformed { .. } => "odd: x" }
         let names: Vec<str> = []
         for l in std.text.split(about, "\n") {
             let v = std.text.split(l, ":")
