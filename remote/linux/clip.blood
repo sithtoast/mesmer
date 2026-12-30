@@ -1,0 +1,565 @@
+/// Shares what's copied: text, pictures and files. GNOME lets a program of the user who's at the screen do that, as its own remote
+/// desktop does. So a helper becomes that user, and has no more rights than they do. While the PC is locked, GNOME allows none of it.
+/// Text comes over right away. A picture or a file from the Mac comes when a program here wants it.
+namespace linux
+
+const REMOTE: str = "org.gnome.Mutter.RemoteDesktop"
+const SESSION: str = "org.gnome.Mutter.RemoteDesktop.Session"
+const PNG: str = "image/png"
+/// Copied files, as most programs want them, and as GNOME's own does.
+const LINKS: str = "text/uri-list"
+const GNOMES: str = "x-special/gnome-copied-files"
+/// Password managers mark with this what nobody else should keep or pass on.
+const PRIVATE: str = "x-kde-passwordManagerHint"
+const PART_SIZE: u64 = remote.PART * remote.BLOCK
+/// Parts of a file that may be on their way.
+const PARTS: u64 = 8
+/// The most programs that may be waiting for something.
+const MOST_WAITING: u64 = 32
+
+/// The names that text goes by. The first ones are surely UTF-8.
+fn text_kinds() -> Vec<str> { ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"] }
+
+fn digit(c: u8) -> Option<u8> {
+    if c >= 48 && c <= 57 { .Some(c - 48) } else if c >= 65 && c <= 70 { .Some(c - 55) } else if c >= 97 && c <= 102 { .Some(c - 87) } else { .None }
+}
+
+/// The files on this PC in a list of addresses. Others, such as web pages, are left out.
+fn paths_in(links: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in std.text.split(std.text.replace(std.text.from_utf8_lossy(links), "\r", ""), "\n") {
+        let from: u64 = if l.starts_with("file:///") { 7 } else if l.starts_with("file://localhost/") { 16 } else { continue }
+        let s: Vec<u8> = std.bytes.of_str(l)
+        let path: Vec<u8> = []
+        let i = from
+        while i < s.len() {
+            if s[i] == 37 && i + 2 < s.len() && digit(s[i + 1]) is .Some(a) && digit(s[i + 2]) is .Some(b) { path.push(a * 16 + b); i += 3 } else { path.push(s[i]); i += 1 }
+        }
+        if path.contains(0) { continue }
+        out.push(std.text.from_utf8(path) ?? continue)
+    }
+    out
+}
+
+/// The address of a file.
+fn link_to(path: str) -> str {
+    let out = "file://"
+    let hex: Vec<u8> = std.bytes.of_str("0123456789ABCDEF")
+    let b = std.bytes.Bytes.with_capacity(path.len() * 2)
+    for c in std.bytes.of_str(path) {
+        // Letters, digits and - . / _ ~
+        if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 45 && c <= 57) || c == 95 || c == 126 { b.push_byte(c) }
+        else { b.push_byte(37); b.push_byte(hex[c.to_u64() / 16]); b.push_byte(hex[c.to_u64() % 16]) }
+    }
+    "$out${std.text.from_utf8_lossy(b.view_of())}"
+}
+
+test "files are found in a list of addresses, and get one" {
+    let l = "# a list\r\nfile:///home/a/My%20File%C3%A9.txt\r\nhttps://a.b/c\r\nfile://localhost/x%2\r\nfile://other/y\r\nfile:///bad%00\r\n"
+    assert paths_in(std.bytes.of_str(l)) == ["/home/a/My Fileé.txt", "/x%2"]
+    assert link_to("/a b/é%.x-y_z~") == "file:///a%20b/%C3%A9%25.x-y_z~"
+    for p in ["/home/a/100% #1?.txt", "/ä/ö;+&=\"'"] { assert paths_in(std.bytes.of_str(link_to(p))) == [p.clone()] }
+}
+
+/// What the desktop says about a change: which kinds there are now, and whether they're ours.
+fn read_change(move d: Vec<u8>) -> (Vec<str>, bool) fails { Refused } {
+    let r = Reader.new(move d)
+    let (kinds, ours): (Vec<str>, bool) = ([], false)
+    let end = r.list(8)?
+    while r.at < end {
+        r.next()?
+        let (name, of) = (r.text()?, r.kind()?)
+        if name == "mime-types" && (of == "as" || of == "(as)") {
+            if of == "(as)" { r.next()? }
+            let last = r.list(4)?
+            while r.at < last { kinds.push(r.text()?) }
+        } else if name == "session-is-owner" && of == "b" { ours = r.number()? != 0 }
+        else { let of8: Vec<u8> = std.bytes.of_str(of); r.skip(of8, 0)? }
+    }
+    (kinds, ours)
+}
+
+/// What `SetSelection` is asked for.
+fn pack_kinds(kinds: Vec<str>) -> Vec<u8> {
+    let w = Words.new()
+    let all = w.begin()
+    w.fit(8)
+    w.text("mime-types")
+    w.kind("as")
+    let list = w.begin_texts()
+    for k in kinds { w.text(k) }
+    w.end(list)
+    w.end(all)
+    w.b.into_vec()
+}
+
+test "kinds are packed and read" {
+    let some: Vec<Vec<str>> = [["a"], ["image/png", "text/plain;charset=utf-8", "b"]]
+    for kinds in some {
+        let (k, ours) = read_change(pack_kinds(kinds))?
+        assert k == kinds && !ours
+    }
+    // As GNOME sends it, with a list within a group
+    let w = Words.new()
+    let all = w.begin()
+    w.fit(8)
+    w.text("mime-types")
+    w.kind("(as)")
+    w.fit(8)
+    let list = w.begin_texts()
+    for k in ["image/png", "x"] { w.text(k) }
+    w.end(list)
+    w.fit(8)
+    w.text("session-is-owner")
+    w.kind("b")
+    w.number(1)
+    w.end(all)
+    let d = w.b.into_vec()
+    let (k, ours) = read_change(d.clone())?
+    assert k == ["image/png", "x"] && ours
+    for n in 0..d.len() { assert (try { let _ = read_change(d.view_of()[0..n].to_vec())?; false } catch { Refused { .. } => true }) }
+}
+
+/// A program here that wants what's from the Mac: the desktop's number for it, and the end of the pipe to it. `kind` is what it wants,
+/// `list` which of the Mac's lists that's from, `data` what's ready for it, and `at` how much of that it has.
+struct Taker { number: u32, fd: i32, kind: str, list: u32, data: Vec<u8>, at: u64 }
+
+/// How the Mac's files or its picture are coming over. `round` changes whenever the asking begins again. The next part to ask for
+/// starts at `at` of `file`, and the next to arrive at `got_at` of `got_file`. `flying` counts those between.
+struct Fetch { round: u32, going: bool, file: u64, at: u64, got_file: u64, got_at: u64, flying: u64, picture: std.bytes.Bytes, folder: str }
+
+fn Fetch.new(round: u32) -> Fetch { Fetch { round, going: false, file: 0, at: 0, got_file: 0, got_at: 0, flying: 0, picture: std.bytes.Bytes.with_capacity(64), folder: "" } }
+
+/// Go past what has no bytes, from this file and place on.
+fn past(o: remote.Offer, file: u64, at: u64) -> (u64, u64) {
+    let (f, a) = (file, at)
+    while f < o.files.len() && (o.files[f].folder || a >= o.files[f].size) { f += 1; a = 0 }
+    (f, a)
+}
+
+/// `path` is the desktop's name for our session, or nothing while it doesn't allow one. `fresh` is what kinds were copied here a moment
+/// ago, and when. `last` is what both sides have, so that nothing travels in circles. `shelves` are the last few lists of files from here.
+/// `text` or `offer` is what's from the Mac. `todo` is whether the desktop still has to know of it, and `holds` whether it's what a paste gives.
+struct Board { bus: Bus, to: Line, path: str, again: u64, fresh: Option<(Vec<str>, u64)>, last: Vec<u8>, shelves: Vec<remote.Shelf>
+    text: Vec<u8>, offer: Option<remote.Offer>, todo: bool, holds: bool, takers: Vec<Taker>, fetch: Fetch
+    /// Where fetched files go, and the last few folders.
+    home: str, folders: Vec<str>
+}
+
+/// The folder for passing things on, in the user's home.
+fn cache_of(who: u32) -> str needs { std.sys.Fs } {
+    let all = try { std.sys.Fs.read_text("/etc/passwd")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    for l in std.text.split(all, "\n") {
+        let p = std.text.split(l, ":")
+        if p.len() >= 6 && p[2] == "$who" && p[5].starts_with("/") && p[5].len() > 1 { return "${p[5]}/.cache/mesmer" }
+    }
+    ""
+}
+
+fn Board.log(mut b: Board, s: str) needs { C } { b.to.later(N_LOG, std.bytes.of_str(s)) }
+
+/// Get a session, if the desktop allows one right now.
+fn Board.open(mut b: Board) needs { C, std.sys.Clock, std.Unsafe } fails { Refused } {
+    let said = try { b.bus.call(REMOTE, "/org/gnome/Mutter/RemoteDesktop", REMOTE, "CreateSession", "", [], 5000)? } catch {
+        // The PC is locked
+        Refused { why } => { if why.contains("inhibited") { return }; fail Refused { why } }
+    }
+    let r = Reader.new(said)
+    let path = r.text()?
+    let w = Words.new()
+    let none = w.begin()
+    w.end(none)
+    let _ = b.bus.call(REMOTE, path, SESSION, "EnableClipboard", "a{sv}", w.b.into_vec(), 5000)?
+    // What had been copied before doesn't count
+    b.bus.heard.clear()
+    b.path = path
+}
+
+/// Hear what the desktop says on its own.
+fn Board.hear(mut b: Board) needs { C, std.sys.Clock, std.Unsafe } fails { Refused } {
+    b.bus.gather()?
+    let all = std.mem.take(mut b.bus.heard)
+    for m in all {
+        if b.path == "" || m.from != b.path { continue }
+        if m.what == "Closed" {
+            b.path = ""
+            b.fresh = .None
+            // The desktop keeps text and pictures by itself, but not files
+            if b.holds && b.offer is .Some(o) && !o.picture { b.todo = true }
+            b.holds = false
+        }
+        if m.what == "SelectionOwnerChanged" {
+            let (kinds, ours) = read_change(m.body.clone())?
+            b.holds = ours
+            b.fresh = if ours { .None } else { .Some((kinds, now())) }
+        }
+        if m.what == "SelectionTransfer" {
+            let r = Reader.new(m.body.clone())
+            let kind = r.text()?
+            let number = r.number()?
+            b.serve(kind, number)
+        }
+    }
+}
+
+/// Ask the desktop for a file. None if it won't give one.
+fn Board.file(mut b: Board, what: str, kind: str, body: [u8]) -> Option<i32> needs { C, std.sys.Clock, std.Unsafe } {
+    let m = try { b.bus.ask(REMOTE, b.path, SESSION, what, kind, body, 5000)? } catch { Refused { .. } => return .None }
+    if m.files.is_empty() { return .None }
+    for i in 1..m.files.len() { let _ = C.close(m.files[i]) }
+    .Some(m.files[0])
+}
+
+fn Board.done(mut b: Board, number: u32, well: bool) needs { C, std.sys.Clock, std.Unsafe } {
+    let w = Words.new()
+    w.number(number)
+    w.number(if well { 1 } else { 0 })
+    if b.path != "" { try { let _ = b.bus.call(REMOTE, b.path, SESSION, "SelectionWriteDone", "ub", w.b.into_vec(), 5000)? } catch { Refused { .. } => () } }
+}
+
+/// A program here wants what's from the Mac, as this kind.
+fn Board.serve(mut b: Board, kind: str, number: u32) needs { C, std.sys.Clock, std.Unsafe } {
+    let (list, data): (u32, Vec<u8>) = (0, [])
+    let fine = false
+    if b.offer is .Some(o) { list = o.id; fine = if o.picture { kind == PNG } else { kind == LINKS || kind == GNOMES } }
+    else if text_kinds().contains(kind) { data = b.text.clone(); fine = data.len() > 0 }
+    if !fine || b.takers.len() >= MOST_WAITING { b.done(number, false); return }
+    let w = Words.new()
+    w.number(number)
+    let .Some(fd) = b.file("SelectionWrite", "u", w.b.into_vec()) else { return }
+    // It never has to wait for a slow program
+    let _ = C.describe(fd, 0x5421, [1, 0, 0, 0]) ?? 0
+    b.takers.push(Taker { number, fd, kind: kind.clone(), list, data, at: 0 })
+}
+
+/// How much there is for this one, and whether that's all of it. None if there won't be any more.
+fn Board.ready(b: Board, t: Taker) -> Option<(u64, bool)> {
+    if t.list == 0 || t.data.len() > 0 { return .Some((t.data.len(), true)) }
+    let .Some(o) = b.offer else { return .None }
+    if o.id != t.list { return .None }
+    if o.picture { return .Some((b.fetch.picture.len(), b.fetch.picture.len() >= o.files[0].size)) }
+    .Some((0, false))
+}
+
+/// The files that are here now, as this kind of list.
+fn Board.links(b: Board, kind: str) -> Vec<u8> {
+    let .Some(o) = b.offer else { return [] }
+    let all = [link_to("${b.fetch.folder}/${f.name}") for f in o.files if !f.name.contains("/")]
+    std.bytes.of_str(if kind == GNOMES { "copy\n${std.text.join(all, "\n")}" } else { "${std.text.join(all, "\r\n")}\r\n" })
+}
+
+/// Give those who wait what's there. `gone` are those that have left.
+fn Board.give(mut b: Board, gone: Vec<i32>) needs { C, std.sys.Clock, std.Unsafe } {
+    let takers = std.mem.take(mut b.takers)
+    for t in mut takers {
+        let whole = if b.offer is .Some(o) { o.id == t.list && !o.picture && past(o, b.fetch.got_file, b.fetch.got_at).0 >= o.files.len() && b.fetch.folder != "" } else { false }
+        if whole && t.data.is_empty() { t.data = b.links(t.kind) }
+        let state: Option<(u64, bool)> = if gone.contains(t.fd) { .None } else { b.ready(t) }
+        let (over, well) = (state is .None, false)
+        if state is .Some((there, all)) {
+            for _ in 0..64 {
+                if t.at >= there { break }
+                let to = std.num.min(there, t.at + 65536)
+                let part: Vec<u8> = if t.data.len() > 0 { t.data.view_of()[t.at..to].to_vec() } else { b.fetch.picture.view_of()[t.at..to].to_vec() }
+                let n = try { C.put(t.fd, part, part.len())? } catch { std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { 0i64 } else { -1i64 } }
+                if n < 0 { over = true }
+                if n <= 0 { break }
+                t.at += n.to_u64()
+            }
+            if !over && all && t.at >= there { over = true; well = true }
+        }
+        if over { let _ = C.close(t.fd); b.done(t.number, well) } else { b.takers.push(t.clone()) }
+    }
+}
+
+/// Make room for the Mac's files. An empty one for each, so that those without bytes are there too.
+fn Board.room(mut b: Board, o: remote.Offer) -> bool needs { C, std.sys.Fs } {
+    if b.home == "" { return false }
+    let folder = "${b.home}/${o.id}"
+    try {
+        // Only this user may look inside
+        if !std.sys.Fs.exists(b.home)? { std.sys.Fs.make_dir_all(b.home)? }
+        std.sys.Fs.create_dir_mode(folder, 0o700)?
+        for f in o.files { if f.folder { std.sys.Fs.make_dir_all("$folder/${f.name}")? } else {
+            std.sys.Fs.write("$folder/${f.name}", [])?
+            // As any new file, for where it's pasted
+            let _ = C.mode(with_zero("$folder/${f.name}"), 0o644)
+        } }
+    } catch { std.sys.IoError { .. } => return false }
+    b.fetch.folder = folder.clone()
+    b.folders.push(folder)
+    while b.folders.len() > 2 { let old = b.folders.remove(0) ?? break; std.sys.Fs.remove_tree(old) ?? () }
+    true
+}
+
+/// It won't work. Those who wait get nothing.
+fn Board.fail_fetch(mut b: Board, why: str) needs { C, std.sys.Clock, std.Unsafe } {
+    b.log(why)
+    b.fetch.going = false
+    let takers = std.mem.take(mut b.takers)
+    for t in takers { if t.list == 0 || t.data.len() > 0 { b.takers.push(t.clone()) } else { let _ = C.close(t.fd); b.done(t.number, false) } }
+}
+
+/// Ask the Mac for more, as long as somebody waits for it.
+fn Board.ask(mut b: Board) needs { C, std.sys.Clock, std.sys.Fs, std.Unsafe } {
+    let .Some(o) = b.offer else { return }
+    let wanted = false
+    for t in b.takers { if t.list == o.id && t.data.is_empty() { wanted = true } }
+    let (f, a) = past(o, b.fetch.got_file, b.fetch.got_at)
+    if f >= o.files.len() || !wanted {
+        if b.fetch.going && f < o.files.len() { b.to.later(N_QUIT, []) }
+        b.fetch.going = false
+        // Files without any bytes are there at once
+        if wanted && !o.picture && b.fetch.folder == "" && !b.room(o) { b.fail_fetch("Could not make room for the files from the Mac") }
+        return
+    }
+    if !b.fetch.going {
+        if !o.picture && b.fetch.folder == "" && !b.room(o) { b.fail_fetch("Could not make room for the files from the Mac"); return }
+        b.fetch.going = true
+        b.fetch.round = if b.fetch.round == 0xFFFFFFFF { 1 } else { b.fetch.round + 1 }
+        b.fetch.file = f
+        b.fetch.at = a
+        b.fetch.flying = 0
+    }
+    while b.fetch.flying < PARTS {
+        let (file, at) = past(o, b.fetch.file, b.fetch.at)
+        if file >= o.files.len() { break }
+        let n = std.num.min(PART_SIZE, o.files[file].size - at)
+        let w = std.bytes.Bytes.with_capacity(24)
+        w.push_u32_le(b.fetch.round)
+        w.push_u32_le(o.id)
+        w.push_u32_le(file.to_u32())
+        w.push_u64_le(at)
+        w.push_u32_le(n.to_u32())
+        b.to.later(N_GET, w.view_of())
+        b.fetch.file = file
+        b.fetch.at = at + n
+        b.fetch.flying += 1
+    }
+}
+
+/// A part from the Mac.
+fn Board.got(mut b: Board, d: [u8]) needs { C, std.sys.Clock, std.sys.Fs, std.Unsafe } {
+    let .Some(o) = b.offer else { return }
+    if d.len <= 12 || !b.fetch.going || std.bytes.load_u32_le(d, 0) != b.fetch.round { return }
+    let (file, at) = past(o, b.fetch.got_file, b.fetch.got_at)
+    let data = d[12..d.len]
+    if file >= o.files.len() || std.bytes.load_u64_le(d, 4) != at || at + data.len > o.files[file].size { return }
+    if o.picture { b.fetch.picture.push_bytes(data) } else {
+        let ok = try {
+            let fd = std.sys.Fs.open("${b.fetch.folder}/${o.files[file].name}", std.sys.OpenHow.ReadWriteNoFollow)?
+            defer std.sys.Fs.close(move fd) ?? ()
+            let put: u64 = 0
+            while put < data.len {
+                let n = std.sys.Fs.write_at(fd, at + put, data[put..data.len])?
+                if n == 0 { break }
+                put += n
+            }
+            put == data.len
+        } catch { std.sys.IoError { .. } => false }
+        if !ok { b.to.later(N_QUIT, []); b.fail_fetch("Could not save the files from the Mac. Is the disk full?"); return }
+    }
+    b.fetch.got_file = file
+    b.fetch.got_at = at + data.len
+    b.fetch.flying -= 1
+}
+
+/// The clipboard as this kind. None if it's more than `most`, or won't come. The desktop allows one at a time.
+fn Board.read(mut b: Board, kind: str, most: u64) -> Option<Vec<u8>> needs { C, std.sys.Clock, std.Unsafe } {
+    let w = Words.new()
+    w.text(kind)
+    let .Some(fd) = b.file("SelectionRead", "s", w.b.into_vec()) else { return .None }
+    let (all, some) = (std.bytes.Bytes.with_capacity(4096), Vec.zeroed_u8(65536))
+    let (whole, heard) = (false, now())
+    // Whoever copied it has to answer, and may be busy
+    while now() < heard + 3000000 && all.len() <= most {
+        if !wait_for_one(fd, 100) { continue }
+        let n = try { C.read(fd, mut some, 65536)? } catch { std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { continue } else { -1i64 } }
+        if n < 0 { break }
+        if n == 0 { whole = true; break }
+        all.push_bytes(some.view_of()[0..n.to_u64()])
+        heard = now()
+    }
+    let _ = C.close(fd)
+    if whole { .Some(all.into_vec()) } else { .None }
+}
+
+/// Any number does that isn't used twice.
+fn any_number() -> u32 needs { std.sys.Clock } { ((now() / 1000) & 0xFFFFFFFF).to_u32() }
+
+/// Pass on a list from here, and remember it. One may still be on its way when the next is copied.
+fn Board.shelve(mut b: Board, move s: remote.Shelf) needs { C } {
+    b.to.later(N_OFFER, s.offer.pack())
+    // One picture at a time is enough to remember
+    if s.offer.picture { b.shelves = [x.clone() for x in b.shelves if !x.offer.picture] }
+    if b.shelves.len() >= 3 { b.shelves = b.shelves[1..3].to_vec() }
+    b.shelves.push(s)
+}
+
+/// Something was copied here.
+fn Board.copied(mut b: Board, kinds: Vec<str>) needs { C, std.sys.Clock, std.sys.Fs, std.Unsafe } fails { Refused } {
+    if kinds.contains(PRIVATE) || kinds.is_empty() { b.last = []; return }
+    let paths = if kinds.contains(LINKS) { paths_in(b.read(LINKS, remote.MAX_CLIP) ?? []) } else { [] }
+    let t: Vec<u8> = []
+    if paths.is_empty() { for k in text_kinds() { if kinds.contains(k) { t = b.read(k, remote.MAX_CLIP) ?? []; break } } }
+    // Pictures from a browser may come with their address
+    let picture: Vec<u8> = if paths.is_empty() && (t.is_empty() || remote.only_link(t)) && kinds.contains(PNG) { b.read(PNG, remote.MAX_PICTURE) ?? [] } else { [] }
+    // Something else was copied while we were reading
+    b.bus.gather()?
+    for m in b.bus.heard { if m.what == "SelectionOwnerChanged" || m.what == "Closed" { return } }
+    if !paths.is_empty() {
+        b.last = []
+        if remote.new_shelf(any_number(), paths, 47) is .Some(s) { b.shelve(s) } else { b.log("Not sharing the copied files: too many, or none could be read") }
+        return
+    }
+    if !picture.is_empty() {
+        // When the program that copied it closes, the desktop offers the same again
+        if picture == b.last { return }
+        if remote.picture_shelf(any_number(), picture.clone()) is .Some(s) { b.last = picture; b.shelve(s); return }
+    }
+    if t.is_empty() { b.last = [] }
+    if t.is_empty() || t == b.last { return }
+    b.last = t.clone()
+    b.to.later(N_COPIED, t)
+}
+
+/// Offer what's from the Mac.
+fn Board.put_on(mut b: Board) needs { C, std.sys.Clock, std.Unsafe } {
+    b.todo = false
+    let kinds: Vec<str> = if b.offer is .Some(o) { if o.picture { [PNG] } else { [GNOMES, LINKS] } } else { text_kinds() }
+    try { let _ = b.bus.call(REMOTE, b.path, SESSION, "SetSelection", "a{sv}", pack_kinds(kinds), 5000)? } catch { Refused { why } => b.log("Could not put on the clipboard what's from the Mac: $why") }
+}
+
+/// Something new from the Mac takes the place of what was.
+fn Board.take_note(mut b: Board, n: Note) needs { C, std.sys.Clock, std.sys.Fs, std.Unsafe } {
+    if n.kind == N_CLIP && n.body.len() > 0 && n.body.len() <= remote.MAX_CLIP && n.body != b.last {
+        b.text = n.body.clone()
+        b.last = n.body.clone()
+        b.offer = .None
+        b.todo = true
+    }
+    if n.kind == N_OFFERED && remote.unpack_offer(n.body) is .Some(o) {
+        if b.fetch.going { b.to.later(N_QUIT, []) }
+        b.fetch = Fetch.new(b.fetch.round)
+        b.offer = .Some(o)
+        b.text = []
+        b.last = []
+        b.todo = true
+    }
+    if n.kind == N_GOT { b.got(n.body) }
+    if n.kind == N_NOGOT && n.body.len() == 4 && b.fetch.going && std.bytes.load_u32_le(n.body, 0) == b.fetch.round { b.fail_fetch("The Mac stopped sending what was copied there") }
+    if n.kind == N_READ && remote.unpack_read(n.body) is .Some(a) {
+        let data: Option<Vec<u8>> = .None
+        for s in mut b.shelves { if s.offer.id == a.id { data = s.read(a) } }
+        match data {
+            .Some(d) => {
+                let w = std.bytes.Bytes.with_capacity(d.len() + 14)
+                w.push_bytes(n.body)
+                w.push_bytes(d)
+                b.to.later(N_PIECES, w.view_of())
+            }
+            .None => b.to.later(N_NOFILE, remote.no_file(a.id, a.file))
+        }
+    }
+}
+
+/// The helper: becomes the user `who`, and runs until nobody's left to tell it anything.
+fn help_clip(line: i32, who: u32, group: u32) needs { C, std.sys.Clock, std.sys.Fs, std.Unsafe } {
+    let to = Line.new(line)
+    // Programs that stop reading are normal
+    let _ = C.on_signal(13, 1)
+    let why = try {
+        let bus = join(who, group, true)?
+        let _ = bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", { let w = Words.new(); w.text("type='signal',sender='$REMOTE',interface='$SESSION',member='Closed'"); w.b.into_vec() }, 5000)?
+        let home = cache_of(who)
+        // What earlier ones left behind
+        if home != "" { std.sys.Fs.remove_tree(home) ?? () }
+        // Rounds of an earlier helper must not be mistaken for ours
+        let b = Board { bus, to, path: "", again: 0, fresh: .None, last: [], shelves: [], text: [], offer: .None, todo: false, holds: false, takers: [], fetch: Fetch.new(any_number()), home, folders: [] }
+        while !b.to.broken {
+            if b.path == "" && now() >= b.again { b.again = now() + 2000000; b.open()? }
+            if b.todo && b.path != "" { b.put_on() }
+            b.hear()?
+            b.ask()
+            b.give([])
+            let all: Vec<(i32, u64)> = [(line, if b.to.full() { 5 } else { 1 }), (b.bus.fd, 1)]
+            for t in b.takers { all.push((t.fd, if b.ready(t) is .Some((n, _)) && n > t.at { 4 } else { 0 })) }
+            let what = wait_ready(all, if b.fresh is .Some(_) { 30 } else if b.path == "" { 500 } else if b.bus.heard.is_empty() { 1000 } else { 0 })
+            let gone: Vec<i32> = [all[i].0 for i in 2..all.len() if what[i] > 4]
+            if !gone.is_empty() { b.give(gone) }
+            b.to.push()
+            for n in b.to.take() { b.take_note(n) }
+            // Programs may copy in several steps
+            let due = if b.fresh is .Some((_, since)) { now() > since + 100000 } else { false }
+            if due && std.mem.take(mut b.fresh) is .Some((kinds, _)) { b.copied(kinds)? }
+        }
+        ""
+    } catch { Refused { why } => why }
+    if why != "" { let l = Line.new(line); l.send(N_LOG, std.bytes.of_str("!$why")) }
+}
+
+/// The part that takes care of what's copied. It's only between the network part and the helper, and starts one for whoever is at the
+/// screen while there's a viewer that wants to share. Runs until the network part is gone.
+pub fn run_clip(line: i32) needs { C, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.Unsafe } {
+    // Helpers that end leave nothing behind, and this one ends with the part that started it
+    let _ = C.on_signal(17, 1)
+    try { let _ = C.rule(1, 9, 0, 0, 0)? } catch { std.os.Errno { .. } => () }
+    let relay = Line.new(line)
+    let (live, share): (bool, bool) = (false, false)
+    // One at most, and whose it is
+    let (helper, who): (Vec<Line>, u32) = ([], 0)
+    // The newest from the Mac, for a helper that starts later
+    let newest: Option<Note> = .None
+    let (failed, again, wrong): (u64, u64, str) = (0, 0, "")
+    while !relay.broken {
+        let all: Vec<(i32, u64)> = [(line, if relay.full() { 5 } else { 1 })]
+        for h in helper { all.push((h.fd, if h.full() { 5 } else { 1 })) }
+        let _ = wait_ready(all, 1000)
+        relay.push()
+        for n in relay.take() {
+            if n.kind == N_LIVE && n.body.len() == 1 { live = n.body[0] == 1; share = false; newest = .None; failed = 0; again = 0; wrong = ""; for h in helper { let _ = C.close(h.fd) }; helper.clear() }
+            else if n.kind == N_WISH && remote.unpack_wish(n.body) is .Some(w) { if w.share != share { failed = 0; again = 0; wrong = "" }; share = w.share }
+            else {
+                if n.kind == N_CLIP || n.kind == N_OFFERED { newest = .Some(Note { kind: n.kind, body: n.body.clone() }) }
+                if !helper.is_empty() { helper[0].later(n.kind, n.body) }
+            }
+        }
+        let t = now()
+        let there: Option<(u32, u32)> = if live && share { at_screen() } else { .None }
+        let user = if there is .Some((u, _)) { u } else { 0u32 }
+        // Switched off, or someone else logged in or out
+        if !helper.is_empty() && user != who { let _ = C.close(helper[0].fd); helper.clear(); failed = 0; again = t + 1000000 }
+        if helper.is_empty() && t >= again && failed < TRIES && there is .Some((u, g)) {
+            again = t + 2000000
+            try {
+                let both: [i32; 2] = [0; 2]
+                let _ = C.pair(1, 0x80001, 0, mut both)?
+                if C.fork()? == 0 {
+                    let _ = C.close(line)
+                    let _ = C.close(both[0])
+                    help_clip(both[1], u, g)
+                    C.leave(0)
+                }
+                let _ = C.close(both[1])
+                helper.push(Line.new(both[0]))
+                who = u
+                if newest is .Some(n) { helper[0].later(n.kind, n.body) }
+            } catch { std.os.Errno { .. } => { failed += 1 } }
+        }
+        if helper.is_empty() { continue }
+        helper[0].push()
+        for n in helper[0].take() {
+            if n.kind == N_LOG {
+                let s = std.text.from_utf8_lossy(n.body)
+                if !s.starts_with("!") { say(s); continue }
+                // Its last words
+                let why = s[1..s.len()].clone()
+                if why != wrong { say("Not sharing what's copied: $why"); wrong = why }
+            } else if n.kind == N_COPIED || n.kind == N_OFFER || n.kind == N_PIECES || n.kind == N_NOFILE || n.kind == N_GET || n.kind == N_QUIT {
+                if n.kind == N_COPIED || n.kind == N_OFFER { newest = .None }
+                relay.later(n.kind, n.body)
+            }
+        }
+        if helper[0].broken { let _ = C.close(helper[0].fd); helper.clear(); failed += 1; again = t + 2000000 }
+    }
+}

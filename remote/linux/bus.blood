@@ -18,6 +18,9 @@ pub fn Words.kind(mut w: Words, s: str) { let t: Vec<u8> = std.bytes.of_str(s); 
 /// Begin a list of things that each start at a multiple of 8. `end` needs what this returns.
 pub fn Words.begin(mut w: Words) -> (u64, u64) { w.number(0); let at = w.b.len() - 4; w.fit(8); (at, w.b.len()) }
 
+/// The same for a list of texts, which start closer together.
+pub fn Words.begin_texts(mut w: Words) -> (u64, u64) { w.number(0); (w.b.len() - 4, w.b.len()) }
+
 /// End a list: now its length is known.
 pub fn Words.end(mut w: Words, list: (u64, u64)) {
     let (at, from) = list
@@ -110,8 +113,20 @@ pub fn Reader.skip(mut r: Reader, k: [u8], deep: u64) fails { Refused } {
 
 const HEAD: u64 = 16
 
-/// A connection to the bus. `said` counts what was sent, and `got` is what has arrived.
-pub struct Bus { fd: i32, said: u32, got: std.bytes.Bytes }
+/// A message: 2 for an answer, 3 for an error, 4 for something that nobody asked for. Then which question of ours it answers, the name
+/// of an error, whom it's from, what it's called, what it says, and the files that came with it.
+pub struct Message { kind: u8, answers: u32, name: str, from: str, what: str, body: Vec<u8>, files: Vec<i32> }
+
+/// A connection to the bus. `said` counts what was sent, `got` is what has arrived, and `files` came along with it. `heard` is what
+/// the desktop said on its own. `room` is memory for the kernel's answers.
+pub struct Bus { fd: i32, said: u32, got: std.bytes.Bytes, files: Vec<i32>, heard: Vec<Message>, room: u64 }
+
+/// In `room`: a description of 56 bytes, then one of the place for the bytes, the place for files, and the one for bytes.
+const PLACES: u64 = 64
+const FILES: u64 = 96
+const FILES_ROOM: u64 = 256
+const BYTES: u64 = 512
+const BYTES_ROOM: u64 = 65536
 
 fn Bus.push(b: Bus, d: [u8]) needs { C } fails { Refused } {
     let at: u64 = 0
@@ -124,36 +139,69 @@ fn Bus.push(b: Bus, d: [u8]) needs { C } fails { Refused } {
 }
 
 /// Take in what comes within `ms`. False if nothing did.
-fn Bus.pull(mut b: Bus, ms: i32) -> bool needs { C } fails { Refused } {
+fn Bus.pull(mut b: Bus, ms: i32) -> bool needs { C, std.Unsafe } fails { Refused } {
     if !wait_for_one(b.fd, ms) { return false }
-    let some: Vec<u8> = Vec.zeroed_u8(65536)
-    let n = try { C.recv(b.fd, mut some, 65536, 0)? } catch { std.os.Errno { code } => if code == std.os.EINTR { return false } else { 0i64 } }
+    let head = std.ffi.MutPtr.from_raw<u64>(b.room)
+    for (i, v) in [(2u64, b.room + PLACES), (3, 1), (4, b.room + FILES), (5, FILES_ROOM), (6, 0), (8, b.room + BYTES), (9, BYTES_ROOM)] { head.write_at(i, v) }
+    // 0x40000000: programs started from here don't get the files
+    let n = try { C.recv_with_files(b.fd, b.room, 0x40000000)? } catch { std.os.Errno { code } => if code == std.os.EINTR { return false } else { 0i64 } }
     if n <= 0 { fail Refused { why: "the desktop closed the connection" } }
-    b.got.push_bytes(some.view_of()[0..n.to_u64()])
+    // Each has its length, and 1 and 1 for files
+    let (at, end) = (b.room + FILES, b.room + FILES + std.num.min(std.ffi.Ptr.from_raw<u64>(b.room).read_at(5), FILES_ROOM))
+    while at + 16 <= end {
+        let size = std.ffi.Ptr.from_raw<u64>(at).read_at(0)
+        if size < 16 || size > end - at { break }
+        if std.ffi.Ptr.from_raw<u64>(at).read_at(1) == 0x100000001 { for i in 0..(size - 16) / 4 { b.files.push(std.ffi.Ptr.from_raw<i32>(at + 16).read_at(i)) } }
+        at += (size + 7) / 8 * 8
+    }
+    let some: Vec<u8> = [std.ffi.Ptr.from_raw<u8>(b.room + BYTES).read_at(i) for i in 0..n.to_u64()]
+    b.got.push_bytes(some)
     true
 }
 
-/// Forget what nobody asked for. It fails once the bus is gone.
-pub fn Bus.drain(mut b: Bus) needs { C } fails { Refused } { while b.pull(0)? { while b.message()? is .Some(_) {} } }
+/// Keep what the desktop said on its own.
+fn Bus.keep(mut b: Bus, move m: Message) needs { C } {
+    for f in m.files { let _ = C.close(f) }
+    if m.kind == 4 && b.heard.len() < 1000 { b.heard.push(m) }
+}
 
-/// Say hello, as user `who`.
-pub fn greet(fd: i32, who: u32) -> Bus needs { C, std.sys.Clock } fails { Refused } {
-    let b = Bus { fd, said: 0, got: std.bytes.Bytes.with_capacity(65536) }
+/// Gather what the desktop said on its own into `heard`. It fails once the bus is gone.
+pub fn Bus.gather(mut b: Bus) needs { C, std.Unsafe } fails { Refused } {
+    loop {
+        while b.message()? is .Some(m) { b.keep(m) }
+        if !b.pull(0)? { return }
+    }
+}
+
+/// One line of the greeting has come.
+fn Bus.line(mut b: Bus) -> str needs { C, std.sys.Clock, std.Unsafe } fails { Refused } {
+    let until = now() + 5000000
+    while b.got.is_empty() || b.got.view_of()[b.got.len() - 1] != 10 { let _ = b.pull(100)?; if now() > until { fail Refused { why: "the desktop didn't answer" } } }
+    let s = std.text.from_utf8_lossy(b.got.view_of())
+    b.got.clear()
+    s
+}
+
+/// Say hello, as user `who`. `files` is whether messages may come with files.
+pub fn greet(fd: i32, who: u32, files: bool) -> Bus needs { C, std.sys.Clock, std.Unsafe } fails { Refused } {
+    let b = Bus { fd, said: 0, got: std.bytes.Bytes.with_capacity(65536), files: [], heard: [], room: C.calloc(1, BYTES + BYTES_ROOM) }
+    if b.room == 0 { fail Refused { why: "there's no memory left" } }
     // The number's digits, each as two digits again
     let digits = ""
     for c in std.bytes.of_str("$who") { digits = "${digits}3${c - 48}" }
     b.push(std.bytes.of_str("\0AUTH EXTERNAL $digits\r\n"))?
-    let until = now() + 5000000
-    while b.got.is_empty() || b.got.view_of()[b.got.len() - 1] != 10 { let _ = b.pull(100)?; if now() > until { fail Refused { why: "the desktop didn't answer" } } }
-    if b.got.len() < 3 || b.got.view_of()[0..3] != [79, 75, 32] { fail Refused { why: "the desktop didn't let this user in" } }
-    b.got.clear()
+    if !b.line()?.starts_with("OK ") { fail Refused { why: "the desktop didn't let this user in" } }
+    if files {
+        b.push(std.bytes.of_str("NEGOTIATE_UNIX_FD\r\n"))?
+        if !b.line()?.starts_with("AGREE_UNIX_FD") { fail Refused { why: "the desktop doesn't hand over files" } }
+    }
     b.push(std.bytes.of_str("BEGIN\r\n"))?
     let _ = b.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", [], 5000)?
     b
 }
 
-/// The next whole message: its kind, which of ours it answers, the name of an error, and what it says.
-fn Bus.message(mut b: Bus) -> Option<(u8, u32, str, Vec<u8>)> fails { Refused } {
+/// The next whole message.
+fn Bus.message(mut b: Bus) -> Option<Message> fails { Refused } {
     let d = b.got.view_of()
     if d.len < HEAD { return .None }
     // 108: the lower byte comes first, as on every PC that this runs on
@@ -162,7 +210,8 @@ fn Bus.message(mut b: Bus) -> Option<(u8, u32, str, Vec<u8>)> fails { Refused } 
     if body > 16777216 || fields > 1048576 { fail garbled() }
     let from = (HEAD + fields + 7) / 8 * 8
     if d.len < from + body { return .None }
-    let (kind, answers, name): (u8, u32, str) = (d[1], 0, "")
+    let m = Message { kind: d[1], answers: 0, name: "", from: "", what: "", body: d[from..from + body].to_vec(), files: [] }
+    let count: u64 = 0
     let r = Reader { d: d[0..from].to_vec(), at: 12 }
     let end = r.list(8)?
     while r.at < end {
@@ -170,13 +219,20 @@ fn Bus.message(mut b: Bus) -> Option<(u8, u32, str, Vec<u8>)> fails { Refused } 
         let which = r.d[r.at]
         r.at += 1
         let k: Vec<u8> = std.bytes.of_str(r.kind()?)
-        if which == 5 && k == [117] { answers = r.number()? } else if which == 4 && k == [115] { name = r.text()? } else { r.skip(k, 0)? }
+        if which == 5 && k == [117] { m.answers = r.number()? }
+        else if which == 9 && k == [117] { count = r.number()?.to_u64() }
+        else if which == 4 && k == [115] { m.name = r.text()? }
+        else if which == 3 && k == [115] { m.what = r.text()? }
+        else if which == 1 && k == [111] { m.from = r.text()? }
+        else { r.skip(k, 0)? }
     }
-    let said = d[from..from + body].to_vec()
+    if count > b.files.len() { fail garbled() }
+    m.files = b.files.view_of()[0..count].to_vec()
+    b.files = b.files.view_of()[count..b.files.len()].to_vec()
     let rest = d[from + body..d.len].to_vec()
     b.got.clear()
     b.got.push_bytes(rest)
-    .Some((kind, answers, name, said))
+    .Some(m)
 }
 
 /// A question to a program on the bus, as it's sent.
@@ -196,23 +252,31 @@ fn question(number: u32, to: str, path: str, group: str, what: str, kind: str, b
 }
 
 /// Ask, and wait for the answer. `kind` says what's in `body`.
-pub fn Bus.call(mut b: Bus, to: str, path: str, group: str, what: str, kind: str, body: [u8], ms: u64) -> Vec<u8> needs { C, std.sys.Clock } fails { Refused } {
+pub fn Bus.ask(mut b: Bus, to: str, path: str, group: str, what: str, kind: str, body: [u8], ms: u64) -> Message needs { C, std.sys.Clock, std.Unsafe } fails { Refused } {
     b.said += 1
     b.push(question(b.said, to, path, group, what, kind, body))?
     let until = now() + ms * 1000
     loop {
-        while b.message()? is .Some((k, answers, name, said)) {
-            if answers != b.said || (k != 2 && k != 3) { continue }
-            if k == 2 { return said }
+        while b.message()? is .Some(m) {
+            if m.answers != b.said || (m.kind != 2 && m.kind != 3) { b.keep(m); continue }
+            if m.kind == 2 { return m }
             // An error. It mostly says more in words.
-            let words = Reader.new(said)
+            let words = Reader.new(m.body)
             let more = try { words.text()? } catch { Refused { .. } => "" }
+            let name = m.name
             if name.ends_with(".ServiceUnknown") || name.ends_with(".NameHasNoOwner") { fail Refused { why: "this desktop isn't GNOME" } }
             fail Refused { why: if more == "" { "the desktop said $name" } else { "the desktop said: $more" } }
         }
         if now() > until { fail Refused { why: "the desktop didn't answer" } }
         let _ = b.pull(100)?
     }
+}
+
+/// The same, for answers without files.
+pub fn Bus.call(mut b: Bus, to: str, path: str, group: str, what: str, kind: str, body: [u8], ms: u64) -> Vec<u8> needs { C, std.sys.Clock, std.Unsafe } fails { Refused } {
+    let m = b.ask(to, path, group, what, kind, body, ms)?
+    for f in m.files { let _ = C.close(f) }
+    m.body
 }
 
 test "messages are built and read as the bus wants them" {
@@ -239,9 +303,9 @@ test "messages are built and read as the bus wants them" {
         assert (try { c.skip(std.bytes.of_str("(ua{sv}s)"), 0)?; false } catch { Refused { .. } => true })
     }
     let q = question(3, "a.b", "/a", "a.b", "Do", "u", [1, 0, 0, 0])
-    let b = Bus { fd: -1, said: 0, got: std.bytes.Bytes.with_capacity(64) }
+    let b = Bus { fd: -1, said: 0, got: std.bytes.Bytes.with_capacity(64), files: [], heard: [], room: 0 }
     b.got.push_bytes(q.view_of()[0..q.len() - 1])
     assert (b.message() ?? .None) is .None
     b.got.push_bytes([0, 5])
-    assert b.message()? is .Some((kind, _, _, said)) && kind == 1 && said == [1, 0, 0, 0] && b.got.len() == 1
+    assert b.message()? is .Some(m) && m.kind == 1 && m.what == "Do" && m.from == "/a" && m.body == [1, 0, 0, 0] && b.got.len() == 1
 }

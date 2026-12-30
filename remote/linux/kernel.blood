@@ -16,6 +16,11 @@ pub extern service C {
     fn write(fd: i32, @ptr b: [u8], n: u64) -> i64 = "write";
     fn recv(fd: i32, @ptr mut b: [u8], n: u64, flags: i32) -> i64 fails { std.os.Errno } = "recv";
     fn send(fd: i32, @ptr b: [u8], n: u64, flags: i32) -> i64 fails { std.os.Errno } = "send";
+    /// As `recv`, and with files that another program hands over. `about` is where the kernel finds the places for both.
+    fn recv_with_files(fd: i32, about: u64, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg";
+    /// For the ends of pipes.
+    fn read(fd: i32, @ptr mut b: [u8], n: u64) -> i64 fails { std.os.Errno } = "read";
+    fn put(fd: i32, @ptr b: [u8], n: u64) -> i64 fails { std.os.Errno } = "write";
     fn option(fd: i32, level: i32, what: i32, @ptr value: [u8], n: u32) -> i32 = "setsockopt";
     fn poll(@ptr mut list: [u64], n: u64, ms: i32) -> i32 = "poll";
     fn pair(family: i32, kind: i32, protocol: i32, @ptr mut both: [i32]) -> i32 fails { std.os.Errno } = "socketpair";
@@ -27,6 +32,8 @@ pub extern service C {
     fn leave(code: i32) = "_exit";
     fn user() -> u32 = "geteuid";
     fn parent() -> i32 = "getppid";
+    /// Who may read and change a file.
+    fn mode(@ptr path: [u8], mode: u32) -> i32 = "chmod";
     fn shut_in(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chroot";
     fn go(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir";
     fn groups(n: u64, list: u64) -> i32 fails { std.os.Errno } = "setgroups";
@@ -53,4 +60,13 @@ pub fn wait_for_any(fds: Vec<i32>, ms: i32) needs { C } {
     let list: Vec<u64> = [fd.to_u64() | 0x100000000 for fd in fds]
     let n = list.len()
     let _ = C.poll(mut list, n, ms)
+}
+
+/// Wait until something can be done with one of these, or for `ms`: 1 for reading, 4 for writing, 0 only for the end. Returns for each
+/// what can be done. Above 4 means that nobody's at the other side any more.
+pub fn wait_ready(all: Vec<(i32, u64)>, ms: i32) -> Vec<u64> needs { C } {
+    let list: Vec<u64> = [fd.to_u64() | (what << 32) for (fd, what) in all]
+    let n = list.len()
+    if C.poll(mut list, n, ms) <= 0 { return Vec.filled(n, 0u64) }
+    [x >> 48 for x in list]
 }

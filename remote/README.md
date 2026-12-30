@@ -310,7 +310,7 @@ Put that `server.exe` in `out` on the Mac, and `./pack-pc.sh` makes `out/mesmer-
 BLOOD_CC=... BLOOD_CPU=generic blood build linux.main --release --target x86_64-unknown-linux-gnu -o mesmer
 ```
 
-`BLOOD_CC` is a script that runs clang with `--sysroot` and `-fuse-ld=lld` on a folder with Linux's C library, as Heparin's `docker/build` does. On the PC, `sudo ./mesmer pair MAC-ADDRESS` and then `sudo ./mesmer run`. With `run stats`, it also says every 10 seconds how the graphics card is doing. Its keys are in `/etc/mesmer`.
+`BLOOD_CC` is a script that runs clang with `--sysroot` and `-fuse-ld=lld` on a folder with Linux's C library, as Heparin's `docker/build` does. On the PC, `sudo ./mesmer pair MAC-ADDRESS` and then `sudo ./mesmer run`. With `run stats`, it also says every 10 seconds how the graphics card is doing. Its keys are in `/etc/mesmer`. Copy and paste takes GNOME there. Files from the Mac are first kept in `~/.cache/mesmer` and deleted when a viewer connects again.
 
 **A new release:** change the number in `core/version.blood`, commit, build both programs, and tag that commit, such as `git tag v0.6.0`.
 

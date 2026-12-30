@@ -542,11 +542,27 @@ The user's PC runs Fedora from a live system, with GNOME on Wayland. It has a Ra
 - **Resolution (build 37):** GNOME changes it, over the desktop's message bus (`org.gnome.Mutter.DisplayConfig`), written here in Blood without a library. It only listens to the user at the screen, so a helper becomes that user. The change is a "temporary" one: GNOME asks nothing and never stores it, so logging in again brings back the PC's own. The scale is chosen so that things stay about as large on the monitor. Other monitors move along. Settings such as HDR are said again, or GNOME would drop them.
 - **Going back:** when the viewer closes, 10 seconds after it's lost, and also when all parts are killed by force, as the helper notices that and goes back before it ends. If someone changed the resolution on the PC meanwhile, it stays.
 - **Checked:** against a real bus on the Mac, with a stand-in for GNOME that uses its own interface file and GLib. Then all together in the container, also with nobody logged in at first. Not checked: GNOME itself. Other desktops, such as KDE, get a message that it can't be done.
+- **Copy and paste (build 40), both ways:** text, pictures and files. On Wayland a program without a window can't reach the clipboard, but GNOME gives it to its own remote desktop over the message bus (`org.gnome.Mutter.RemoteDesktop`), and to any program of the user at the screen. A helper becomes that user and uses only that part. It's in `linux/clip.blood`. It's the same in GNOME 49, 50 and 51, by their source code. GNOME calls it private, so a later version may change it.
+- **When things travel:** text at once. A picture from the Mac at once too, as GNOME fetches it to keep a copy. Files from the Mac when a program here pastes them, into `~/.cache/mesmer`, which only that user can look into and which is emptied when the next viewer connects. If the paste is cancelled, the copying stops. What had been copied before the viewer came isn't shared.
+- **What stays here:** anything a password manager marks as private, and everything while the PC is locked, as GNOME closes the session then. What the Mac copies meanwhile is there after unlocking.
+- **Limits:** only GNOME. Pictures only as PNG, which GNOME's programs, Firefox and Chrome offer. Programs from Flatpak may not be able to open pasted files, as they can't see that folder.
+- **Checked** in the container with stand-ins for GNOME, the programs and the Mac: contents byte by byte, also with 5% of the packets lost both ways, 80 MB, folders and odd names, a program that leaves early or never answers, locking, switching off, a Mac that stops answering, and the helper killed. GLib read every message we sent. Not checked: GNOME itself.
 - **Built in `remote/linux`:** pairing, the connection, the screen, keyboard and mouse. The bitrate follows the network, with spare pieces against loss, as on Windows.
 - **Checked on the Mac,** in a container with a real Linux kernel and a stand-in for the viewer: pairing, every kind of event as the kernel hands it on, letting go when the network goes silent or the viewer closes, connecting again, and that all parts end together, whichever ends first.
 - **The picture was checked there too,** with a stand-in for the graphics card and angiogram's stand-in driver: motion, a picture that stays, a number used again, a dark monitor, another resolution, and an encoder that fails. No packets or open files were lost. The Mac's own chip decoded all 138 pictures that arrived. Later also at 7680x2160, with 60 of 60 pictures a second. Not checked: the real card in this program, GNOME, and the real viewer's window.
-- **Not there yet:** HDR, the pointer's picture (the Mac shows its own arrow), looking the Mac up by its name, starting with the PC, sound, the clipboard, and Windows' zoom and window choices. Some code is the same as in the Windows server and should move to `core` once this works.
+- **Not there yet:** HDR, the pointer's picture (the Mac shows its own arrow), looking the Mac up by its name, starting with the PC, sound, and Windows' zoom and window choices. Some code is the same as in the Windows server and should move to `core` once this works.
 - **Before a release** it has to be linked with Debian's or Fedora's own startup files. The test builds now use Debian's.
+
+#### A Mac server (idea, 30 December 2026)
+
+Asked for by the user, for after the Linux server's clipboard. Nothing is built.
+
+- **Already there:** the connection, the rules for input, copying and files, and encoding with the Mac's own chip in angiogram. Macs can't encode AV1, so it would be H.264, or HEVC for HDR. The viewer shows both.
+- **Missing:** capturing the screen (ScreenCaptureKit, which wants a kind of callback not used from Blood yet), encoding pictures that are on the graphics chip already and with 10 bits, mouse and keyboard, sound, permissions, and starting by itself.
+- **After a restart** the disk is locked if FileVault is on, and no program of ours can run. Since macOS 26, a login over SSH with the password unlocks it (`man apple_ssh_and_filevault`), if Remote Login is on. That's the user's tip. It doesn't sign in to the desktop, so the sign-in screen still has to be shown and typed into.
+- **The lock and sign-in screens** are the uncertain part. Developers report empty pictures and ignored input there, depending on the version of macOS.
+- **Order:** a small test of capture, encoding and input; a server for someone who's signed in; sound, copying and HDR; then the sign-in screen as an experiment of its own.
+- **To see it from** a PC there would have to be a viewer for Windows or Linux. From another Mac, the one there is does.
 
 #### HDR (28 December 2026)
 

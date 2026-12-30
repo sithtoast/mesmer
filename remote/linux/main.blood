@@ -27,22 +27,22 @@ fn split(all: Vec<i32>, mine: Vec<i32>) -> bool needs { C } fails { std.os.Errno
     true
 }
 
-/// Start all four parts. The network part comes first, so that it never has anything of the others.
+/// Start all five parts. The network part comes first, so that it never has anything of the others.
 fn start(tell: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Clock, C, angiogram.Chip, std.Unsafe }
     fails { Trouble, std.sys.IoError, std.os.Errno, std.Malformed, remote.BadPacket } {
     let .Some((secret, mac)) = load()? else { say("Not paired yet. Open Mesmer on the Mac, and run here:  sudo ./mesmer pair MAC-ADDRESS..."); return 1 }
-    // Three ways from the network part: to the screen, which is this part, to the keys, and to the resolution
+    // Four ways from the network part: to the screen, which is this part, to the keys, to the resolution, and to the clipboard
     let all: Vec<i32> = []
-    for _ in 0..3 {
+    for _ in 0..4 {
         let both: [i32; 2] = [0; 2]
         // Local, one long stream, not inherited by other programs
         let _ = C.pair(1, 0x80001, 0, mut both)?
         all.push(both[0])
         all.push(both[1])
     }
-    let (screen, keys, sizes) = (all[0], all[2], all[4])
-    if split(all, [all[1], all[3], all[5]])? {
-        try { drop_rights(NOBODY)?; run_relay(all[1], all[3], all[5], secret, mac)? } catch {
+    let (screen, keys, sizes, copied) = (all[0], all[2], all[4], all[6])
+    if split(all, [all[1], all[3], all[5], all[7]])? {
+        try { drop_rights(NOBODY)?; run_relay(all[1], all[3], all[5], all[7], secret, mac)? } catch {
             Trouble { step, code } => say("The network part stopped: could not $step ($code)")
             std.sys.IoError { path, .. } => say("The network part stopped: $path")
             std.os.Errno { code } => say("The network part stopped ($code)")
@@ -55,6 +55,7 @@ fn start(tell: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, st
         C.leave(1)
     }
     if split(all, [sizes])? { run_desk(sizes); C.leave(1) }
+    if split(all, [copied])? { run_clip(copied); C.leave(1) }
     for f in all { if f != screen { let _ = C.close(f) } }
     run_screen(screen, tell)?
     say("Another part is gone, so this stops too.")

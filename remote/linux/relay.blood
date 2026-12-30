@@ -32,8 +32,8 @@ pub fn drop_rights(who: u32) needs { C, std.sys.Fs } fails { Trouble } {
     if still || C.user() != who { fail Trouble { step: "give up its rights", code: 0 } }
 }
 
-/// The ways to the part that sees the screen, to the one that presses keys, and to the one with the resolution.
-struct Parts { screen: Line, hands: Line, desk: Line }
+/// The ways to the part that sees the screen, to the one that presses keys, to the one with the resolution, and to the one with the clipboard.
+struct Parts { screen: Line, hands: Line, desk: Line, clip: Line }
 
 /// The connection to one viewer. `places` are the Mac's addresses, called in turn. `hellos` are the latest calls that nobody has answered.
 struct Link { me: [u8; 32], peer: [u8; 32], to: std.sys.SocketAddr, places: Vec<std.sys.SocketAddr>, tries: u64, hellos: Vec<(std.sys.SocketAddr, remote.Handshake)>, session: remote.Session, live: bool, asked: u64, heard: u64, outbox: remote.Outbox, again: u64, unsent: u64, id: u32, hands: remote.InputIn
@@ -42,7 +42,21 @@ struct Link { me: [u8; 32], peer: [u8; 32], to: std.sys.SocketAddr, places: Vec<
     /// How many connections there have been. A frame that was meant for an earlier one is of no use.
     turns: u64,
     /// The resolution it asked for.
-    wish: Option<remote.Wish>
+    wish: Option<remote.Wish>,
+    /// Copied text on its way there and from there, lists of files the same way, what's fetched of the Mac's files in which round, and
+    /// what the Mac wants of ours.
+    clip_out: remote.ClipOut, clip_in: remote.ClipIn, offer_out: remote.ClipOut, offer_in: remote.ClipIn, puller: remote.Puller, round: u32, ahead: remote.Ahead
+}
+
+/// Forget about anything copied, as it was for another connection.
+fn Link.clear_copied(mut l: Link) {
+    l.clip_out = remote.ClipOut.new()
+    l.clip_in = remote.ClipIn.new()
+    l.offer_out = remote.ClipOut.of(remote.MSG_OFFER)
+    l.offer_in = remote.ClipIn.of(remote.MSG_OFFER)
+    l.puller = remote.Puller.new(0)
+    l.round = 0
+    l.ahead = remote.Ahead.new()
 }
 
 /// Send a packet. False if Linux wouldn't take it, which is no problem: lost pieces are asked for again.
@@ -106,7 +120,9 @@ fn Link.handle(mut l: Link, fd: std.os.Fd, mut parts: Parts, p: [u8]) needs { st
         parts.hands.send(N_LIVE, [1])
         parts.screen.send(N_LIVE, [1])
         parts.desk.send(N_LIVE, [1])
+        parts.clip.later(N_LIVE, [1])
         l.wish = .None
+        l.clear_copied()
         // Any message tells the viewer that the new keys work
         l.send(fd, [remote.MSG_PING])?
         return
@@ -134,7 +150,8 @@ fn Link.handle(mut l: Link, fd: std.os.Fd, mut parts: Parts, p: [u8]) needs { st
         for e in l.hands.take(m) { let (p, place) = e.plain(); parts.hands.send(N_EVENT, pack_event(p, place)) }
         if m[0] == remote.MSG_INPUT { l.send(fd, l.hands.confirmation())? }
     }
-    if remote.unpack_wish(m) is .Some(w) && !(l.wish is .Some(old) && old == w) { l.wish = .Some(w); parts.desk.send(N_WISH, m) }
+    if remote.unpack_wish(m) is .Some(w) && !(l.wish is .Some(old) && old == w) { l.wish = .Some(w); parts.desk.send(N_WISH, m); parts.clip.later(N_WISH, m) }
+    if l.wish is .Some(w) && w.share { l.hear_copied(fd, mut parts, m)? }
     if m[0] == remote.MSG_ABOUT { l.send(fd, remote.pack_version())? }
     if m[0] == remote.MSG_BYE { l.gone("Viewer closed", 0, mut parts) }
     if m[0] == remote.MSG_PING && m.len() == 9 {
@@ -146,12 +163,78 @@ fn Link.handle(mut l: Link, fd: std.os.Fd, mut parts: Parts, p: [u8]) needs { st
     }
 }
 
+/// The viewer sends something that was copied, or asks for it.
+fn Link.hear_copied(mut l: Link, fd: std.os.Fd, mut parts: Parts, m: [u8]) needs { std.sys.Net, std.sys.Clock, C } fails { remote.BadPacket } {
+    if m[0] == remote.MSG_CLIP {
+        if l.clip_in.take(m) is .Some(text) { parts.clip.later(N_CLIP, text) }
+        l.send(fd, l.clip_in.confirmation())?
+    }
+    if m[0] == remote.MSG_OFFER {
+        if l.offer_in.take(m) is .Some(list) { parts.clip.later(N_OFFERED, list) }
+        l.send(fd, l.offer_in.confirmation())?
+    }
+    l.clip_out.confirmed(m, now())
+    l.offer_out.confirmed(m, now())
+    if remote.unpack_ask(m) is .Some(a) {
+        if l.ahead.ask(a, now()) is .Some(no) { l.send(fd, no)? }
+        for r in l.ahead.reads(now()) { parts.clip.later(N_READ, r.pack()) }
+        for x in l.ahead.answers(now()) { l.send(fd, x)? }
+    }
+    for g in l.puller.take(m, now()) {
+        let b = std.bytes.Bytes.with_capacity(g.data.len() + 12)
+        b.push_u32_le(l.round)
+        b.push_u64_le(g.at)
+        b.push_bytes(g.data)
+        parts.clip.later(N_GOT, b.view_of())
+    }
+}
+
+/// Pass on what was copied here, or what the clipboard part wants of the Mac's.
+fn Link.pass_copied(mut l: Link, fd: std.os.Fd, n: Note) needs { std.sys.Net, std.sys.Clock } fails { remote.BadPacket } {
+    if !l.live || !(l.wish is .Some(w) && w.share) { return }
+    if n.kind == N_COPIED { let _ = l.clip_out.put(n.body) }
+    if n.kind == N_OFFER {
+        let _ = l.offer_out.put(n.body)
+        if remote.unpack_offer(n.body) is .Some(o) { l.ahead.offer(o) }
+    }
+    if n.kind == N_NOFILE { l.send(fd, n.body)? }
+    if n.kind == N_PIECES && n.body.len() > 14 && remote.unpack_read(n.body.view_of()[0..14]) is .Some(a) {
+        l.ahead.got(a, n.body.view_of()[14..n.body.len()])
+        for m in l.ahead.answers(now()) { l.send(fd, m)? }
+    }
+    if n.kind == N_QUIT { l.puller = l.puller.again(0) }
+    if n.kind == N_GET && n.body.len() == 24 {
+        let (round, id) = (std.bytes.load_u32_le(n.body, 0), std.bytes.load_u32_le(n.body, 4))
+        if round != l.round || l.puller.id != id { l.puller = l.puller.again(id); l.round = round }
+        l.puller.want(std.bytes.load_u32_le(n.body, 8), std.bytes.load_u64_le(n.body, 12), std.bytes.load_u32_le(n.body, 20).to_u64(), now())
+    }
+}
+
+/// Send what's on its way of all that, and ask for more.
+fn Link.share_copied(mut l: Link, fd: std.os.Fd, mut parts: Parts) needs { std.sys.Net, std.sys.Clock, C } fails { remote.BadPacket } {
+    if !l.live { return }
+    for m in l.clip_out.messages(now()) { l.send(fd, m)? }
+    for m in l.offer_out.messages(now()) { l.send(fd, m)? }
+    for m in l.puller.requests(now()) { l.send(fd, m)? }
+    if l.puller.failed {
+        l.puller = remote.Puller.new(0)
+        let b = std.bytes.Bytes.with_capacity(4)
+        b.push_u32_le(l.round)
+        parts.clip.later(N_NOGOT, b.view_of())
+    }
+}
+
+/// Whether some of that is on its way, so that it has to look again soon.
+fn Link.sharing(l: Link) -> bool { l.live && (l.clip_out.parts.len() > 0 || l.offer_out.parts.len() > 0 || l.puller.waiting() > 0) }
+
 fn Link.gone(mut l: Link, why: str, how: u8, mut parts: Parts) needs { C } {
     l.live = false
     l.tries = 0
     parts.hands.send(N_LIVE, [how])
     parts.screen.send(N_LIVE, [how])
     parts.desk.send(N_LIVE, [how])
+    parts.clip.later(N_LIVE, [how])
+    l.puller = remote.Puller.new(0)
     parts.screen.send(N_LOG, std.bytes.of_str("$why. Of ${l.session.sent} packets, ${l.again} were sent again and Linux refused ${l.unsent}"))
 }
 
@@ -200,9 +283,9 @@ fn Link.pass(mut l: Link, fd: std.os.Fd, n: Note, mut parts: Parts) needs { std.
     l.bits += bits
 }
 
-/// Runs until another part is gone. The lines lead to the screen part, to the one with the keys and to the one with the resolution. `secret` is this PC's key.
-pub fn run_relay(line: i32, keys: i32, sizes: i32, secret: [u8; 32], mac: Mac) needs { std.sys.Net, std.sys.Random, std.sys.Clock, C } fails { std.os.Errno, std.sys.IoError, std.Malformed, remote.BadPacket } {
-    let parts = Parts { screen: Line.new(line), hands: Line.new(keys), desk: Line.new(sizes) }
+/// Runs until another part is gone. The lines lead to the screen part, to the ones with the keys, the resolution and the clipboard. `secret` is this PC's key.
+pub fn run_relay(line: i32, keys: i32, sizes: i32, copied: i32, secret: [u8; 32], mac: Mac) needs { std.sys.Net, std.sys.Random, std.sys.Clock, C } fails { std.os.Errno, std.sys.IoError, std.Malformed, remote.BadPacket } {
+    let parts = Parts { screen: Line.new(line), hands: Line.new(keys), desk: Line.new(sizes), clip: Line.new(copied) }
     let places: Vec<std.sys.SocketAddr> = []
     for a in mac.places { places.push(std.sys.SocketAddr.parse_ip(a, remote.PORT)?) }
     let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?
@@ -211,14 +294,18 @@ pub fn run_relay(line: i32, keys: i32, sizes: i32, secret: [u8; 32], mac: Mac) n
     // Room for a whole big frame. Linux may give less, and then lost pieces are sent again.
     let _ = C.option(fd.borrow().raw_fd(), 1, 7, [0, 0, 64, 0], 4)
     let raw = fd.borrow().raw_fd()
-    let l = Link { me: secret, peer: remote.arr32(remote.unhex(mac.key)?), to: places[0], places, tries: 0, hellos: [], session: remote.Session.unused(), live: false, asked: 0, heard: 0, outbox: remote.Outbox.new(), again: 0, unsent: 0, id: 0, hands: remote.InputIn.new(), health: remote.Governor.new(), told: 1000, full: 30000000, bits: 0, turns: 0, wish: .None }
+    let l = Link { me: secret, peer: remote.arr32(remote.unhex(mac.key)?), to: places[0], places, tries: 0, hellos: [], session: remote.Session.unused(), live: false, asked: 0, heard: 0, outbox: remote.Outbox.new(), again: 0, unsent: 0, id: 0, hands: remote.InputIn.new(), health: remote.Governor.new(), told: 1000, full: 30000000, bits: 0, turns: 0, wish: .None,
+        clip_out: remote.ClipOut.new(), clip_in: remote.ClipIn.new(), offer_out: remote.ClipOut.of(remote.MSG_OFFER), offer_in: remote.ClipIn.of(remote.MSG_OFFER), puller: remote.Puller.new(0), round: 0, ahead: remote.Ahead.new() }
     // Frame numbers must not wrap around, so start afresh long before
-    while !parts.screen.broken && !parts.hands.broken && !parts.desk.broken && l.id < 4000000000 {
-        wait_for_any([raw, line, keys, sizes], 50)
+    while !parts.screen.broken && !parts.hands.broken && !parts.desk.broken && !parts.clip.broken && l.id < 4000000000 {
+        let _ = wait_ready([(raw, 1), (line, 1), (keys, 1), (sizes, 1), (copied, if parts.clip.full() { 5 } else { 1 })], if l.sharing() { 2 } else { 50 })
         l.call(fd)?
         l.listen(fd, mut parts)
         l.watch(mut parts)
         for n in parts.screen.take() { l.pass(fd, n, mut parts)? }
+        parts.clip.push()
+        for n in parts.clip.take() { l.pass_copied(fd, n)? }
+        l.share_copied(fd, mut parts)?
         // These never say anything, but this notices when one is gone
         let _ = parts.hands.take()
         let _ = parts.desk.take()

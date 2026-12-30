@@ -197,17 +197,17 @@ fn kinds_in(spots: Vec<Spot>) -> Vec<(str, str)> { let v: Vec<(str, str)> = []; 
 /// The resolution, as the helper takes care of it. `own` is how the desktop was, and `ours` what we made of it.
 struct Desk { bus: Bus, own: Vec<Spot>, ours: Vec<Spot> }
 
-fn Desk.look(mut d: Desk) -> Desktop needs { C, std.sys.Clock } fails { Refused } {
+fn Desk.look(mut d: Desk) -> Desktop needs { C, std.sys.Clock, std.Unsafe } fails { Refused } {
     read_desktop(d.bus.call(DISPLAY, "/org/gnome/Mutter/DisplayConfig", DISPLAY, "GetCurrentState", "", [], 5000)?)?
 }
 
-fn Desk.set(mut d: Desk, now: Desktop, spots: Vec<Spot>) needs { C, std.sys.Clock } fails { Refused } {
+fn Desk.set(mut d: Desk, now: Desktop, spots: Vec<Spot>) needs { C, std.sys.Clock, std.Unsafe } fails { Refused } {
     // It can take a while until a monitor has changed
     let _ = d.bus.call(DISPLAY, "/org/gnome/Mutter/DisplayConfig", DISPLAY, "ApplyMonitorsConfig", "uua(iiduba(ssa{sv}))a{sv}", wish_for(now, spots), 15000)?
 }
 
 /// Change to the resolution closest to this size. Returns a line to print.
-fn Desk.use_size(mut d: Desk, w: u32, h: u32) -> str needs { C, std.sys.Clock } fails { Refused } {
+fn Desk.use_size(mut d: Desk, w: u32, h: u32) -> str needs { C, std.sys.Clock, std.Unsafe } fails { Refused } {
     let now = d.look()?
     // If someone changed it meanwhile, that's what to go back to
     let kept = !d.ours.is_empty() && kinds_in(now.spots) == kinds_in(d.ours)
@@ -222,7 +222,7 @@ fn Desk.use_size(mut d: Desk, w: u32, h: u32) -> str needs { C, std.sys.Clock } 
 }
 
 /// Go back to how it was, unless someone changed it meanwhile.
-fn Desk.back(mut d: Desk) -> str needs { C, std.sys.Clock } fails { Refused } {
+fn Desk.back(mut d: Desk) -> str needs { C, std.sys.Clock, std.Unsafe } fails { Refused } {
     if d.ours.is_empty() { return "" }
     let now = d.look()?
     if kinds_in(now.spots) != kinds_in(d.ours) { d.ours = []; return "The resolution was changed here meanwhile, so it stays" }
@@ -239,27 +239,33 @@ const N_WRONG: u8 = 3
 
 fn pack_size(w: u32, h: u32) -> Vec<u8> { let b = std.bytes.Bytes.with_capacity(8); b.push_u32_le(w); b.push_u32_le(h); b.into_vec() }
 
+/// Become the user `who` for good, and reach their desktop.
+pub fn join(who: u32, group: u32, files: bool) -> Bus needs { C, std.sys.Clock, std.Unsafe } fails { Refused } {
+    try {
+        let _ = C.groups(0, 0)?
+        let _ = C.be_group(group, group, group)?
+        let _ = C.be_user(who, who, who)?
+        let _ = C.rule(38, 1, 0, 0, 0)?
+    } catch { std.os.Errno { code } => fail Refused { why: "Linux didn't let it act as the user at the screen ($code)" } }
+    let fd = try { C.socket(1, 0x80001, 0)? } catch { std.os.Errno { code } => fail Refused { why: "Linux gave no connection ($code)" } }
+    let place = std.bytes.Bytes.with_capacity(64)
+    place.push_u16_le(1)
+    place.push_bytes(with_zero("/run/user/$who/bus"))
+    try { let _ = C.connect(fd, place.view_of(), place.len().to_u32())? } catch { std.os.Errno { code } => fail Refused { why: "the user at the screen has no desktop running ($code)" } }
+    greet(fd, who, files)?
+}
+
 /// The helper: becomes the user `who`, and does what it's told. When nobody's left to tell it, it goes back to the PC's own
 /// resolution first, so that also happens if the others are stopped by force. For the same reason it doesn't mind Ctrl+C.
-fn help(line: i32, who: u32, group: u32) needs { C, std.sys.Clock } {
+fn help(line: i32, who: u32, group: u32) needs { C, std.sys.Clock, std.Unsafe } {
     let to = Line.new(line)
     try {
         for s in [1i32, 2, 15] { let _ = C.on_signal(s, 1) }
-        try {
-            let _ = C.groups(0, 0)?
-            let _ = C.be_group(group, group, group)?
-            let _ = C.be_user(who, who, who)?
-            let _ = C.rule(38, 1, 0, 0, 0)?
-        } catch { std.os.Errno { code } => fail Refused { why: "Linux didn't let it act as the user at the screen ($code)" } }
-        let fd = try { C.socket(1, 0x80001, 0)? } catch { std.os.Errno { code } => fail Refused { why: "Linux gave no connection ($code)" } }
-        let place = std.bytes.Bytes.with_capacity(64)
-        place.push_u16_le(1)
-        place.push_bytes(with_zero("/run/user/$who/bus"))
-        try { let _ = C.connect(fd, place.view_of(), place.len().to_u32())? } catch { std.os.Errno { code } => fail Refused { why: "the user at the screen has no desktop running ($code)" } }
-        let desk = Desk { bus: greet(fd, who)?, own: [], ours: [] }
+        let desk = Desk { bus: join(who, group, false)?, own: [], ours: [] }
         while !to.broken {
-            wait_for_any([line, fd], 1000)
-            desk.bus.drain()?
+            wait_for_any([line, desk.bus.fd], 1000)
+            desk.bus.gather()?
+            desk.bus.heard.clear()
             for n in to.take() {
                 if n.kind != N_SIZE || n.body.len() != 8 { continue }
                 let (w, h) = (std.bytes.load_u32_le(n.body, 0), std.bytes.load_u32_le(n.body, 4))
@@ -276,7 +282,7 @@ fn help(line: i32, who: u32, group: u32) needs { C, std.sys.Clock } {
 }
 
 /// Who's at the screen, and their group. This also knows whoever hasn't logged in yet.
-fn at_screen() -> Option<(u32, u32)> needs { C, std.sys.Fs } {
+pub fn at_screen() -> Option<(u32, u32)> needs { C, std.sys.Fs } {
     let about = try { std.sys.Fs.read_text("/run/systemd/seats/seat0")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
     let who: u32 = 0
     for l in std.text.split(about, "\n") { if l.starts_with("ACTIVE_UID=") { who = std.num.parse_u32(std.text.trim(std.text.replace(l, "ACTIVE_UID=", ""))) ?? 0 } }
@@ -292,11 +298,11 @@ fn at_screen() -> Option<(u32, u32)> needs { C, std.sys.Fs } {
 }
 
 /// Try this often: quickly at first, then every two seconds. Someone who just logged in has no desktop for a moment.
-const TRIES: u64 = 10
+pub const TRIES: u64 = 10
 
 /// The part that takes care of the resolution. All that reaches it from the network is whether there's a viewer, and which size it
 /// wants. Runs until the network part is gone.
-pub fn run_desk(line: i32) needs { C, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+pub fn run_desk(line: i32) needs { C, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.Unsafe } {
     // Helpers that end leave nothing behind, and this one ends with the part that started it
     let _ = C.on_signal(17, 1)
     try { let _ = C.rule(1, 9, 0, 0, 0)? } catch { std.os.Errno { .. } => () }
