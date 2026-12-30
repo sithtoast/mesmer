@@ -518,6 +518,19 @@ How the PC does it (`server/asking.blood` looks, `server/unlock.blood` types):
 
 **Not checked yet:** a finger that Touch ID refuses, fingers added after the PIN was saved, an admin prompt on the protected desktop, the page after a restart, several accounts, and Windows in another language.
 
+#### A Linux server (begun 29 December 2026)
+
+The user's PC runs Fedora from a live system, with GNOME on Wayland. It has a Radeon RX 7900 XTX with the monitor on it, and Intel graphics. On the branch `linux-server`.
+
+- **Picture:** straight from the graphics driver, as administrator, so it also covers the lock screen. The [test](experiments/f_linux_screen/README.md) worked on the PC: about half a millisecond to take a picture and convert it on the card.
+- **Video:** AV1, because Fedora's drivers leave out encoding H.264 and HEVC. Angiogram gets it in a chat of its own, through VA-API. The Mac app has to learn AV1 as well, for which angiogram 0.3.1 has to be updated.
+- **Keyboard and mouse:** devices of our own from the kernel's uinput. One mouse goes to places and another moves by distances, for games. No driver to install.
+- **Two parts, as on Windows.** The one that reads the network gives up every right first: it runs as a user that owns nothing, in an empty folder, and can't get anything back. The other never touches the network.
+- **Built in `remote/linux`:** pairing, the connection, keyboard and mouse. Until there's a picture, the viewer gets one of a single color.
+- **Checked on the Mac,** in a container with a real Linux kernel and a stand-in for the viewer: pairing, every kind of event as the kernel hands it on, letting go when the network goes silent or the viewer closes, connecting again, and that both parts end together. Not checked: GNOME, a real PC, and the real viewer.
+- **Not there yet:** the screen, the pointer's picture, looking the Mac up by its name, starting with the PC, sound, the clipboard, and changing the resolution. Some code is the same as in the Windows server and should move to `core` once this works.
+- **Before a release** it has to be linked with Debian's or Fedora's own startup files. The test builds use small ones of ours in assembly and C.
+
 #### HDR (28 December 2026)
 
 With HDR on in Windows, the picture looked washed out: the old way to capture squeezes HDR into 8 bits, and everything after it was made for plain color. Now the server captures light itself (`DuplicateOutput1`, 16-bit floats), and either sends HDR10 as 10-bit HEVC or turns it into correct plain color.

@@ -1,0 +1,9 @@
+/// The Linux server. Keyboard and mouse work, and the screen comes next.
+Package {
+    name: "linux"
+    entry: "linux.main"
+    deps: [Dep { name: "remote", source: .Path { path: "../core" } }]
+    ffi: Ffi {
+        symbols: ["open", "close", "ioctl", "write", "recv", "send", "poll", "socketpair", "fork", "_exit", "geteuid", "getppid", "chroot", "chdir", "setgroups", "setresgid", "setresuid", "prctl"]
+    }
+}

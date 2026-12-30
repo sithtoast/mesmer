@@ -1,0 +1,96 @@
+/// Messages between the part that handles the network and the part that sees the screen, over a pair of sockets.
+/// They look the same as on Windows.
+namespace linux
+
+/// Network to screen: 1 when a viewer connects, 0 when it closes and 2 when it's lost. A complete picture is needed. Something
+/// to press or move. A line to print.
+pub const N_LIVE: u8 = 1
+pub const N_NEED_KEY: u8 = 2
+pub const N_EVENT: u8 = 3
+pub const N_LOG: u8 = 4
+/// Screen to network: a frame.
+pub const N_FRAME: u8 = 10
+/// The longest message. Even a complete 4K picture is far smaller.
+const MOST: u64 = 16777216
+
+pub struct Note { kind: u8, body: Vec<u8> }
+
+/// `broken` means that the other part is gone.
+pub struct Line { fd: i32, got: std.bytes.Bytes, broken: bool }
+
+pub fn Line.new(fd: i32) -> Line { Line { fd, got: std.bytes.Bytes.with_capacity(65536), broken: false } }
+
+pub fn Line.send(mut l: Line, kind: u8, body: [u8]) needs { C } {
+    let b = std.bytes.Bytes.with_capacity(body.len + 5)
+    b.push_u32_le(body.len.to_u32())
+    b.push_byte(kind)
+    b.push_bytes(body)
+    let at: u64 = 0
+    while !l.broken && at < b.len() {
+        // 0x4000: no signal if the other part is gone
+        let n = try { C.send(l.fd, b.view_of()[at..b.len()], b.len() - at, 0x4000)? } catch { std.os.Errno { code } => if code == std.os.EINTR { 0i64 } else { -1i64 } }
+        if n < 0 { l.broken = true } else { at += n.to_u64() }
+    }
+}
+
+/// Everything that has arrived, without waiting.
+pub fn Line.take(mut l: Line) -> Vec<Note> needs { C } {
+    let some: Vec<u8> = Vec.zeroed_u8(65536)
+    while !l.broken {
+        // 0x40: don't wait. Nothing at all means that the other part has gone.
+        let n = try { C.recv(l.fd, mut some, 65536, 0x40)? } catch { std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -1i64 } else { 0i64 } }
+        if n < 0 { break }
+        if n == 0 { l.broken = true; break }
+        l.got.push_bytes(some.view_of()[0..n.to_u64()])
+        if n.to_u64() < some.len() { break }
+    }
+    let (notes, used) = parse(l.got.view_of()) ?? { l.broken = true; return [] }
+    if used > 0 {
+        let rest = l.got.view_of()[used..l.got.len()].to_vec()
+        l.got.clear()
+        l.got.push_bytes(rest)
+    }
+    notes
+}
+
+/// The complete messages at the start of `b`, and how many bytes they take.
+fn parse(b: [u8]) -> (Vec<Note>, u64) fails { remote.BadPacket } {
+    let out: Vec<Note> = []
+    let at: u64 = 0
+    while at + 5 <= b.len {
+        let n = std.bytes.load_u32_le(b, at).to_u64()
+        if n > MOST { fail remote.BadPacket {} }
+        if at + 5 + n > b.len { break }
+        out.push(Note { kind: b[at + 4], body: b[at + 5..at + 5 + n].to_vec() })
+        at += 5 + n
+    }
+    (out, at)
+}
+
+test "messages come out whole, however they arrive" {
+    let b: [u8; 14] = [2, 0, 0, 0, 7, 1, 2, 0, 0, 0, 0, 9, 5, 0]
+    let r: Option<(Vec<Note>, u64)> = try { Option.Some(parse(b)?) } catch { remote.BadPacket {} => .None }
+    assert r is .Some((notes, used)) && notes.len() == 2 && used == 12 && notes[0].body == [1, 2] && notes[1].kind == 9
+    assert (try { let _ = parse([255, 255, 255, 255, 0])?; false } catch { remote.BadPacket {} => true })
+}
+
+/// An event as 9 bytes. The last says whether to move the pointer to where it happened.
+pub fn pack_event(e: remote.Event, place: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(9)
+    b.push_byte(e.kind)
+    b.push_byte(if e.down { 1 } else { 0 })
+    for n in [e.code, e.x, e.y] { b.push_u16_le(n) }
+    b.push_byte(if place { 1 } else { 0 })
+    b.into_vec()
+}
+
+pub fn unpack_event(b: [u8]) -> Option<(remote.Event, bool)> {
+    if b.len != 9 { return .None }
+    .Some((remote.Event { kind: b[0], down: b[1] == 1, code: std.bytes.load_u16_le(b, 2), x: std.bytes.load_u16_le(b, 4), y: std.bytes.load_u16_le(b, 6) }, b[8] == 1))
+}
+
+test "events survive the way" {
+    let e = remote.Event { kind: 2, down: true, code: 0xE05B, x: 1, y: 65535 }
+    assert unpack_event(pack_event(e, true)) is .Some((f, p)) && f == e && p
+    assert unpack_event([1]) is .None
+}

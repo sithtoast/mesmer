@@ -1,0 +1,150 @@
+/// A keyboard and a mouse of our own, that press and move what the viewer says. They come from the kernel's uinput, so every
+/// desktop takes them for real ones, also on the lock screen. They go away with this program, however it ends, and the
+/// kernel lets go of everything then.
+namespace linux
+
+/// Kinds of events, and what they're about.
+const SYNC: u16 = 0
+const KEYS: u16 = 1
+const FAR: u16 = 2
+const PLACE: u16 = 3
+/// By a distance: across, down, a wheel sideways and up in notches, and both in 120ths of a notch.
+const WAYS: [u16; 6] = [0, 1, 6, 8, 11, 12]
+const LEFT_BUTTON: u16 = 0x110
+
+/// `board` types. `spot` moves to places and `mouse` by distances: a device that does both confuses desktops. Clicks go to the
+/// one that moved, because the order between two devices isn't certain. `held` says which one a button is down on.
+pub struct Hands { board: i32, spot: i32, mouse: i32, keys: Vec<u16>, held: Vec<(u16, i32)>, at: (u16, u16), part: (i64, i64) }
+
+/// Linux's number for a key, from the scan code that the viewer sends. Most are the same. 0 if there is none.
+fn key_for(scan: u16) -> u16 {
+    if (scan > 0 && scan < 0x54) || (scan > 0x55 && scan < 0x59) { return scan }
+    match scan {
+        0x59 => 117, 0xE11D => 119, 0xE01C => 96, 0xE01D => 97, 0xE035 => 98, 0xE037 => 99, 0xE038 => 100
+        0xE047 => 102, 0xE048 => 103, 0xE049 => 104, 0xE04B => 105, 0xE04D => 106, 0xE04F => 107, 0xE050 => 108, 0xE051 => 109, 0xE052 => 110, 0xE053 => 111
+        0xE05B => 125, 0xE05C => 126, 0xE05D => 127
+        _ => 0
+    }
+}
+
+test "keys have Linux's numbers" {
+    // A, F12, the right Control, the arrow up, the Windows key and Pause
+    assert key_for(0x1E) == 30 && key_for(0x58) == 88 && key_for(0xE01D) == 97 && key_for(0xE048) == 103 && key_for(0xE05B) == 125 && key_for(0xE11D) == 119
+    assert key_for(0) == 0 && key_for(0x54) == 0 && key_for(0xE001) == 0
+}
+
+/// One event as the kernel wants it: room for a time, which it fills in, then what happened.
+fn put(mut b: std.bytes.Bytes, kind: u16, code: u16, value: i64) {
+    b.push_u64_le(0)
+    b.push_u64_le(0)
+    b.push_u16_le(kind)
+    b.push_u16_le(code)
+    b.push_u32_le((if value < 0 { value + 4294967296 } else { value }).to_u32())
+}
+
+test "events are 24 bytes, and can be negative" {
+    let b = std.bytes.Bytes.with_capacity(24)
+    put(mut b, FAR, 1, -2)
+    assert b.len() == 24 && b.view_of()[16..24].to_vec() == [2, 0, 1, 0, 254, 255, 255, 255]
+}
+
+fn ship(fd: i32, mut b: std.bytes.Bytes) needs { C } {
+    // They count together, and only now
+    put(mut b, SYNC, 0, 0)
+    let _ = C.write(fd, b.view_of(), b.len())
+}
+
+/// Make a device that has these keys or buttons, distances and places.
+fn new_device(name: str, number: u16, move keys: Vec<u16>, move ways: Vec<u16>, move places: Vec<u16>) -> i32 needs { C } fails { std.os.Errno } {
+    // For writing, not inherited by other programs
+    let fd = C.open(with_zero("/dev/uinput"), 0x80001)?
+    try {
+        for (kind, what, codes) in [(KEYS, 0x40045565u64, keys), (FAR, 0x40045566, ways), (PLACE, 0x40045567, places.clone())] {
+            if codes.is_empty() { continue }
+            let _ = C.set(fd, 0x40045564, kind.to_u64())?
+            for c in codes { let _ = C.set(fd, what, c.to_u64())? }
+        }
+        for c in places {
+            let b = std.bytes.Bytes.with_capacity(28)
+            // Which one, then where it is, the lowest and the highest
+            for n in [c.to_u32(), 0, 0, 65535, 0, 0, 0] { b.push_u32_le(n) }
+            let _ = C.describe(fd, 0x401c5504, b.view_of())?
+        }
+        let b = std.bytes.Bytes.with_capacity(92)
+        // Made by a program, no maker, our number, version 1
+        for n in [6u16, 0, number, 1] { b.push_u16_le(n) }
+        b.push_bytes(std.bytes.of_str(name))
+        while b.len() < 92 { b.push_byte(0) }
+        let _ = C.describe(fd, 0x405c5503, b.view_of())?
+        let _ = C.set(fd, 0x5501, 0)?
+        fd
+    } catch { std.os.Errno { code } => { let _ = C.close(fd); fail std.os.Errno { code } } }
+}
+
+pub fn new_hands() -> Hands needs { C } fails { std.os.Errno } {
+    let keys: Vec<u16> = []
+    for scan in 1..0x5Au16 { if key_for(scan) != 0 { keys.push(key_for(scan)) } }
+    for scan in 0xE000..0xE120u16 { if key_for(scan) != 0 { keys.push(key_for(scan)) } }
+    let buttons: Vec<u16> = [LEFT_BUTTON + i for i in 0..5u16]
+    let board = new_device("Mesmer keyboard", 1, keys, [], [])?
+    let spot = new_device("Mesmer pointer", 2, buttons.clone(), WAYS[2..6].to_vec(), [0, 1])?
+    let mouse = new_device("Mesmer mouse", 3, buttons, WAYS.to_vec(), [])?
+    Hands { board, spot, mouse, keys: [], held: [], at: (0, 0), part: (0, 0) }
+}
+
+/// Do one event. `place` moves the pointer to where it happened first.
+pub fn Hands.act(mut h: Hands, e: remote.Event, place: bool) needs { C } {
+    let b = std.bytes.Bytes.with_capacity(128)
+    if e.kind == remote.KEY {
+        let k = key_for(e.code)
+        // The desktop repeats keys by itself
+        if k == 0 || h.keys.contains(k) == e.down { return }
+        if e.down { h.keys.push(k) } else { h.keys = [x for x in h.keys if x != k] }
+        put(mut b, KEYS, k, if e.down { 1 } else { 0 })
+        ship(h.board, mut b)
+        return
+    }
+    if place {
+        let x = e.x
+        // The kernel leaves out a move to where this device was last, but something else may have moved the pointer since. This is far
+        // less than a pixel off.
+        if (x, e.y) == h.at && ((e.kind == remote.BUTTON && e.down) || e.kind == remote.WHEEL) { x = x ^ 1 }
+        h.at = (x, e.y)
+        put(mut b, PLACE, 0, x.to_i64())
+        put(mut b, PLACE, 1, e.y.to_i64())
+        ship(h.spot, mut b)
+        b.clear()
+    }
+    let on = if place { h.spot } else { h.mouse }
+    if e.kind == remote.SHIFT {
+        put(mut b, FAR, WAYS[0], remote.from_bits(e.x))
+        put(mut b, FAR, WAYS[1], remote.from_bits(e.y))
+        ship(h.mouse, mut b)
+    }
+    if e.kind == remote.WHEEL {
+        let turn = remote.from_bits(e.code)
+        // Whole notches too, for programs that know nothing finer
+        let sum = (if e.down { h.part.0 } else { h.part.1 }) + turn
+        let whole = sum / 120
+        if e.down { h.part.0 = sum - whole * 120 } else { h.part.1 = sum - whole * 120 }
+        put(mut b, FAR, if e.down { WAYS[5] } else { WAYS[4] }, turn)
+        if whole != 0 { put(mut b, FAR, if e.down { WAYS[2] } else { WAYS[3] }, whole) }
+        ship(on, mut b)
+    }
+    if e.kind == remote.BUTTON && e.code < 5 {
+        let known: Option<i32> = .None
+        for (n, fd) in h.held { if n == e.code { known = .Some(fd) } }
+        if (known is .Some(_)) == e.down { return }
+        if e.down { h.held.push((e.code, on)) } else { h.held = [x for x in h.held if x.0 != e.code] }
+        put(mut b, KEYS, LEFT_BUTTON + e.code, if e.down { 1 } else { 0 })
+        ship(known ?? on, mut b)
+    }
+}
+
+/// Let go of everything.
+pub fn Hands.release(mut h: Hands) needs { C } {
+    for k in h.keys { let b = std.bytes.Bytes.with_capacity(48); put(mut b, KEYS, k, 0); ship(h.board, mut b) }
+    for (n, fd) in h.held { let b = std.bytes.Bytes.with_capacity(48); put(mut b, KEYS, LEFT_BUTTON + n, 0); ship(fd, mut b) }
+    h.keys = []
+    h.held = []
+}

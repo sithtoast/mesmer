@@ -302,6 +302,14 @@ blood build server.main --release --target windows-x64 -o server.exe
 
 Put that `server.exe` in `out` on the Mac, and `./pack-pc.sh` makes `out/mesmer-pc.zip`. It refuses a server that was built from another commit. Built without `stamp.sh`, a program calls itself "test build".
 
+**The Linux server** isn't part of releases yet. `./stamp.sh FOLDER linux` copies its source, and this builds it on the Mac:
+
+```
+BLOOD_CC=... BLOOD_CPU=generic blood build linux.main --release --target x86_64-unknown-linux-gnu -o mesmer
+```
+
+`BLOOD_CC` is a script that runs clang with `--sysroot` and `-fuse-ld=lld` on a folder with Linux's C library, as Heparin's `docker/build` does. On the PC, `sudo ./mesmer pair MAC-ADDRESS` and then `sudo ./mesmer run`. Its keys are in `/etc/mesmer`.
+
 **A new release:** change the number in `core/version.blood`, commit, build both programs, and tag that commit, such as `git tag v0.6.0`.
 
 `server.exe check` lists the PC's graphics cards and encoders and times them. `blood test` runs the tests. The encryption is checked against a published Noise test vector.
@@ -310,5 +318,6 @@ Put that `server.exe` in `out` on the Mac, and `./pack-pc.sh` makes `out/mesmer-
 |---|---|
 | `core` | Encryption, pairing, packets, video frames, input and controllers that survive lost packets, sound, pointer pictures. Shared by both sides. Also the colors and shapes for the icon and the phone |
 | `server` | Windows: the service, screen capture, encoding, recording sound, sending, pressing keys, moving the mouse and showing a controller |
+| `linux` | Linux, not finished: pairing, keyboard and mouse work, the screen comes next |
 | `icon` | Draws the app's icon while `make-app.sh` runs |
 | `viewer` | Mac: key storage, receiving, decoding, drawing, playing sound, reading the keyboard, mouse and controllers |

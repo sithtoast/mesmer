@@ -1,0 +1,92 @@
+/// The keys, and pairing. All of it needs an administrator.
+namespace linux
+
+/// Only administrators can look in here. It has the PC's secret key and the paired Mac.
+const HOME: str = "/etc/mesmer"
+const SECRET: str = "/etc/mesmer/secret.key"
+const MAC: str = "/etc/mesmer/mac.txt"
+
+/// The most addresses to remember for the Mac.
+const MAX_PLACES: u64 = 8
+
+/// The addresses in a text with spaces or commas between them, each once. The Mac listens on IPv4 only.
+fn addresses_in(text: str) -> Vec<str> fails { std.Malformed, remote.BadPacket } {
+    let out: Vec<str> = []
+    for part in std.text.split(std.text.replace(text, ",", " "), " ") {
+        if part.is_empty() { continue }
+        let a = std.sys.Ipv4Addr.parse(part)?.text()
+        if a == "0.0.0.0" { fail remote.BadPacket {} }
+        if !out.contains(a) { out.push(a) }
+    }
+    if out.len() == 0 || out.len() > MAX_PLACES { fail remote.BadPacket {} }
+    out
+}
+
+/// The paired Mac. Its file has the key, the addresses with spaces between, and the name, one per line.
+pub struct Mac { key: str, places: Vec<str>, name: str }
+
+fn mac_from(text: str) -> Mac fails { std.Malformed, remote.BadPacket } {
+    let l = std.text.split(text, "\n")
+    if l.len() < 3 { fail remote.BadPacket {} }
+    Mac { key: l[0].clone(), places: addresses_in(l[1])?, name: l[2].clone() }
+}
+
+fn Mac.text(m: Mac) -> str { "${m.key}\n${std.text.join(m.places, " ")}\n${m.name}\n" }
+
+test "addresses are checked, and the paired Mac is remembered" {
+    try {
+        let m = mac_from(Mac { key: "ab", places: addresses_in("10.0.0.5 100.64.0.9,10.0.0.5")?, name: "my-mac.local" }.text())?
+        assert m.key == "ab" && m.name == "my-mac.local" && m.places == ["10.0.0.5", "100.64.0.9"]
+    } catch { std.Malformed { .. } | remote.BadPacket {} => assert false }
+    for bad in ["", "192.168.1", "my-mac.local", "fe80::1", "0.0.0.0", "1.1.1.1 2.2.2.2 3.3.3.3 4.4.4.4 5.5.5.5 6.6.6.6 7.7.7.7 8.8.8.8 9.9.9.9"] {
+        assert (try { let _ = addresses_in(bad)?; false } catch { std.Malformed { .. } | remote.BadPacket {} => true })
+    }
+}
+
+/// The PC's secret key. The first time, it's made.
+fn secret() -> [u8; 32] needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno, std.Malformed, remote.BadPacket } {
+    if !std.sys.Fs.exists(HOME)? { std.sys.Fs.create_dir_mode(HOME, 0o700)? }
+    if !std.sys.Fs.exists(SECRET)? { std.sys.write_text(SECRET, remote.hex(std.sys.Random.bytes(32)?))? }
+    remote.arr32(remote.unhex(std.sys.Fs.read_text(SECRET)?.trim())?)
+}
+
+/// The secret key and the Mac, if one is paired.
+pub fn load() -> Option<([u8; 32], Mac)> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno, std.Malformed, remote.BadPacket } {
+    if !std.sys.Fs.exists(MAC)? { return .None }
+    .Some((secret()?, mac_from(std.sys.Fs.read_text(MAC)?)?))
+}
+
+/// Get to know a Mac. Its viewer must be open and waiting for this.
+pub fn pair(place: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Clock, C }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, remote.BadPacket } {
+    let places = addresses_in(std.text.join(place, " "))?
+    let all: Vec<std.sys.SocketAddr> = []
+    for a in places { all.push(std.sys.SocketAddr.parse_ip(a, remote.PORT)?) }
+    let p = remote.PairPc.new(secret()?, remote.arr32(std.sys.Random.bytes(32)?))
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    say("Looking for the Mac at ${std.text.join(places, " and ")}...")
+    let found: Option<remote.Match> = .None
+    let b = std.bytes.Bytes.with_capacity(2048)
+    let (end, asked) = (now() + 120000000, 0u64)
+    while now() < end {
+        if now() > asked + 300000 { asked = now(); for to in all { let _ = std.sys.Net.send_to(fd, to, p.message()) ?? 0 } }
+        wait_for_any([fd.borrow().raw_fd()], 50)
+        b.clear()
+        let got = std.sys.Net.recv_from(fd, mut b, 2048) ?? continue
+        if got.len == 0 { continue }
+        let first = p.mac is .None
+        if p.hear(b.view_of()) is .Some(r) { found = .Some(r); break }
+        // Go straight on to the next message
+        if first && p.mac is .Some(_) { asked = 0 }
+    }
+    let .Some(r) = found else { say("No answer. Is Mesmer open on the Mac and waiting to pair?"); return }
+    say("\n    ${r.code}\n\nDoes the Mac (${r.name}) show the same code? Type yes if it does, then press Enter:")
+    let line = std.bytes.Bytes.with_capacity(64)
+    let _ = std.sys.Stdio.read_in(mut line)?
+    let answer = std.text.ascii_lower_str(std.text.from_utf8_lossy(line.view_of()).trim())
+    if answer != "yes" && answer != "y" { say("Not paired. Nothing was changed."); return }
+    std.sys.write_text(MAC, Mac { key: remote.hex(r.key), places, name: r.name.clone() }.text())?
+    say("Paired. Confirm on the Mac too. Then start the server here with:  sudo ./mesmer run")
+}
