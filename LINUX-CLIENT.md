@@ -70,23 +70,25 @@ Things about Blood that cost time here:
 | Part | On Linux |
 |---|---|
 | Encryption, pairing, packets, rules for input, copying, sound and the pointer | In `core`, and used on Linux by the server |
-| Decoding AV1 | Angiogram does it on the card. On a Radeon RX 7900 XTX under Fedora its pictures were exactly right |
-| Decoding H.264 | Angiogram does it on the processor only, unless there's an NVIDIA card. How fast that is hasn't been measured for this |
-| Decoding HEVC, for HDR | Not in angiogram's normal way of decoding on this PC |
+| Decoding AV1, H.264 and HEVC | Angiogram 0.8.0 does it on the card, HEVC and AV1 also with 10 bits (`deep: true`). On this kind of Radeon under Fedora its pictures were exactly right. H.264 and HEVC need RPM Fusion's drivers |
 | Decoded pictures that stay on the card | Not in angiogram on Linux: `Place` only has the Mac's kind. They come as `Nv12` in the computer's memory |
 | Window, drawing, keyboard and mouse, sound out, the clipboard, menus | New |
 
-**This matters most:** Macs can't encode AV1, so the Mac server will send H.264, and HEVC for HDR. The Windows server sends those too. Only the Linux server sends AV1. So viewing the Mac well needs H.264 decoded on the card. That belongs in angiogram (`src/va_decoder.blood`), which is the user's own public repository. Changing or pushing anything there takes the user's word. Fedora's own drivers also leave H.264 and HEVC out. RPM Fusion has them, in `mesa-va-drivers-freeworld`, so ask before installing it.
+**Which video comes from where:** Macs can't encode AV1. The Mac server is meant to send HEVC, also without HDR, as that's faster than H.264 on the Mac's chip. H.264 stays the way out for a viewer that can't decode HEVC. The Windows server sends H.264, and HEVC for HDR. The Linux server sends AV1.
+
+- **Fedora's own drivers leave out H.264 and HEVC.** RPM Fusion has them, in `mesa-va-drivers-freeworld`. Ask before installing it. Without the card, angiogram decodes H.264 on the processor. How fast that is hasn't been measured for this.
+- **In frames, HEVC now always means HDR** (`FrameInfo` in `core/video.blood`). HEVC in plain color needs an addition there. The chat on the Mac makes it, together with the server.
+- **Angiogram is the user's own public repository.** Changing or pushing anything there takes the user's word.
 
 ## What to test with
 
-1. **This PC's own Linux server** (`remote/linux`), over 127.0.0.1. It sends AV1, so it's the quickest way to a first picture. The screen then shows itself inside itself, which is fine for a test. **Only watch in that setup:** keys that the client sends would come back to it.
+1. **This PC's own Linux server** (`remote/linux`), over 127.0.0.1. It sends AV1, which works with Fedora's own drivers, so it's the quickest way to a first picture. The screen then shows itself inside itself, which is fine for a test. **Only watch in that setup:** keys that the client sends would come back to it.
 2. **The Windows virtual machine on the Mac,** which sends H.264. It has to be paired anew for that, by the user.
 3. **The Mac server,** once it works.
 
 ## Suggested order
 
-1. **A program without a window** that pairs, receives, decodes and counts pictures. Measure AV1 on the card, and H.264 on the processor at 1920x1080 and larger, then tell the user what that means for viewing the Mac.
+1. **A program without a window** that pairs, receives, decodes and counts pictures. Measure how long AV1 takes on the card, with the copy to the memory. Once the drivers are there, measure HEVC and H.264 too.
 2. **A window with the picture,** on Wayland without a toolkit. Look into how a picture gets to the screen without a copy, and measure the delay.
 3. **Keyboard and mouse.** Super and Alt+Tab have to reach the other computer, which on Wayland takes the desktop's permission (`keyboard-shortcuts-inhibit`). Games need the mouse held (`pointer-constraints`, `relative-pointer`).
 4. **What makes it useful every day:** resolution, the pointer's picture, sound, copy and paste, a list of computers.

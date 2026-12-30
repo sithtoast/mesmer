@@ -524,7 +524,7 @@ The user's PC runs Fedora with GNOME on Wayland, first from a live system and by
 
 - **Picture:** straight from the graphics driver, as administrator, so it also covers the lock screen. The [test](experiments/f_linux_screen/README.md) worked on the PC: about half a millisecond to take a picture and convert it on the card.
 - **Video:** AV1, because Fedora's drivers leave out encoding H.264 and HEVC. Angiogram does it through VA-API, and the picture never leaves the card. The Mac app decodes AV1 on its video chip, which takes an M3 or later. A bit in each frame says that it's AV1.
-- **Angiogram 0.7.0** has all of this. Both sides use that release.
+- **Angiogram 0.7.0** has all of this. Since 30 December 2026 both sides use 0.8.0, which also decodes H.264 and HEVC on AMD's and Intel's cards.
 - **How many bits:** up to 30 Mbps, as on Windows, for screens of up to 3840x1080. Larger ones get more, but not in step with their dots: 50 Mbps for 3840x2160, and 80 for 7680x2160, which is the most. The network still decides how much of it is used.
 - **AMD makes AV1 a bit too large:** 3840x1080 comes out with 1082 rows. The Mac cuts off what's too much at the bottom.
 - **Which picture is on the screen** is asked every millisecond. The kernel uses the numbers of its pictures again, so each one's file stays open, and its own mark tells it from others. Only main layers count: the pointer has a layer of its own.
@@ -557,13 +557,14 @@ The user's PC runs Fedora with GNOME on Wayland, first from a live system and by
 
 Asked for by the user, for after the Linux server's clipboard. Nothing is built.
 
-- **Already there:** the connection, the rules for input, copying and files, and encoding with the Mac's own chip in angiogram. Macs can't encode AV1, so it would be H.264, or HEVC for HDR. The viewer shows both.
+- **Already there:** the connection, the rules for input, copying and files, and encoding with the Mac's own chip in angiogram. Macs can't encode AV1, so it's HEVC, with H.264 for viewers that can't decode that. The viewer takes HEVC only for HDR so far, so HEVC in plain color needs an addition in `core` and the viewer.
+- **HEVC is faster than H.264 on the Mac's chip** (M5 Pro, simple made-up pictures, 30 December 2026): 9.9 instead of 12.6 ms at 3024x1964, and 13.2 instead of 17.0 at 3840x2160. With 10 bits it's about the same as with 8. That's macOS's normal way. Its way for low delay was slower.
 - **Missing:** capturing the screen (ScreenCaptureKit, which wants a kind of callback not used from Blood yet), encoding pictures that are on the graphics chip already and with 10 bits, mouse and keyboard, sound, permissions, and starting by itself.
 - **After a restart** the disk is locked if FileVault is on, and no program of ours can run. Since macOS 26, a login over SSH with the password unlocks it (`man apple_ssh_and_filevault`), if Remote Login is on. That's the user's tip. It doesn't sign in to the desktop, so the sign-in screen still has to be shown and typed into.
 - **The lock and sign-in screens** are the uncertain part. Developers report empty pictures and ignored input there, depending on the version of macOS.
 - **Order:** a small test of capture, encoding and input; a server for someone who's signed in; sound, copying and HDR; then the sign-in screen as an experiment of its own.
 - **To see it from the Linux PC,** a chat there builds a Linux client at the same time. [LINUX-CLIENT.md](LINUX-CLIENT.md) says who does what.
-- **What the two need from each other:** Macs can't encode AV1, and on AMD's cards angiogram can only decode AV1 and VP9 on the card so far. So the Linux client needs H.264 on the card too, which is work in angiogram.
+- **What the two need from each other:** the Linux client decodes HEVC on the card with angiogram 0.8.0 and RPM Fusion's drivers. The pictures come through the computer's memory so far.
 
 #### HDR (28 December 2026)
 
