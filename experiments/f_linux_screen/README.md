@@ -23,4 +23,5 @@ It needs `sudo`, because the kernel shows the screen's memory only to administra
 
 - On the Mac, in a container, with stand-ins that check every number they are given: all steps run, and the saved picture is right.
   Real libva 2.24 and libdrm have every function that is called. This says nothing about real cards.
-- On a real PC: not run yet.
+- On a real PC with Fedora 45 and a Radeon: it ran and saved a picture, but image viewers froze on it. The file belonged to the
+  administrator, so they couldn't read it. The test now gives it to whoever used `sudo`. What it printed isn't noted here yet.

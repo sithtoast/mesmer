@@ -7,6 +7,7 @@ pub extern service C {
     fn free(p: u64) = "free";
     fn open(@ptr path: [u8], flags: i32) -> i32 = "open";
     fn close(fd: i32) -> i32 = "close";
+    fn give(@ptr path: [u8], user: u32, group: u32) -> i32 = "chown";
     fn seek(fd: i32, to: i64, from: i32) -> i64 = "lseek";
 }
 

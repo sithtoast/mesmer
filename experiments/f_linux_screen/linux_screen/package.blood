@@ -4,7 +4,7 @@ Package {
     entry: "linux_screen.main"
     ffi: Ffi {
         symbols: [
-            "calloc", "free", "open", "close", "lseek",
+            "calloc", "free", "open", "close", "lseek", "chown",
             "drmDropMaster", "drmSetClientCap", "drmGetRenderDeviceNameFromFd", "drmGetVersion", "drmFreeVersion", "drmPrimeHandleToFD", "drmCloseBufferHandle",
             "drmModeGetPlaneResources", "drmModeFreePlaneResources", "drmModeGetPlane", "drmModeFreePlane", "drmModeGetFB2", "drmModeFreeFB2",
             "drmModeGetCrtc", "drmModeFreeCrtc", "drmModeObjectGetProperties", "drmModeFreeObjectProperties", "drmModeGetProperty", "drmModeFreeProperty",

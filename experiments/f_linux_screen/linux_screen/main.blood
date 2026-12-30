@@ -17,7 +17,7 @@ fn times(v: Vec<u64>) -> str {
 
 test "times are in milliseconds, the middle one and the worst" { assert times([900, 1200, 15050]) == "1.20 ms, worst 15.05" && times([]) == "never" }
 
-fn run(seconds: u64) -> bool needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, C, Drm, Va, std.Unsafe } fails { Trouble, std.sys.IoError } {
+fn run(seconds: u64) -> bool needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, C, Drm, Va, std.Unsafe } fails { Trouble, std.sys.IoError } {
     let seen = false
     for n in 0..10u64 {
         let card = C.open(with_zero("/dev/dri/card$n"), 0x80002)
@@ -67,7 +67,7 @@ fn run(seconds: u64) -> bool needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, C
 }
 
 /// Take every new picture for a while, as Mesmer would, and convert it for an encoder.
-fn watch(card: i32, d: u64, p: Plane, seconds: u64, path: str) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, C, Drm, Va, std.Unsafe } fails { Trouble, std.sys.IoError } {
+fn watch(card: i32, d: u64, p: Plane, seconds: u64, path: str) needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, C, Drm, Va, std.Unsafe } fails { Trouble, std.sys.IoError } {
     let first = take(card, p.picture)?
     let c = new_converter(d, first.w, first.h)?
     first.close()
@@ -105,7 +105,15 @@ fn watch(card: i32, d: u64, p: Plane, seconds: u64, path: str) needs { std.sys.S
     say("Taking one: ${times(taking)}\nHanding it over: ${times(bringing)}\nConverting it: ${times(converting)}")
     if converting.is_empty() { return }
     c.save(path)?
+    hand_over(path)
     say("Saved the last one as $path. Does it look like your screen?")
+}
+
+/// With sudo, the file belongs to the administrator, and image viewers can't read it. Give it to whoever used sudo.
+fn hand_over(path: str) needs { std.sys.Stdio, std.sys.Env, C } {
+    let user = std.num.parse_u64(std.sys.Env.var("SUDO_UID") ?? "") ?? return
+    let group = std.num.parse_u64(std.sys.Env.var("SUDO_GID") ?? "") ?? return
+    if C.give(with_zero(path), user.to_u32(), group.to_u32()) != 0 { say("$path still belongs to the administrator. This gives it to you: sudo chown $$USER $path") }
 }
 
 pub fn main() -> u8 {
