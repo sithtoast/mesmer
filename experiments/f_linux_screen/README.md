@@ -23,5 +23,14 @@ It needs `sudo`, because the kernel shows the screen's memory only to administra
 
 - On the Mac, in a container, with stand-ins that check every number they are given: all steps run, and the saved picture is right.
   Real libva 2.24 and libdrm have every function that is called. This says nothing about real cards.
-- On a real PC with Fedora 45 and a Radeon: it ran and saved a picture, but image viewers froze on it. The file belonged to the
-  administrator, so they couldn't read it. The test now gives it to whoever used `sudo`. What it printed isn't noted here yet.
+- On a real PC (Fedora 45 live, GNOME, kernel 7.2.11, Mesa 26.2.3, VA-API 1.24, RX 7900 XTX, 3840 x 1080 at 60 Hz): it works.
+  The user says the saved picture looks like the screen. It is half as wide and high on purpose.
+  - The screen is XR30 (10 bits a color) in AMD's own arrangement, compressed, in 3 layers in one file (modifier 0200000028a37f04).
+    The Radeon's video part takes it as it is.
+  - 324 new pictures in 8 seconds, none gone too soon. The middle time and the worst, in milliseconds: taking one 0.02 and 0.07,
+    handing it over 0.06 and 0.11, converting it 0.42 and 6.32. Why the worst is that slow isn't known.
+  - The Radeon encodes only AV1 with Fedora's drivers, 8 and 10 bits, up to 8192 x 4352, also at a steady bitrate.
+    The Intel chip (iHD 26.2.4) encodes AV1 and VP9, up to 8192 x 8192. Neither offers H.264 or HEVC there.
+  - Only one part of the screen was in use, so there was no pointer of its own. Whether it was hidden or drawn into the picture
+    isn't known.
+- The first version left the picture to the administrator, and image viewers froze on it. Now it goes to whoever used `sudo`.
