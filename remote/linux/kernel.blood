@@ -19,6 +19,10 @@ pub extern service C {
     fn option(fd: i32, level: i32, what: i32, @ptr value: [u8], n: u32) -> i32 = "setsockopt";
     fn poll(@ptr mut list: [u64], n: u64, ms: i32) -> i32 = "poll";
     fn pair(family: i32, kind: i32, protocol: i32, @ptr mut both: [i32]) -> i32 fails { std.os.Errno } = "socketpair";
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket";
+    fn connect(fd: i32, @ptr place: [u8], n: u32) -> i32 fails { std.os.Errno } = "connect";
+    /// What to do about a signal. 1 is nothing.
+    fn on_signal(which: i32, what: u64) -> u64 = "signal";
     fn fork() -> i32 fails { std.os.Errno } = "fork";
     fn leave(code: i32) = "_exit";
     fn user() -> u32 = "geteuid";
@@ -39,6 +43,9 @@ pub fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000 }
 
 /// Text with a zero after it.
 pub fn with_zero(s: str) -> Vec<u8> { let b: Vec<u8> = std.bytes.of_str(s); b.push(0); b }
+
+/// Whether there's something to read, now or within `ms`.
+pub fn wait_for_one(fd: i32, ms: i32) -> bool needs { C } { let list: Vec<u64> = [fd.to_u64() | 0x100000000]; C.poll(mut list, 1, ms) > 0 }
 
 /// Wait until one of these has something to read, or for `ms`.
 pub fn wait_for_any(fds: Vec<i32>, ms: i32) needs { C } {

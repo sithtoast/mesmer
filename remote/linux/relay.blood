@@ -32,15 +32,17 @@ pub fn drop_rights(who: u32) needs { C, std.sys.Fs } fails { Trouble } {
     if still || C.user() != who { fail Trouble { step: "give up its rights", code: 0 } }
 }
 
-/// The ways to the part that sees the screen, and to the one that presses keys.
-struct Parts { screen: Line, hands: Line }
+/// The ways to the part that sees the screen, to the one that presses keys, and to the one with the resolution.
+struct Parts { screen: Line, hands: Line, desk: Line }
 
 /// The connection to one viewer. `places` are the Mac's addresses, called in turn. `hellos` are the latest calls that nobody has answered.
 struct Link { me: [u8; 32], peer: [u8; 32], to: std.sys.SocketAddr, places: Vec<std.sys.SocketAddr>, tries: u64, hellos: Vec<(std.sys.SocketAddr, remote.Handshake)>, session: remote.Session, live: bool, asked: u64, heard: u64, outbox: remote.Outbox, again: u64, unsent: u64, id: u32, hands: remote.InputIn
     /// How the network is doing, the share of the bitrate that the screen part knows of, all of it, and how many bits went out.
     health: remote.Governor, told: u64, full: u64, bits: u64,
     /// How many connections there have been. A frame that was meant for an earlier one is of no use.
-    turns: u64
+    turns: u64,
+    /// The resolution it asked for.
+    wish: Option<remote.Wish>
 }
 
 /// Send a packet. False if Linux wouldn't take it, which is no problem: lost pieces are asked for again.
@@ -103,6 +105,8 @@ fn Link.handle(mut l: Link, fd: std.os.Fd, mut parts: Parts, p: [u8]) needs { st
         // One lets go of everything, and the other starts with a complete picture
         parts.hands.send(N_LIVE, [1])
         parts.screen.send(N_LIVE, [1])
+        parts.desk.send(N_LIVE, [1])
+        l.wish = .None
         // Any message tells the viewer that the new keys work
         l.send(fd, [remote.MSG_PING])?
         return
@@ -130,6 +134,7 @@ fn Link.handle(mut l: Link, fd: std.os.Fd, mut parts: Parts, p: [u8]) needs { st
         for e in l.hands.take(m) { let (p, place) = e.plain(); parts.hands.send(N_EVENT, pack_event(p, place)) }
         if m[0] == remote.MSG_INPUT { l.send(fd, l.hands.confirmation())? }
     }
+    if remote.unpack_wish(m) is .Some(w) && !(l.wish is .Some(old) && old == w) { l.wish = .Some(w); parts.desk.send(N_WISH, m) }
     if m[0] == remote.MSG_ABOUT { l.send(fd, remote.pack_version())? }
     if m[0] == remote.MSG_BYE { l.gone("Viewer closed", 0, mut parts) }
     if m[0] == remote.MSG_PING && m.len() == 9 {
@@ -146,6 +151,7 @@ fn Link.gone(mut l: Link, why: str, how: u8, mut parts: Parts) needs { C } {
     l.tries = 0
     parts.hands.send(N_LIVE, [how])
     parts.screen.send(N_LIVE, [how])
+    parts.desk.send(N_LIVE, [how])
     parts.screen.send(N_LOG, std.bytes.of_str("$why. Of ${l.session.sent} packets, ${l.again} were sent again and Linux refused ${l.unsent}"))
 }
 
@@ -194,9 +200,9 @@ fn Link.pass(mut l: Link, fd: std.os.Fd, n: Note, mut parts: Parts) needs { std.
     l.bits += bits
 }
 
-/// Runs until another part is gone. The lines lead to the screen part and to the one with the keys. `secret` is this PC's key.
-pub fn run_relay(line: i32, keys: i32, secret: [u8; 32], mac: Mac) needs { std.sys.Net, std.sys.Random, std.sys.Clock, C } fails { std.os.Errno, std.sys.IoError, std.Malformed, remote.BadPacket } {
-    let parts = Parts { screen: Line.new(line), hands: Line.new(keys) }
+/// Runs until another part is gone. The lines lead to the screen part, to the one with the keys and to the one with the resolution. `secret` is this PC's key.
+pub fn run_relay(line: i32, keys: i32, sizes: i32, secret: [u8; 32], mac: Mac) needs { std.sys.Net, std.sys.Random, std.sys.Clock, C } fails { std.os.Errno, std.sys.IoError, std.Malformed, remote.BadPacket } {
+    let parts = Parts { screen: Line.new(line), hands: Line.new(keys), desk: Line.new(sizes) }
     let places: Vec<std.sys.SocketAddr> = []
     for a in mac.places { places.push(std.sys.SocketAddr.parse_ip(a, remote.PORT)?) }
     let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?
@@ -205,15 +211,16 @@ pub fn run_relay(line: i32, keys: i32, secret: [u8; 32], mac: Mac) needs { std.s
     // Room for a whole big frame. Linux may give less, and then lost pieces are sent again.
     let _ = C.option(fd.borrow().raw_fd(), 1, 7, [0, 0, 64, 0], 4)
     let raw = fd.borrow().raw_fd()
-    let l = Link { me: secret, peer: remote.arr32(remote.unhex(mac.key)?), to: places[0], places, tries: 0, hellos: [], session: remote.Session.unused(), live: false, asked: 0, heard: 0, outbox: remote.Outbox.new(), again: 0, unsent: 0, id: 0, hands: remote.InputIn.new(), health: remote.Governor.new(), told: 1000, full: 30000000, bits: 0, turns: 0 }
+    let l = Link { me: secret, peer: remote.arr32(remote.unhex(mac.key)?), to: places[0], places, tries: 0, hellos: [], session: remote.Session.unused(), live: false, asked: 0, heard: 0, outbox: remote.Outbox.new(), again: 0, unsent: 0, id: 0, hands: remote.InputIn.new(), health: remote.Governor.new(), told: 1000, full: 30000000, bits: 0, turns: 0, wish: .None }
     // Frame numbers must not wrap around, so start afresh long before
-    while !parts.screen.broken && !parts.hands.broken && l.id < 4000000000 {
-        wait_for_any([raw, line, keys], 50)
+    while !parts.screen.broken && !parts.hands.broken && !parts.desk.broken && l.id < 4000000000 {
+        wait_for_any([raw, line, keys, sizes], 50)
         l.call(fd)?
         l.listen(fd, mut parts)
         l.watch(mut parts)
         for n in parts.screen.take() { l.pass(fd, n, mut parts)? }
-        // It never says anything, but this notices when it's gone
+        // These never say anything, but this notices when one is gone
         let _ = parts.hands.take()
+        let _ = parts.desk.take()
     }
 }

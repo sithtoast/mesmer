@@ -8,6 +8,6 @@ Package {
         Dep { name: "angiogram", source: .Git { url: "https://github.com/sithtoast/angiogram", tag: "v0.7.0" }, allow_ffi: true, caps: [.Scheduler], allow_callbacks: ["angiogram_got_picture", "angiogram_got_frame", "angiogram_nvidia_header", "angiogram_nvidia_coded", "angiogram_nvidia_shown"] },
     ]
     ffi: Ffi {
-        symbols: ["calloc", "free", "open", "close", "fstat", "ioctl", "write", "recv", "send", "poll", "setsockopt", "socketpair", "fork", "_exit", "geteuid", "getppid", "chroot", "chdir", "setgroups", "setresgid", "setresuid", "prctl"]
+        symbols: ["calloc", "free", "open", "close", "fstat", "ioctl", "write", "recv", "send", "poll", "setsockopt", "socketpair", "socket", "connect", "signal", "fork", "_exit", "geteuid", "getppid", "chroot", "chdir", "setgroups", "setresgid", "setresuid", "prctl"]
     }
 }

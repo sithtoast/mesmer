@@ -91,6 +91,8 @@ The **Resolution** menu at the top of the Mac's screen has three kinds of choice
 - **Match This Mac** switches the PC to the closest resolution it has, so text is easier to read. In full screen, black bars remain if the PC has none of the Mac's shape.
 - **A size** does the same for that size.
 
+The PC goes back to its own when you disconnect. On Linux, this takes GNOME.
+
 ## Magnifying
 
 For small text, Mesmer can magnify a part of the picture, up to 8 times. Nothing changes on the PC.
@@ -308,7 +310,7 @@ Put that `server.exe` in `out` on the Mac, and `./pack-pc.sh` makes `out/mesmer-
 BLOOD_CC=... BLOOD_CPU=generic blood build linux.main --release --target x86_64-unknown-linux-gnu -o mesmer
 ```
 
-`BLOOD_CC` is a script that runs clang with `--sysroot` and `-fuse-ld=lld` on a folder with Linux's C library, as Heparin's `docker/build` does. On the PC, `sudo ./mesmer pair MAC-ADDRESS` and then `sudo ./mesmer run`. Its keys are in `/etc/mesmer`.
+`BLOOD_CC` is a script that runs clang with `--sysroot` and `-fuse-ld=lld` on a folder with Linux's C library, as Heparin's `docker/build` does. On the PC, `sudo ./mesmer pair MAC-ADDRESS` and then `sudo ./mesmer run`. With `run stats`, it also says every 10 seconds how the graphics card is doing. Its keys are in `/etc/mesmer`.
 
 **A new release:** change the number in `core/version.blood`, commit, build both programs, and tag that commit, such as `git tag v0.6.0`.
 
@@ -318,6 +320,6 @@ BLOOD_CC=... BLOOD_CPU=generic blood build linux.main --release --target x86_64-
 |---|---|
 | `core` | Encryption, pairing, packets, video frames, input and controllers that survive lost packets, sound, pointer pictures. Shared by both sides. Also the colors and shapes for the icon and the phone |
 | `server` | Windows: the service, screen capture, encoding, recording sound, sending, pressing keys, moving the mouse and showing a controller |
-| `linux` | Linux, not finished: pairing, the screen as AV1, keyboard and mouse. No sound, clipboard or files yet |
+| `linux` | Linux, not finished: pairing, the screen as AV1, keyboard, mouse and the resolution (with GNOME). No sound, clipboard or files yet |
 | `icon` | Draws the app's icon while `make-app.sh` runs |
 | `viewer` | Mac: key storage, receiving, decoding, drawing, playing sound, reading the keyboard, mouse and controllers |

@@ -1,4 +1,4 @@
-/// Messages between the part that handles the network and the other two, over pairs of sockets.
+/// Messages between the part that handles the network and the others, over pairs of sockets.
 /// They look the same as on Windows.
 namespace linux
 
@@ -8,6 +8,8 @@ pub const N_LIVE: u8 = 1
 pub const N_NEED_KEY: u8 = 2
 pub const N_EVENT: u8 = 3
 pub const N_LOG: u8 = 4
+/// To the part with the resolution: what the viewer wishes for, as it came.
+pub const N_WISH: u8 = 5
 /// How much of the bitrate the network can take, in thousandths, and how many milliseconds to pause first.
 pub const N_SHARE: u8 = 7
 /// Screen to network: a frame. How many pictures there were in the last second, ready for the viewer. The full bitrate.

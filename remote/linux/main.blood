@@ -7,6 +7,7 @@ const USAGE: str = "Mesmer, for a Linux PC:
 
   sudo ./mesmer pair MAC-ADDRESS...   get to know your Mac. List all its addresses, the fastest first
   sudo ./mesmer run                   let the paired Mac see and control this PC, until you press Ctrl+C here
+  sudo ./mesmer run stats             the same, and say every 10 seconds how the graphics card is doing
   ./mesmer version                    say which version this is"
 
 /// While there's nothing to see, such as with the monitor off, the viewer gets a picture of a single color, 320x192. Then it
@@ -18,19 +19,30 @@ pub fn blank() -> Vec<u8> fails { remote.BadPacket } {
     pack_frame(info, remote.unhex(BLANK)?)
 }
 
-/// Start all three parts. The network part comes first, so that it never has anything of the others.
-fn start() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Clock, C, angiogram.Chip, std.Unsafe }
+/// Start one part, with its end of a pair of sockets. `all` are the ends that are open here, and the new part keeps only `mine`.
+/// True in the new part.
+fn split(all: Vec<i32>, mine: Vec<i32>) -> bool needs { C } fails { std.os.Errno } {
+    if C.fork()? != 0 { return false }
+    for f in all { if !mine.contains(f) { let _ = C.close(f) } }
+    true
+}
+
+/// Start all four parts. The network part comes first, so that it never has anything of the others.
+fn start(tell: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Clock, C, angiogram.Chip, std.Unsafe }
     fails { Trouble, std.sys.IoError, std.os.Errno, std.Malformed, remote.BadPacket } {
     let .Some((secret, mac)) = load()? else { say("Not paired yet. Open Mesmer on the Mac, and run here:  sudo ./mesmer pair MAC-ADDRESS..."); return 1 }
-    // Two ways from the network part: to the screen, which is this part, and to the keys
-    let (seen, pressed): ([i32; 2], [i32; 2]) = ([0; 2], [0; 2])
-    // Local, one long stream, not inherited by other programs
-    let _ = C.pair(1, 0x80001, 0, mut seen)?
-    let _ = C.pair(1, 0x80001, 0, mut pressed)?
-    if C.fork()? == 0 {
-        let _ = C.close(seen[0])
-        let _ = C.close(pressed[0])
-        try { drop_rights(NOBODY)?; run_relay(seen[1], pressed[1], secret, mac)? } catch {
+    // Three ways from the network part: to the screen, which is this part, to the keys, and to the resolution
+    let all: Vec<i32> = []
+    for _ in 0..3 {
+        let both: [i32; 2] = [0; 2]
+        // Local, one long stream, not inherited by other programs
+        let _ = C.pair(1, 0x80001, 0, mut both)?
+        all.push(both[0])
+        all.push(both[1])
+    }
+    let (screen, keys, sizes) = (all[0], all[2], all[4])
+    if split(all, [all[1], all[3], all[5]])? {
+        try { drop_rights(NOBODY)?; run_relay(all[1], all[3], all[5], secret, mac)? } catch {
             Trouble { step, code } => say("The network part stopped: could not $step ($code)")
             std.sys.IoError { path, .. } => say("The network part stopped: $path")
             std.os.Errno { code } => say("The network part stopped ($code)")
@@ -38,15 +50,13 @@ fn start() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Net,
         }
         C.leave(1)
     }
-    let _ = C.close(seen[1])
-    let _ = C.close(pressed[1])
-    if C.fork()? == 0 {
-        let _ = C.close(seen[0])
-        try { run_hands(pressed[0])? } catch { Trouble { step, code } => say("The part with the keys stopped: could not $step ($code)") }
+    if split(all, [keys])? {
+        try { run_hands(keys)? } catch { Trouble { step, code } => say("The part with the keys stopped: could not $step ($code)") }
         C.leave(1)
     }
-    let _ = C.close(pressed[0])
-    run_screen(seen[0])?
+    if split(all, [sizes])? { run_desk(sizes); C.leave(1) }
+    for f in all { if f != screen { let _ = C.close(f) } }
+    run_screen(screen, tell)?
     say("Another part is gone, so this stops too.")
     1
 }
@@ -58,7 +68,7 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, 
     if mode == "version" { return 0 }
     if mode != "run" && !(mode == "pair" && args.len() > 1) { say(USAGE); return 2 }
     if C.user() != 0 { say("This needs an administrator. Put sudo in front."); return 1 }
-    if mode == "run" { return start()? }
+    if mode == "run" { return start(args.len() > 1 && args[1] == "stats")? }
     pair(args[1..args.len()].to_vec())?
     0
 }

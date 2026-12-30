@@ -1,0 +1,41 @@
+/// Which of the PC's resolutions to use for the size that a viewer asks for.
+namespace remote
+
+@derive(Copy, Eq)
+pub struct Mode { w: u32, h: u32, hz: u32 }
+
+/// How good a mode is for showing on a screen of a size: its own number of pixels, and how much of that
+/// screen it can fill without changing shape. Modes that are too big are only good for being small.
+fn Mode.score(m: Mode, w: u32, h: u32) -> f64 {
+    let size = m.w.to_f64() * m.h.to_f64()
+    if m.w > w || m.h > h { return 0.0 - size }
+    let across = w.to_f64() / m.w.to_f64()
+    let down = h.to_f64() / m.h.to_f64()
+    let scale = if across < down { across } else { down }
+    size * (size * scale * scale) / (w.to_f64() * h.to_f64())
+}
+
+/// The mode to use for a wanted size. Of equal sizes, the fastest up to 120 pictures per second, which is
+/// as many as we send.
+pub fn best_mode(modes: Vec<Mode>, w: u32, h: u32) -> Option<Mode> {
+    let best: Option<Mode> = .None
+    for m in modes {
+        let .Some(b) = best else { best = .Some(m); continue }
+        let (new, old) = (m.score(w, h), b.score(w, h))
+        let faster = if m.hz > 120 { b.hz > 120 && m.hz < b.hz } else { b.hz > 120 || m.hz > b.hz }
+        if new > old || (m.w == b.w && m.h == b.h && faster) { best = .Some(m) }
+    }
+    best
+}
+
+test "the mode closest to a wanted size" {
+    let modes: Vec<Mode> = [Mode { w: 7680, h: 2160, hz: 120 }, Mode { w: 2560, h: 1440, hz: 60 }, Mode { w: 2560, h: 1600, hz: 60 },
+        Mode { w: 2560, h: 1600, hz: 240 }, Mode { w: 2560, h: 1600, hz: 120 }, Mode { w: 1920, h: 1080, hz: 60 }, Mode { w: 3840, h: 1080, hz: 60 }, Mode { w: 3440, h: 1440, hz: 60 }]
+    // A MacBook
+    assert best_mode(modes, 3024, 1964) is .Some(m) && m == modes[4]
+    // One with a scaled desktop shouldn't get an ultrawide shape
+    assert best_mode(modes, 3600, 2338) is .Some(m) && m == modes[4]
+    assert best_mode(modes, 1920, 1080) is .Some(m) && m == modes[5]
+    assert best_mode(modes, 100, 100) is .Some(m) && m == modes[5]
+    assert best_mode([], 100, 100) is .None
+}

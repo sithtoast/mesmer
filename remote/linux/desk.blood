@@ -1,0 +1,397 @@
+/// The PC's resolution, for as long as a viewer wants another one. GNOME changes it, and only for a program of the user who's
+/// at the screen. So a helper becomes that user. It's told that the change is temporary, so it's never stored.
+namespace linux
+
+const DISPLAY: str = "org.gnome.Mutter.DisplayConfig"
+
+/// One resolution of a monitor. `odd` is for those with half pictures, or without a fixed rate.
+struct Kind { id: str, mode: remote.Mode, scales: Vec<f64>, now: bool, odd: bool }
+
+/// `extras` are settings that have to be said again, or they'd be lost: what kind, and its number.
+struct Monitor { plug: str, kinds: Vec<Kind>, extras: Vec<(str, str, u32)> }
+
+/// Where the desktop has a screen: its place, scale, how it's turned, whether it's the main one, and its monitors with the
+/// resolution of each.
+struct Spot { x: i32, y: i32, scale: f64, turn: u32, main: bool, on: Vec<(str, str)> }
+
+/// `number` stands for this state, and changes with it. `layout` is how places are counted, if that has to be said.
+struct Desktop { number: u32, monitors: Vec<Monitor>, spots: Vec<Spot>, layout: Option<u32> }
+
+fn read_kind(mut r: Reader) -> Kind fails { Refused } {
+    r.next()?
+    let id = r.text()?
+    let (w, h, hz) = (r.number()?, r.number()?, r.real()?)
+    let _ = r.real()?
+    let k = Kind { id, mode: remote.Mode { w, h, hz: (hz + 0.5).to_u32() }, scales: [], now: false, odd: false }
+    let end = r.list(8)?
+    while r.at < end { k.scales.push(r.real()?) }
+    let last = r.list(8)?
+    while r.at < last {
+        r.next()?
+        let (name, of) = (r.text()?, r.kind()?)
+        if of == "b" {
+            let yes = r.number()? != 0
+            if name == "is-current" { k.now = yes }
+            if name == "is-interlaced" && yes { k.odd = true }
+        } else if of == "s" {
+            let v = r.text()?
+            if name == "refresh-rate-mode" && v == "variable" { k.odd = true }
+        } else { let of8: Vec<u8> = std.bytes.of_str(of); r.skip(of8, 0)? }
+    }
+    k
+}
+
+/// Places can be below zero, and are sent as plain numbers.
+fn as_place(x: u32) -> i32 { let n: i64 = x.to_i64(); (if n >= 2147483648 { n - 4294967296 } else { n }).to_i32() }
+fn as_word(x: i32) -> u32 { let n: i64 = x.to_i64(); (if n < 0 { n + 4294967296 } else { n }).to_u32() }
+
+/// What `GetCurrentState` answers.
+fn read_desktop(move d: Vec<u8>) -> Desktop fails { Refused } {
+    let r = Reader.new(move d)
+    let all = Desktop { number: r.number()?, monitors: [], spots: [], layout: .None }
+    let end = r.list(8)?
+    while r.at < end {
+        r.next()?
+        let m = Monitor { plug: r.text()?, kinds: [], extras: [] }
+        // Who made it
+        for _ in 0..3 { let _ = r.text()? }
+        let kinds = r.list(8)?
+        while r.at < kinds { m.kinds.push(read_kind(mut r)?) }
+        let more = r.list(8)?
+        while r.at < more {
+            r.next()?
+            let (name, of) = (r.text()?, r.kind()?)
+            let said = if name == "is-underscanning" { "underscanning" } else { name.clone() }
+            if (said == "underscanning" && of == "b") || ((said == "color-mode" || said == "rgb-range") && of == "u") {
+                m.extras.push((said, of, r.number()?))
+            } else { let of8: Vec<u8> = std.bytes.of_str(of); r.skip(of8, 0)? }
+        }
+        all.monitors.push(m)
+    }
+    let spots = r.list(8)?
+    while r.at < spots {
+        r.next()?
+        let s = Spot { x: as_place(r.number()?), y: as_place(r.number()?), scale: r.real()?, turn: r.number()?, main: r.number()? != 0, on: [] }
+        let on = r.list(8)?
+        while r.at < on {
+            r.next()?
+            let plug = r.text()?
+            for _ in 0..3 { let _ = r.text()? }
+            let id = all.kind_now(plug)
+            s.on.push((plug, id))
+        }
+        r.skip(std.bytes.of_str("a{sv}"), 0)?
+        all.spots.push(s)
+    }
+    let (layout, may): (Option<u32>, bool) = (.None, false)
+    let last = r.list(8)?
+    while r.at < last {
+        r.next()?
+        let (name, of) = (r.text()?, r.kind()?)
+        if name == "layout-mode" && of == "u" { layout = .Some(r.number()?) }
+        else if name == "supports-changing-layout-mode" && of == "b" { may = r.number()? != 0 }
+        else { let of8: Vec<u8> = std.bytes.of_str(of); r.skip(of8, 0)? }
+    }
+    if may { all.layout = layout }
+    all
+}
+
+/// The resolution that a monitor has now.
+fn Desktop.kind_now(d: Desktop, plug: str) -> str {
+    for m in d.monitors { if m.plug == plug { for k in m.kinds { if k.now { return k.id.clone() } } } }
+    ""
+}
+
+fn Desktop.kind_of(d: Desktop, plug: str, id: str) -> Option<Kind> {
+    for m in d.monitors { if m.plug == plug { for k in m.kinds { if k.id == id { return .Some(k.clone()) } } } }
+    .None
+}
+
+/// What `ApplyMonitorsConfig` is asked for. 1: only for now.
+fn wish_for(d: Desktop, spots: Vec<Spot>) -> Vec<u8> {
+    let w = Words.new()
+    w.number(d.number)
+    w.number(1)
+    let list = w.begin()
+    for s in spots {
+        w.fit(8)
+        w.number(as_word(s.x))
+        w.number(as_word(s.y))
+        w.real(s.scale)
+        w.number(s.turn)
+        w.number(if s.main { 1 } else { 0 })
+        let on = w.begin()
+        for (plug, id) in s.on {
+            w.fit(8)
+            w.text(plug)
+            w.text(id)
+            let more = w.begin()
+            for m in d.monitors { if m.plug == plug { for (name, of, v) in m.extras { w.fit(8); w.text(name); w.kind(of); w.number(v) } } }
+            w.end(more)
+        }
+        w.end(on)
+    }
+    w.end(list)
+    let more = w.begin()
+    if d.layout is .Some(v) { w.fit(8); w.text("layout-mode"); w.kind("u"); w.number(v) }
+    w.end(more)
+    w.b.into_vec()
+}
+
+fn away(a: f64, b: f64) -> f64 { if a > b { a - b } else { b - a } }
+
+/// How much room a screen takes where places are counted.
+fn Spot.room(s: Spot, m: remote.Mode, layout: Option<u32>) -> (i32, i32) {
+    let by = if layout is .Some(2) { 1.0 } else { s.scale }
+    let (w, h) = ((m.w.to_f64() / by + 0.5).to_i32(), (m.h.to_f64() / by + 0.5).to_i32())
+    if s.turn % 2 == 1 { (h, w) } else { (w, h) }
+}
+
+/// How the desktop has to be for a viewer that wants this size. `own` is how it is without one. The largest screen changes, as
+/// that's the one that's shown. Also returns its size then.
+fn Desktop.fit(d: Desktop, own: Vec<Spot>, w: u32, h: u32) -> (Vec<Spot>, remote.Mode) fails { Refused } {
+    let (best, dots, was): (u64, u64, Option<Kind>) = (0, 0, .None)
+    for i in 0..own.len() {
+        if own[i].on.is_empty() { continue }
+        let (plug, id) = own[i].on[0].clone()
+        if d.kind_of(plug, id) is .Some(k) && k.mode.w.to_u64() * k.mode.h.to_u64() > dots { best = i; dots = k.mode.w.to_u64() * k.mode.h.to_u64(); was = .Some(k) }
+    }
+    let .Some(old) = was else { fail Refused { why: "no monitor is on" } }
+    let out = own.clone()
+    let turned = own[best].turn % 2 == 1
+    let (w, h) = if turned { (h, w) } else { (w, h) }
+    // Of all its monitors, if they show the same
+    let to: Option<remote.Mode> = .None
+    let on: Vec<(str, str)> = []
+    let scales: Vec<f64> = []
+    for (plug, _) in own[best].on {
+        for m in d.monitors {
+            if m.plug != plug { continue }
+            let modes: Vec<remote.Mode> = [k.mode for k in m.kinds if !k.odd && (if to is .Some(t) { k.mode.w == t.w && k.mode.h == t.h } else { true })]
+            let .Some(b) = remote.best_mode(modes, w, h) else { fail Refused { why: "its monitors have no such resolution in common" } }
+            if to is .None { to = .Some(b) }
+            for k in m.kinds { if !k.odd && k.mode == b { if on.len() == 0 || on[on.len() - 1].0 != plug { on.push((plug.clone(), k.id.clone())); if scales.is_empty() { scales = k.scales.clone() } } } }
+        }
+    }
+    let .Some(new) = to else { fail Refused { why: "no monitor is on" } }
+    // Things stay about as large on the monitor, but never smaller than normal
+    let scale = std.num.max(own[best].scale * new.h.to_f64() / old.mode.h.to_f64(), 1.0)
+    let near: f64 = if scales.is_empty() { 1.0 } else { scales[0] }
+    for s in scales { if away(s, scale) < away(near, scale) { near = s } }
+    let before = own[best].room(old.mode, d.layout)
+    out[best].scale = near
+    out[best].on = on
+    let after_it = out[best].room(new, d.layout)
+    // What was right of it or below it moves along
+    for i in 0..out.len() {
+        if i == best { continue }
+        if out[i].x >= own[best].x + before.0 { out[i].x += after_it.0 - before.0 }
+        else if out[i].y >= own[best].y + before.1 { out[i].y += after_it.1 - before.1 }
+    }
+    (out, if turned { remote.Mode { w: new.h, h: new.w, hz: new.hz } } else { new })
+}
+
+/// Which resolutions the monitors have.
+fn kinds_in(spots: Vec<Spot>) -> Vec<(str, str)> { let v: Vec<(str, str)> = []; for s in spots { for o in s.on { v.push(o.clone()) } }; v }
+
+/// The resolution, as the helper takes care of it. `own` is how the desktop was, and `ours` what we made of it.
+struct Desk { bus: Bus, own: Vec<Spot>, ours: Vec<Spot> }
+
+fn Desk.look(mut d: Desk) -> Desktop needs { C, std.sys.Clock } fails { Refused } {
+    read_desktop(d.bus.call(DISPLAY, "/org/gnome/Mutter/DisplayConfig", DISPLAY, "GetCurrentState", "", [], 5000)?)?
+}
+
+fn Desk.set(mut d: Desk, now: Desktop, spots: Vec<Spot>) needs { C, std.sys.Clock } fails { Refused } {
+    // It can take a while until a monitor has changed
+    let _ = d.bus.call(DISPLAY, "/org/gnome/Mutter/DisplayConfig", DISPLAY, "ApplyMonitorsConfig", "uua(iiduba(ssa{sv}))a{sv}", wish_for(now, spots), 15000)?
+}
+
+/// Change to the resolution closest to this size. Returns a line to print.
+fn Desk.use_size(mut d: Desk, w: u32, h: u32) -> str needs { C, std.sys.Clock } fails { Refused } {
+    let now = d.look()?
+    // If someone changed it meanwhile, that's what to go back to
+    let kept = !d.ours.is_empty() && kinds_in(now.spots) == kinds_in(d.ours)
+    let own = if kept { d.own.clone() } else { now.spots.clone() }
+    let (spots, m) = now.fit(own, w, h)?
+    let about = "Using ${m.w}x${m.h} while the viewer is connected${if m.w == w && m.h == h { "" } else { ", the closest to ${w}x$h" }}"
+    if kinds_in(spots) == kinds_in(now.spots) { return if kept { "" } else { about } }
+    d.set(now, spots)?
+    d.own = own
+    d.ours = spots
+    about
+}
+
+/// Go back to how it was, unless someone changed it meanwhile.
+fn Desk.back(mut d: Desk) -> str needs { C, std.sys.Clock } fails { Refused } {
+    if d.ours.is_empty() { return "" }
+    let now = d.look()?
+    if kinds_in(now.spots) != kinds_in(d.ours) { d.ours = []; return "The resolution was changed here meanwhile, so it stays" }
+    let own = d.own.clone()
+    d.set(now, own)?
+    d.ours = []
+    "Back to this PC's own resolution"
+}
+
+/// Desk to its helper: the size that's wanted, 0 for the PC's own. Back come lines to print, or why something didn't work.
+const N_SIZE: u8 = 1
+const N_SAID: u8 = 2
+const N_WRONG: u8 = 3
+
+fn pack_size(w: u32, h: u32) -> Vec<u8> { let b = std.bytes.Bytes.with_capacity(8); b.push_u32_le(w); b.push_u32_le(h); b.into_vec() }
+
+/// The helper: becomes the user `who`, and does what it's told. When nobody's left to tell it, it goes back to the PC's own
+/// resolution first, so that also happens if the others are stopped by force. For the same reason it doesn't mind Ctrl+C.
+fn help(line: i32, who: u32, group: u32) needs { C, std.sys.Clock } {
+    let to = Line.new(line)
+    try {
+        for s in [1i32, 2, 15] { let _ = C.on_signal(s, 1) }
+        try {
+            let _ = C.groups(0, 0)?
+            let _ = C.be_group(group, group, group)?
+            let _ = C.be_user(who, who, who)?
+            let _ = C.rule(38, 1, 0, 0, 0)?
+        } catch { std.os.Errno { code } => fail Refused { why: "Linux didn't let it act as the user at the screen ($code)" } }
+        let fd = try { C.socket(1, 0x80001, 0)? } catch { std.os.Errno { code } => fail Refused { why: "Linux gave no connection ($code)" } }
+        let place = std.bytes.Bytes.with_capacity(64)
+        place.push_u16_le(1)
+        place.push_bytes(with_zero("/run/user/$who/bus"))
+        try { let _ = C.connect(fd, place.view_of(), place.len().to_u32())? } catch { std.os.Errno { code } => fail Refused { why: "the user at the screen has no desktop running ($code)" } }
+        let desk = Desk { bus: greet(fd, who)?, own: [], ours: [] }
+        while !to.broken {
+            wait_for_any([line, fd], 1000)
+            desk.bus.drain()?
+            for n in to.take() {
+                if n.kind != N_SIZE || n.body.len() != 8 { continue }
+                let (w, h) = (std.bytes.load_u32_le(n.body, 0), std.bytes.load_u32_le(n.body, 4))
+                // After a failure it goes on, as only it knows what to go back to
+                try {
+                    let said = if w == 0 || h == 0 { desk.back()? } else { desk.use_size(w, h)? }
+                    to.send(N_SAID, std.bytes.of_str(said))
+                } catch { Refused { why } => to.send(N_WRONG, std.bytes.of_str(why)) }
+            }
+        }
+        // The desktop can be busy with something else for a moment
+        for _ in 0..5 { if (try { let _ = desk.back()?; true } catch { Refused { .. } => false }) { break }; wait_for_any([], 300) }
+    } catch { Refused { why } => to.send(N_WRONG, std.bytes.of_str(why)) }
+}
+
+/// Who's at the screen, and their group. This also knows whoever hasn't logged in yet.
+fn at_screen() -> Option<(u32, u32)> needs { C, std.sys.Fs } {
+    let about = try { std.sys.Fs.read_text("/run/systemd/seats/seat0")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    let who: u32 = 0
+    for l in std.text.split(about, "\n") { if l.starts_with("ACTIVE_UID=") { who = std.num.parse_u32(std.text.trim(std.text.replace(l, "ACTIVE_UID=", ""))) ?? 0 } }
+    if who == 0 { return .None }
+    // Their own folder says which group they have
+    let fd = C.open(with_zero("/run/user/$who"), 0x90000) ?? return .None
+    let d = Vec.zeroed_u8(256)
+    let ok = try { let _ = C.look(fd, mut d)?; true } catch { std.os.Errno { .. } => false }
+    let _ = C.close(fd)
+    // On x86-64 the user is at 28, and on arm64 at 24. The group comes next.
+    for at in [28u64, 24] { if ok && std.bytes.load_u32_le(d, at) == who { return .Some((who, std.bytes.load_u32_le(d, at + 4))) } }
+    .None
+}
+
+/// Try this often: quickly at first, then every two seconds. Someone who just logged in has no desktop for a moment.
+const TRIES: u64 = 10
+
+/// The part that takes care of the resolution. All that reaches it from the network is whether there's a viewer, and which size it
+/// wants. Runs until the network part is gone.
+pub fn run_desk(line: i32) needs { C, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    // Helpers that end leave nothing behind, and this one ends with the part that started it
+    let _ = C.on_signal(17, 1)
+    try { let _ = C.rule(1, 9, 0, 0, 0)? } catch { std.os.Errno { .. } => () }
+    let relay = Line.new(line)
+    let (w, h): (u32, u32) = (0, 0)
+    let (live, left): (bool, u64) = (false, 0)
+    // Who was at the screen last
+    let seen: u32 = 0
+    // One at most
+    let (helper, who): (Vec<Line>, u32) = ([], 0)
+    // What the helper was told, how often it failed, when to try again, and what was last wrong
+    let told: Option<(u32, u32)> = .None
+    let (failed, again, wrong): (u64, u64, str) = (0, 0, "")
+    while !relay.broken {
+        let fds: Vec<i32> = [line]
+        for p in helper { fds.push(p.fd) }
+        wait_for_any(fds, if told is .None && w != 0 && failed > 0 && failed < TRIES { 100 } else { 1000 })
+        for n in relay.take() {
+            if n.kind == N_LIVE && n.body.len() == 1 {
+                live = n.body[0] == 1
+                left = now()
+                failed = 0
+                wrong = ""
+                // It said goodbye
+                if n.body[0] == 0 { w = 0; h = 0 }
+            }
+            if n.kind == N_WISH && remote.unpack_wish(n.body) is .Some(x) {
+                let (a, b) = if x.w == 0 || x.h == 0 { (0u32, 0u32) } else { (x.w.to_u32(), x.h.to_u32()) }
+                if (a, b) != (w, h) { w = a; h = b; failed = 0; again = 0; wrong = "" }
+            }
+        }
+        let t = now()
+        // As on Windows: a viewer that's lost may soon be back
+        if !live && t > left + 10000000 { w = 0; h = 0 }
+        // Someone else logged in or out
+        let there: Option<(u32, u32)> = if w != 0 { at_screen() } else { .None }
+        let user = if there is .Some((u, _)) { u } else { 0u32 }
+        if w != 0 && user != seen { seen = user; failed = 0; wrong = ""; again = t + 1000000 }
+        if !helper.is_empty() && user != 0 && user != who { let _ = C.close(helper[0].fd); helper.clear(); told = .None }
+        if helper.is_empty() && w != 0 && t >= again && failed < TRIES {
+            again = t + 1000000
+            if there is .Some((u, g)) {
+                try {
+                    let both: [i32; 2] = [0; 2]
+                    let _ = C.pair(1, 0x80001, 0, mut both)?
+                    if C.fork()? == 0 {
+                        let _ = C.close(line)
+                        let _ = C.close(both[0])
+                        help(both[1], u, g)
+                        C.leave(0)
+                    }
+                    let _ = C.close(both[1])
+                    helper.push(Line.new(both[0]))
+                    who = u
+                    again = 0
+                    told = .None
+                } catch { std.os.Errno { .. } => { failed += 1 } }
+            } else {
+                if wrong == "" { wrong = "nobody is at the screen"; say("Could not change the resolution yet: $wrong") }
+            }
+        }
+        if helper.is_empty() { continue }
+        if !(told is .Some(x) && x == (w, h)) && t >= again && failed < TRIES { helper[0].send(N_SIZE, pack_size(w, h)); told = .Some((w, h)) }
+        let done = false
+        for n in helper[0].take() {
+            done = true
+            let what = std.text.from_utf8_lossy(n.body)
+            if n.kind == N_SAID { failed = 0; wrong = ""; if what != "" { say(what) } }
+            if n.kind == N_WRONG { failed += 1; again = t + (if failed < 4 { 300000 } else { 2000000 }); told = .None; if what != wrong { say("Could not change the resolution: $what"); wrong = what } }
+        }
+        // Without a wish it isn't needed any more
+        if helper[0].broken || (done && w == 0) { let _ = C.close(helper[0].fd); helper.clear(); told = .None }
+    }
+}
+
+fn test_monitor(plug: str, sizes: Vec<(u32, u32, u32)>, scales: Vec<f64>) -> Monitor {
+    let m = Monitor { plug: plug.clone(), kinds: [], extras: [] }
+    for (w, h, hz) in sizes { m.kinds.push(Kind { id: "${w}x$h@$hz", mode: remote.Mode { w, h, hz }, scales: scales.clone(), now: m.kinds.is_empty(), odd: false }) }
+    m
+}
+
+test "a wanted size changes the largest screen, and the others move along" {
+    let d = Desktop { number: 1, monitors: [test_monitor("A", [(1920, 1080, 60)], [1.0]), test_monitor("B", [(7680, 2160, 120), (3840, 2160, 60), (2560, 1440, 120), (1440, 2560, 60)], [1.0, 1.25, 1.5, 2.0])], spots: [], layout: .Some(1) }
+    let right = Spot { x: 3840, y: 0, scale: 1.0, turn: 0, main: false, on: [("A", "1920x1080@60")] }
+    let left = Spot { x: 0, y: 0, scale: 2.0, turn: 0, main: true, on: [("B", "7680x2160@120")] }
+    let (s, m) = d.fit([right.clone(), left.clone()], 2560, 1440)?
+    assert m == remote.Mode { w: 2560, h: 1440, hz: 120 } && s[1].scale == 1.25 && s[1].on == [("B", "2560x1440@120")]
+    assert s[0].x == 2048 && s[0].on == right.on && s[0].y == 0
+    // One that isn't in the way stays, also at places below zero
+    let above = Spot { x: 0, y: -1080, scale: 1.0, turn: 0, main: false, on: [("A", "1920x1080@60")] }
+    let (u, _) = d.fit([above, left.clone()], 2560, 1440)?
+    assert u[0].x == 0 && u[0].y == -1080 && as_place(as_word(-1080)) == -1080
+    // Turned by 90 degrees, a monitor's own sizes lie on their side
+    left.turn = 1
+    let (_, v) = d.fit([left.clone()], 1440, 2560)?
+    assert v == remote.Mode { w: 1440, h: 2560, hz: 120 }
+    assert (try { let _ = d.fit([], 100, 100)?; false } catch { Refused { .. } => true })
+}

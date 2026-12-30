@@ -1,0 +1,247 @@
+/// Asks other programs for something, over the message bus that a desktop has (D-Bus). Only as much of it as is needed here.
+namespace linux
+
+/// What didn't work, as a sentence.
+pub struct Refused { why: str }
+
+/// Puts a message together. Each kind of value begins where its size fits.
+pub struct Words { b: std.bytes.Bytes }
+
+pub fn Words.new() -> Words { Words { b: std.bytes.Bytes.with_capacity(512) } }
+pub fn Words.fit(mut w: Words, n: u64) { while w.b.len() % n != 0 { w.b.push_byte(0) } }
+pub fn Words.number(mut w: Words, x: u32) { w.fit(4); w.b.push_u32_le(x) }
+pub fn Words.real(mut w: Words, x: f64) { w.fit(8); w.b.push_u64_le(std.f64.to_bits(x)) }
+pub fn Words.text(mut w: Words, s: str) { let t: Vec<u8> = std.bytes.of_str(s); w.number(t.len().to_u32()); w.b.push_bytes(t); w.b.push_byte(0) }
+/// What kind the next value has.
+pub fn Words.kind(mut w: Words, s: str) { let t: Vec<u8> = std.bytes.of_str(s); w.b.push_byte(t.len().to_u8()); w.b.push_bytes(t); w.b.push_byte(0) }
+
+/// Begin a list of things that each start at a multiple of 8. `end` needs what this returns.
+pub fn Words.begin(mut w: Words) -> (u64, u64) { w.number(0); let at = w.b.len() - 4; w.fit(8); (at, w.b.len()) }
+
+/// End a list: now its length is known.
+pub fn Words.end(mut w: Words, list: (u64, u64)) {
+    let (at, from) = list
+    let n = (w.b.len() - from).to_u32()
+    let all = w.b.view_of().to_vec()
+    for i in 0..4u32 { all[at + i.to_u64()] = ((n >> (i * 8)) & 255).to_u8() }
+    w.b.clear()
+    w.b.push_bytes(all)
+}
+
+/// Reads what a message says.
+pub struct Reader { d: Vec<u8>, at: u64 }
+
+pub fn Reader.new(move d: Vec<u8>) -> Reader { Reader { d, at: 0 } }
+
+fn garbled() -> Refused { Refused { why: "the desktop's answer makes no sense" } }
+
+/// Go on to where a value of this size begins, and make sure that `n` bytes are there.
+fn Reader.fit(mut r: Reader, size: u64, n: u64) fails { Refused } {
+    r.at = (r.at + size - 1) / size * size
+    if n > r.d.len() || r.at > r.d.len() - n { fail garbled() }
+}
+
+pub fn Reader.number(mut r: Reader) -> u32 fails { Refused } { r.fit(4, 4)?; r.at += 4; std.bytes.load_u32_le(r.d, r.at - 4) }
+pub fn Reader.real(mut r: Reader) -> f64 fails { Refused } { r.fit(8, 8)?; r.at += 8; std.f64.from_bits(std.bytes.load_u64_le(r.d, r.at - 8)) }
+pub fn Reader.text(mut r: Reader) -> str fails { Refused } { let n = r.number()?.to_u64(); r.some(n)? }
+pub fn Reader.kind(mut r: Reader) -> str fails { Refused } { r.fit(1, 1)?; r.at += 1; let n = r.d[r.at - 1].to_u64(); r.some(n)? }
+
+/// Text of `n` bytes, with a zero after it.
+fn Reader.some(mut r: Reader, n: u64) -> str fails { Refused } {
+    r.fit(1, n + 1)?
+    r.at += n + 1
+    std.text.from_utf8_lossy(r.d.view_of()[r.at - n - 1..r.at - 1])
+}
+
+/// Where a list ends. Its things start at multiples of `size`.
+pub fn Reader.list(mut r: Reader, size: u64) -> u64 fails { Refused } {
+    let n = r.number()?.to_u64()
+    r.fit(size, n)?
+    r.at + n
+}
+
+/// Go to the start of the next thing with several values.
+pub fn Reader.next(mut r: Reader) fails { Refused } { r.fit(8, 0)? }
+
+/// Where the kind that starts at `i` ends: one letter, or all of a list or a group.
+fn after(k: [u8], i: u64) -> u64 fails { Refused } {
+    if i >= k.len { fail garbled() }
+    if k[i] == 97 { return after(k, i + 1)? }
+    if k[i] != 40 && k[i] != 123 { return i + 1 }
+    let (deep, at): (u64, u64) = (0, i)
+    while at < k.len {
+        if k[at] == 40 || k[at] == 123 { deep += 1 }
+        if k[at] == 41 || k[at] == 125 { deep -= 1; if deep == 0 { return at + 1 } }
+        at += 1
+    }
+    fail garbled()
+}
+
+/// How a kind of value is placed.
+fn size_of_kind(c: u8) -> u64 {
+    // y, g and v; n and q; x, t, d, groups and pairs; all others
+    if c == 121 || c == 103 || c == 118 { 1 } else if c == 110 || c == 113 { 2 } else if c == 120 || c == 116 || c == 100 || c == 40 || c == 123 { 8 } else { 4 }
+}
+
+/// Pass over a value of this kind. `deep` is how many it lies within.
+pub fn Reader.skip(mut r: Reader, k: [u8], deep: u64) fails { Refused } {
+    if k.len == 0 || deep > 32 { fail garbled() }
+    let c = k[0]
+    if c == 97 {
+        let end = r.list(size_of_kind(if k.len > 1 { k[1] } else { 0 }))?
+        r.at = end
+    } else if c == 40 || c == 123 {
+        r.next()?
+        let i: u64 = 1
+        while i + 1 < k.len { let to = after(k, i)?; r.skip(k[i..to], deep + 1)?; i = to }
+    } else if c == 115 || c == 111 {
+        let _ = r.text()?
+    } else if c == 103 {
+        let _ = r.kind()?
+    } else if c == 118 {
+        let inner: Vec<u8> = std.bytes.of_str(r.kind()?)
+        r.skip(inner, deep + 1)?
+    } else {
+        let n = size_of_kind(c)
+        r.fit(n, n)?
+        r.at += n
+    }
+}
+
+const HEAD: u64 = 16
+
+/// A connection to the bus. `said` counts what was sent, and `got` is what has arrived.
+pub struct Bus { fd: i32, said: u32, got: std.bytes.Bytes }
+
+fn Bus.push(b: Bus, d: [u8]) needs { C } fails { Refused } {
+    let at: u64 = 0
+    while at < d.len {
+        // 0x4000: no signal if the other side is gone
+        let n = try { C.send(b.fd, d[at..d.len], d.len - at, 0x4000)? } catch { std.os.Errno { code } => if code == std.os.EINTR { 0i64 } else { -1i64 } }
+        if n < 0 { fail Refused { why: "the desktop closed the connection" } }
+        at += n.to_u64()
+    }
+}
+
+/// Take in what comes within `ms`. False if nothing did.
+fn Bus.pull(mut b: Bus, ms: i32) -> bool needs { C } fails { Refused } {
+    if !wait_for_one(b.fd, ms) { return false }
+    let some: Vec<u8> = Vec.zeroed_u8(65536)
+    let n = try { C.recv(b.fd, mut some, 65536, 0)? } catch { std.os.Errno { code } => if code == std.os.EINTR { return false } else { 0i64 } }
+    if n <= 0 { fail Refused { why: "the desktop closed the connection" } }
+    b.got.push_bytes(some.view_of()[0..n.to_u64()])
+    true
+}
+
+/// Forget what nobody asked for. It fails once the bus is gone.
+pub fn Bus.drain(mut b: Bus) needs { C } fails { Refused } { while b.pull(0)? { while b.message()? is .Some(_) {} } }
+
+/// Say hello, as user `who`.
+pub fn greet(fd: i32, who: u32) -> Bus needs { C, std.sys.Clock } fails { Refused } {
+    let b = Bus { fd, said: 0, got: std.bytes.Bytes.with_capacity(65536) }
+    // The number's digits, each as two digits again
+    let digits = ""
+    for c in std.bytes.of_str("$who") { digits = "${digits}3${c - 48}" }
+    b.push(std.bytes.of_str("\0AUTH EXTERNAL $digits\r\n"))?
+    let until = now() + 5000000
+    while b.got.is_empty() || b.got.view_of()[b.got.len() - 1] != 10 { let _ = b.pull(100)?; if now() > until { fail Refused { why: "the desktop didn't answer" } } }
+    if b.got.len() < 3 || b.got.view_of()[0..3] != [79, 75, 32] { fail Refused { why: "the desktop didn't let this user in" } }
+    b.got.clear()
+    b.push(std.bytes.of_str("BEGIN\r\n"))?
+    let _ = b.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", [], 5000)?
+    b
+}
+
+/// The next whole message: its kind, which of ours it answers, the name of an error, and what it says.
+fn Bus.message(mut b: Bus) -> Option<(u8, u32, str, Vec<u8>)> fails { Refused } {
+    let d = b.got.view_of()
+    if d.len < HEAD { return .None }
+    // 108: the lower byte comes first, as on every PC that this runs on
+    if d[0] != 108 { fail garbled() }
+    let (body, fields) = (std.bytes.load_u32_le(d, 4).to_u64(), std.bytes.load_u32_le(d, 12).to_u64())
+    if body > 16777216 || fields > 1048576 { fail garbled() }
+    let from = (HEAD + fields + 7) / 8 * 8
+    if d.len < from + body { return .None }
+    let (kind, answers, name): (u8, u32, str) = (d[1], 0, "")
+    let r = Reader { d: d[0..from].to_vec(), at: 12 }
+    let end = r.list(8)?
+    while r.at < end {
+        r.next()?
+        let which = r.d[r.at]
+        r.at += 1
+        let k: Vec<u8> = std.bytes.of_str(r.kind()?)
+        if which == 5 && k == [117] { answers = r.number()? } else if which == 4 && k == [115] { name = r.text()? } else { r.skip(k, 0)? }
+    }
+    let said = d[from..from + body].to_vec()
+    let rest = d[from + body..d.len].to_vec()
+    b.got.clear()
+    b.got.push_bytes(rest)
+    .Some((kind, answers, name, said))
+}
+
+/// A question to a program on the bus, as it's sent.
+fn question(number: u32, to: str, path: str, group: str, what: str, kind: str, body: [u8]) -> Vec<u8> {
+    let w = Words.new()
+    // It's a question. 2: don't start the program if it isn't there.
+    for x in [108u8, 1, 2, 1] { w.b.push_byte(x) }
+    w.number(body.len.to_u32())
+    w.number(number)
+    let list = w.begin()
+    for (which, k, value) in [(1u8, "o", path.clone()), (2u8, "s", group.clone()), (3u8, "s", what.clone()), (6u8, "s", to.clone())] { w.fit(8); w.b.push_byte(which); w.kind(k); w.text(value) }
+    if kind != "" { w.fit(8); w.b.push_byte(8); w.kind("g"); w.kind(kind) }
+    w.end(list)
+    w.fit(8)
+    w.b.push_bytes(body)
+    w.b.into_vec()
+}
+
+/// Ask, and wait for the answer. `kind` says what's in `body`.
+pub fn Bus.call(mut b: Bus, to: str, path: str, group: str, what: str, kind: str, body: [u8], ms: u64) -> Vec<u8> needs { C, std.sys.Clock } fails { Refused } {
+    b.said += 1
+    b.push(question(b.said, to, path, group, what, kind, body))?
+    let until = now() + ms * 1000
+    loop {
+        while b.message()? is .Some((k, answers, name, said)) {
+            if answers != b.said || (k != 2 && k != 3) { continue }
+            if k == 2 { return said }
+            // An error. It mostly says more in words.
+            let words = Reader.new(said)
+            let more = try { words.text()? } catch { Refused { .. } => "" }
+            if name.ends_with(".ServiceUnknown") || name.ends_with(".NameHasNoOwner") { fail Refused { why: "this desktop isn't GNOME" } }
+            fail Refused { why: if more == "" { "the desktop said $name" } else { "the desktop said: $more" } }
+        }
+        if now() > until { fail Refused { why: "the desktop didn't answer" } }
+        let _ = b.pull(100)?
+    }
+}
+
+test "messages are built and read as the bus wants them" {
+    let w = Words.new()
+    w.number(7)
+    let list = w.begin()
+    for (k, v) in [("a", 1u32), ("long", 2u32)] { w.fit(8); w.text(k); w.kind("u"); w.number(v) }
+    w.end(list)
+    w.text("end")
+    let d = w.b.into_vec()
+    let r = Reader.new(d.clone())
+    assert (r.number() ?? 0) == 7
+    let end = r.list(8) ?? 0
+    let seen: Vec<str> = []
+    while r.at < end { r.next() ?? (); let k = r.text() ?? "?"; let t = r.kind() ?? "?"; seen.push("$k$t${r.number() ?? 9}") }
+    assert seen == ["au1", "longu2"] && (r.text() ?? "") == "end" && r.at == d.len()
+    // The same, passed over
+    let s = Reader.new(d.clone())
+    s.skip(std.bytes.of_str("(ua{sv}s)"), 0)?
+    assert s.at == d.len()
+    // Cut off anywhere, it's refused and nothing worse
+    for n in 0..d.len() {
+        let c = Reader.new(d.view_of()[0..n].to_vec())
+        assert (try { c.skip(std.bytes.of_str("(ua{sv}s)"), 0)?; false } catch { Refused { .. } => true })
+    }
+    let q = question(3, "a.b", "/a", "a.b", "Do", "u", [1, 0, 0, 0])
+    let b = Bus { fd: -1, said: 0, got: std.bytes.Bytes.with_capacity(64) }
+    b.got.push_bytes(q.view_of()[0..q.len() - 1])
+    assert (b.message() ?? .None) is .None
+    b.got.push_bytes([0, 5])
+    assert b.message()? is .Some((kind, _, _, said)) && kind == 1 && said == [1, 0, 0, 0] && b.got.len() == 1
+}

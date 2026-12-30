@@ -1,0 +1,93 @@
+/// How hard the graphics card works for this program. The kernel counts that itself, so waiting can be told from work.
+namespace linux
+
+/// Nanoseconds that the card spent on converting pictures and on encoding them, since this program began.
+@derive(Copy, Eq)
+pub struct Work { turn: u64, code: u64 }
+
+fn number_in(s: str) -> u64 { let t: str = std.text.trim(s); let at: u64 = 0; let n: u64 = 0; let b: Vec<u8> = std.bytes.of_str(t); while at < b.len() && b[at] >= 48 && b[at] <= 57 && at < 18 { n = n * 10 + (b[at] - 48).to_u64(); at += 1 }; n }
+
+/// What one file of `/proc/self/fdinfo` says: the card's number for whoever uses it, and the work. An AMD card has "gfx",
+/// "compute" and "enc", newer ones also call a second encoder "enc_1". Intel's have "render", "video-enhance" and "video".
+fn read_work(about: str) -> Option<(u64, Work)> {
+    let (user, w): (Option<u64>, Work) = (.None, Work { turn: 0, code: 0 })
+    for l in std.text.split(about, "\n") {
+        let v = std.text.split(l, ":")
+        if v.len() != 2 { continue }
+        let n = number_in(v[1])
+        if v[0] == "drm-client-id" { user = .Some(n) }
+        if v[0] == "drm-engine-gfx" || v[0] == "drm-engine-compute" || v[0] == "drm-engine-render" || v[0] == "drm-engine-video-enhance" { w.turn += n }
+        if v[0] == "drm-engine-dec" || v[0].starts_with("drm-engine-enc") || v[0] == "drm-engine-video" { w.code += n }
+    }
+    if user is .Some(u) { .Some((u, w)) } else { .None }
+}
+
+/// All the work so far. The same use of a card can have several files.
+pub fn work_so_far() -> Work needs { std.sys.Fs } {
+    let (all, seen): (Work, Vec<u64>) = (Work { turn: 0, code: 0 }, [])
+    for f in try { std.sys.Fs.list("/proc/self/fdinfo")? } catch { std.sys.IoError { .. } => [] } {
+        let about = try { std.sys.Fs.read_text("/proc/self/fdinfo/$f")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        if read_work(about) is .Some((u, w)) && !seen.contains(u) { seen.push(u); all.turn += w.turn; all.code += w.code }
+    }
+    all
+}
+
+/// The speed in use and the highest, in MHz, from a list where a star marks the one in use.
+fn read_speed(list: str) -> (u64, u64) {
+    let (now, most): (u64, u64) = (0, 0)
+    for l in std.text.split(list, "\n") {
+        let v = std.text.split(l, ":")
+        if v.len() != 2 { continue }
+        let n = number_in(v[1])
+        most = std.num.max(most, n)
+        if l.contains("*") { now = n }
+    }
+    (now, most)
+}
+
+/// The speed of a part of the card: "vclk" is for video, and "sclk" for graphics. 0 if it doesn't say.
+pub fn speed_of(node: u64, part: str) -> (u64, u64) needs { std.sys.Fs } {
+    read_speed(try { std.sys.Fs.read_text("/sys/class/drm/renderD$node/device/pp_dpm_$part")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" })
+}
+
+/// How the card saves power, such as "auto".
+pub fn saving_of(node: u64) -> str needs { std.sys.Fs } {
+    std.text.trim(try { std.sys.Fs.read_text("/sys/class/drm/renderD$node/device/power_dpm_force_performance_level")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "unknown" })
+}
+
+/// Microseconds as milliseconds with one digit.
+fn tenths(us: u64) -> str { "${(us + 50) / 1000}.${(us + 50) / 100 % 10}" }
+
+/// Sums up what happened, for a line every ten seconds.
+pub struct Tale { pictures: u64, waited: u64, from: Work, video: (u64, u64), graphics: (u64, u64), looks: u64, since: u64 }
+
+pub fn Tale.new(since: u64, from: Work) -> Tale { Tale { pictures: 0, waited: 0, from, video: (0, 0), graphics: (0, 0), looks: 0, since } }
+
+pub fn Tale.look(mut t: Tale, video: (u64, u64), graphics: (u64, u64)) {
+    t.video = (t.video.0 + video.0, std.num.max(t.video.1, video.1))
+    t.graphics = (t.graphics.0 + graphics.0, std.num.max(t.graphics.1, graphics.1))
+    t.looks += 1
+}
+
+/// The line, or nothing if there was hardly anything to encode.
+pub fn Tale.tell(t: Tale, now: u64, work: Work, saving: str) -> str {
+    if t.pictures < 50 { return "" }
+    let (turn, code) = ((work.turn - t.from.turn) / 1000 / t.pictures, (work.code - t.from.code) / 1000 / t.pictures)
+    let looks = std.num.max(t.looks, 1)
+    let worked = if turn + code == 0 { "the card doesn't say how long it worked" } else { "the card works ${tenths(turn)} ms on converting and ${tenths(code)} ms on encoding" }
+    let speeds = if t.video.1 == 0 { "" } else { ". Its video part runs at ${t.video.0 / looks} of ${t.video.1} MHz, graphics at ${t.graphics.0 / looks} of ${t.graphics.1}, power saving \"$saving\"" }
+    "${t.pictures * 1000000 / std.num.max(now - t.since, 1)} pictures a second, each done after ${tenths(t.waited / t.pictures)} ms. Of that, $worked$speeds"
+}
+
+test "the card's own counts are read" {
+    let amd = "pos:\t0\nflags:\t02100002\ndrm-driver:\tamdgpu\ndrm-client-id:\t52\ndrm-pdev:\t0000:03:00.0\ndrm-engine-gfx:\t1000 ns\ndrm-engine-compute:\t200 ns\ndrm-engine-enc:\t30 ns\ndrm-engine-enc_1:\t4 ns\n"
+    assert read_work(amd) is .Some((u, w)) && u == 52 && w == Work { turn: 1200, code: 34 }
+    assert read_work("pos:\t0\nflags:\t02\n") is .None
+    assert read_speed("0: 25Mhz\n1: 1250Mhz *\n2: 2400Mhz\n") == (1250, 2400) && read_speed("") == (0, 0)
+    let t = Tale.new(0, Work { turn: 0, code: 0 })
+    assert t.tell(1000000, Work { turn: 0, code: 0 }, "auto") == ""
+    t.pictures = 100
+    t.waited = 2460000
+    t.look((600, 2400), (500, 2500))
+    assert t.tell(2000000, Work { turn: 300000000, code: 1000000000 }, "auto") == "50 pictures a second, each done after 24.6 ms. Of that, the card works 3.0 ms on converting and 10.0 ms on encoding. Its video part runs at 600 of 2400 MHz, graphics at 500 of 2500, power saving \"auto\""
+}

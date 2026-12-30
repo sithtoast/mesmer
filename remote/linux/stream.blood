@@ -11,8 +11,8 @@ const REPEATS: u64 = 6
 /// A picture that stays is sent again after this long, in microseconds. Linux's text screens draw into the same one all the time.
 const STILL: u64 = 500000
 
-/// `share` is how much of the bitrate to use, in thousandths.
-struct Seat { relay: Line, live: bool, need_key: bool, share: u64, pause_until: u64 }
+/// `share` is how much of the bitrate to use, in thousandths. `tell` is whether to print how the card is doing.
+struct Seat { relay: Line, live: bool, need_key: bool, share: u64, pause_until: u64, tell: bool }
 
 /// Do what the network part passed on. Waits up to `ms` for something.
 fn Seat.listen(mut s: Seat, ms: i32) needs { std.sys.Stdio, std.sys.Clock, C } {
@@ -71,6 +71,10 @@ fn Seat.stream(mut s: Seat, mut told: str) needs { std.sys.Stdio, std.sys.Clock,
     let last: u32 = 0
     let (repeats, sent_at, dark): (u64, u64, u64) = (0, 0, 0)
     let (counted, drew, sent): (u64, u64, u64) = (now(), 0, 0)
+    // How long the card worked on converting a picture lately, in microseconds
+    let (work, turn): (Work, u64) = (work_so_far(), 0)
+    let tale = Tale.new(now(), work)
+    let look = false
     // Times only go up
     let stamp: i64 = 0
     loop {
@@ -81,6 +85,15 @@ fn Seat.stream(mut s: Seat, mut told: str) needs { std.sys.Stdio, std.sys.Clock,
         if t >= counted + 1000000 {
             s.relay.send(N_PACE, remote.pack_pace(drew, sent))
             counted = t
+            let more = work_so_far()
+            turn = if sent > 0 && more.turn >= work.turn { ((more.turn - work.turn) / 1000 / sent).to_u32().to_u64() } else { 0 }
+            work = more
+            look = s.tell
+            if s.tell && t >= tale.since + 10000000 {
+                let line = tale.tell(t, work, saving_of(screen.node))
+                if line != "" { say(line) }
+                tale = Tale.new(t, work)
+            }
             drew = 0
             sent = 0
         }
@@ -110,10 +123,16 @@ fn Seat.stream(mut s: Seat, mut told: str) needs { std.sys.Stdio, std.sys.Clock,
         let key = s.need_key
         s.need_key = false
         e.push_shared(ours, stamp, key)?
+        // Its speed counts while it works
+        if look { look = false; tale.look(speed_of(screen.node, "vclk"), speed_of(screen.node, "sclk")) }
         while e.take()? is .Some(p) {
             let done = now()
-            // Only new ones have a time for that. The viewer counts by it.
-            let info = remote.FrameInfo { id: 0, key: p.key, hdr: false, av1: true, w: w.to_u16(), h: h.to_u16(), at: t, capture: if new { std.num.max(gap(t, got), 1) } else { 0 }, convert: 0, encode: gap(got, done) }
+            let all = gap(got, done)
+            let convert = std.num.min(turn.to_u32(), all)
+            tale.pictures += 1
+            tale.waited += all.to_u64()
+            // Only new ones have a time for capture. The viewer counts by it.
+            let info = remote.FrameInfo { id: 0, key: p.key, hdr: false, av1: true, w: w.to_u16(), h: h.to_u16(), at: t, capture: if new { std.num.max(gap(t, got), 1) } else { 0 }, convert, encode: all - convert }
             s.relay.send(N_FRAME, pack_frame(info, p.data))
             sent += 1
         }
@@ -124,8 +143,8 @@ fn Seat.stream(mut s: Seat, mut told: str) needs { std.sys.Stdio, std.sys.Clock,
 }
 
 /// Runs until the network part is gone.
-pub fn run_screen(line: i32) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, C, angiogram.Chip, std.Unsafe } fails { remote.BadPacket } {
-    let s = Seat { relay: Line.new(line), live: false, need_key: true, share: 1000, pause_until: 0 }
+pub fn run_screen(line: i32, tell: bool) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, C, angiogram.Chip, std.Unsafe } fails { remote.BadPacket } {
+    let s = Seat { relay: Line.new(line), live: false, need_key: true, share: 1000, pause_until: 0, tell }
     let nothing = blank()?
     say("Calling the Mac. Press Ctrl+C to stop.")
     let problem = ""

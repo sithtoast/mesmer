@@ -2,45 +2,6 @@
 /// it's temporary, so it goes back by itself if this program disappears.
 namespace server
 
-@derive(Copy, Eq)
-pub struct Mode { w: u32, h: u32, hz: u32 }
-
-/// How good a mode is for showing on a screen of a size: its own number of pixels, and how much of that
-/// screen it can fill without changing shape. Modes that are too big are only good for being small.
-fn Mode.score(m: Mode, w: u32, h: u32) -> f64 {
-    let size = m.w.to_f64() * m.h.to_f64()
-    if m.w > w || m.h > h { return 0.0 - size }
-    let across = w.to_f64() / m.w.to_f64()
-    let down = h.to_f64() / m.h.to_f64()
-    let scale = if across < down { across } else { down }
-    size * (size * scale * scale) / (w.to_f64() * h.to_f64())
-}
-
-/// The mode to use for a wanted size. Of equal sizes, the fastest up to 120 pictures per second, which is
-/// as many as we send.
-pub fn best_mode(modes: Vec<Mode>, w: u32, h: u32) -> Option<Mode> {
-    let best: Option<Mode> = .None
-    for m in modes {
-        let .Some(b) = best else { best = .Some(m); continue }
-        let (new, old) = (m.score(w, h), b.score(w, h))
-        let faster = if m.hz > 120 { b.hz > 120 && m.hz < b.hz } else { b.hz > 120 || m.hz > b.hz }
-        if new > old || (m.w == b.w && m.h == b.h && faster) { best = .Some(m) }
-    }
-    best
-}
-
-test "the mode closest to a wanted size" {
-    let modes: Vec<Mode> = [Mode { w: 7680, h: 2160, hz: 120 }, Mode { w: 2560, h: 1440, hz: 60 }, Mode { w: 2560, h: 1600, hz: 60 },
-        Mode { w: 2560, h: 1600, hz: 240 }, Mode { w: 2560, h: 1600, hz: 120 }, Mode { w: 1920, h: 1080, hz: 60 }, Mode { w: 3840, h: 1080, hz: 60 }, Mode { w: 3440, h: 1440, hz: 60 }]
-    // A MacBook
-    assert best_mode(modes, 3024, 1964) is .Some(m) && m == modes[4]
-    // One with a scaled desktop shouldn't get an ultrawide shape
-    assert best_mode(modes, 3600, 2338) is .Some(m) && m == modes[4]
-    assert best_mode(modes, 1920, 1080) is .Some(m) && m == modes[5]
-    assert best_mode(modes, 100, 100) is .Some(m) && m == modes[5]
-    assert best_mode([], 100, 100) is .None
-}
-
 /// A DEVMODEW, 220 bytes, filled with mode number `n`. Its numbers of 32 bits: which fields count at 18,
 /// color depth at 42, width, height, flags, pictures per second. Free it after use, or 0 if there's no such mode.
 fn devmode(n: u32) -> u64 needs { Sys, std.Unsafe } {
@@ -51,14 +12,14 @@ fn devmode(n: u32) -> u64 needs { Sys, std.Unsafe } {
     0
 }
 
-fn read_mode(d: u64) -> Mode needs { std.Unsafe } {
+fn read_mode(d: u64) -> remote.Mode needs { std.Unsafe } {
     let p = std.ffi.Ptr.from_raw<u32>(d)
-    Mode { w: p.read_at(43), h: p.read_at(44), hz: p.read_at(46) }
+    remote.Mode { w: p.read_at(43), h: p.read_at(44), hz: p.read_at(46) }
 }
 
 /// Every mode the main screen can show, in full color and without interlacing.
-fn screen_modes() -> Vec<Mode> needs { Sys, std.Unsafe } {
-    let out: Vec<Mode> = []
+fn screen_modes() -> Vec<remote.Mode> needs { Sys, std.Unsafe } {
+    let out: Vec<remote.Mode> = []
     for n in 0..2000u32 {
         let d = devmode(n)
         if d == 0 { break }
@@ -71,8 +32,8 @@ fn screen_modes() -> Vec<Mode> needs { Sys, std.Unsafe } {
 
 /// Switch the main screen to the closest mode to this size, until `own_mode`. Returns the mode.
 /// `any_speed` leaves the refresh rate to Windows.
-pub fn borrow_mode(w: u32, h: u32, any_speed: bool) -> Mode needs { Sys, std.Unsafe } fails { WinError } {
-    let .Some(m) = best_mode(screen_modes(), w, h) else { fail WinError { step: "find a resolution near ${w}x$h", code: 0 } }
+pub fn borrow_mode(w: u32, h: u32, any_speed: bool) -> remote.Mode needs { Sys, std.Unsafe } fails { WinError } {
+    let .Some(m) = remote.best_mode(screen_modes(), w, h) else { fail WinError { step: "find a resolution near ${w}x$h", code: 0 } }
     // The mode it's in now
     let d = devmode(0xFFFFFFFF)
     if d == 0 { fail WinError { step: "read the resolution", code: Sys.last_error() } }
