@@ -32,6 +32,24 @@ pub fn work_so_far() -> Work needs { std.sys.Fs } {
     all
 }
 
+/// What the card's own counts look like, for when they don't add up: the driver and the names of its counts.
+pub fn counts_seen() -> str needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for f in try { std.sys.Fs.list("/proc/self/fdinfo")? } catch { std.sys.IoError { .. } => return "no list of open files" } {
+        let about = try { std.sys.Fs.read_text("/proc/self/fdinfo/$f")? } catch { std.sys.IoError { .. } => "unreadable: x", std.Malformed { .. } => "odd: x" }
+        let names: Vec<str> = []
+        for l in std.text.split(about, "\n") {
+            let v = std.text.split(l, ":")
+            if v.len() != 2 { continue }
+            if v[0] == "drm-driver" { names.push(std.text.trim(v[1])) }
+            if v[0].starts_with("drm-engine") || v[0] == "drm-client-id" { names.push("${v[0]}=${std.text.trim(v[1])}") }
+            if v[0] == "unreadable" || v[0] == "odd" { names.push(v[0].clone()) }
+        }
+        if names.len() > 0 { out.push(std.text.join(names, " ")) }
+    }
+    if out.len() == 0 { "none of the open files is a card" } else { std.text.join(out, "; ") }
+}
+
 /// The speed in use and the highest, in MHz, from a list where a star marks the one in use.
 fn read_speed(list: str) -> (u64, u64) {
     let (now, most): (u64, u64) = (0, 0)

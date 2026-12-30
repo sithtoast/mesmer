@@ -12,7 +12,7 @@ const REPEATS: u64 = 6
 const STILL: u64 = 500000
 
 /// `share` is how much of the bitrate to use, in thousandths. `tell` is whether to print how the card is doing.
-struct Seat { relay: Line, live: bool, need_key: bool, share: u64, pause_until: u64, tell: bool }
+struct Seat { relay: Line, live: bool, need_key: bool, share: u64, pause_until: u64, tell: bool, keeper: Line }
 
 /// Do what the network part passed on. Waits up to `ms` for something.
 fn Seat.listen(mut s: Seat, ms: i32) needs { std.sys.Stdio, std.sys.Clock, C } {
@@ -62,6 +62,9 @@ fn Seat.stream(mut s: Seat, mut told: str) needs { std.sys.Stdio, std.sys.Clock,
     b.push_u32_le(full.to_u32())
     s.relay.send(N_FULL, b.view_of())
     let share = s.share
+    // The card first, so that the encoder starts on a fast one
+    s.keeper.hold(screen.node)
+    let rhythm = Rhythm.new(screen.rate)
     let e = angiogram.open_encoder(angiogram.Options { width: w, height: h, codec: .Av1, bitrate: part_of(full, share), rate: screen.rate, key_seconds: 3600, live: true, card: screen.node })?
     defer e.close()
     let round = Round.new()
@@ -75,12 +78,13 @@ fn Seat.stream(mut s: Seat, mut told: str) needs { std.sys.Stdio, std.sys.Clock,
     let (work, turn): (Work, u64) = (work_so_far(), 0)
     let tale = Tale.new(now(), work)
     let look = false
+    let puzzled = false
     // Times only go up
     let stamp: i64 = 0
     loop {
         s.listen(1)
         if !s.live || s.relay.broken { return }
-        if s.share != share { share = s.share; e.set_bitrate(part_of(full, share))? }
+        if s.share != share { share = s.share; e.set_bitrate(rhythm.share(part_of(full, share)))? }
         let t = now()
         if t >= counted + 1000000 {
             s.relay.send(N_PACE, remote.pack_pace(drew, sent))
@@ -92,6 +96,7 @@ fn Seat.stream(mut s: Seat, mut told: str) needs { std.sys.Stdio, std.sys.Clock,
             if s.tell && t >= tale.since + 10000000 {
                 let line = tale.tell(t, work, saving_of(screen.node))
                 if line != "" { say(line) }
+                if line != "" && work == (Work { turn: 0, code: 0 }) && !puzzled { puzzled = true; say("The card's counts: ${counts_seen()}") }
                 tale = Tale.new(t, work)
             }
             drew = 0
@@ -120,6 +125,7 @@ fn Seat.stream(mut s: Seat, mut told: str) needs { std.sys.Stdio, std.sys.Clock,
         let ours = round.find(move shot, picture, mut e)?
         let got = now()
         stamp = std.num.max(stamp + 1, (t * 9 / 100).to_i64())
+        if rhythm.beat(t) { e.set_bitrate(rhythm.share(part_of(full, share)))? }
         let key = s.need_key
         s.need_key = false
         e.push_shared(ours, stamp, key)?
@@ -143,8 +149,8 @@ fn Seat.stream(mut s: Seat, mut told: str) needs { std.sys.Stdio, std.sys.Clock,
 }
 
 /// Runs until the network part is gone.
-pub fn run_screen(line: i32, tell: bool) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, C, angiogram.Chip, std.Unsafe } fails { remote.BadPacket } {
-    let s = Seat { relay: Line.new(line), live: false, need_key: true, share: 1000, pause_until: 0, tell }
+pub fn run_screen(line: i32, tell: bool) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, C, angiogram.Chip, std.Unsafe } fails { remote.BadPacket, std.os.Errno } {
+    let s = Seat { relay: Line.new(line), live: false, need_key: true, share: 1000, pause_until: 0, tell, keeper: start_keeper(line)? }
     let nothing = blank()?
     say("Calling the Mac. Press Ctrl+C to stop.")
     let problem = ""
@@ -152,7 +158,7 @@ pub fn run_screen(line: i32, tell: bool) needs { std.sys.Stdio, std.sys.Clock, s
     let failed: u64 = 0
     while !s.relay.broken {
         // Without a viewer, leave the screen and the graphics card alone
-        if !s.live { problem = ""; told = ""; s.listen(1000); continue }
+        if !s.live { s.keeper.hold(0); problem = ""; told = ""; s.listen(1000); continue }
         let p = try { s.stream(mut told)?; "" } catch {
             Trouble { step, code } => "Nothing to see: could not $step ($code)"
             angiogram.Error { what, code } => "Nothing to see: $what ($code)"

@@ -1,0 +1,155 @@
+/// Keeps the graphics card's video part fast while a viewer is connected. Left alone, an AMD card runs it so slowly to save power
+/// that a picture takes two to three times as long.
+namespace linux
+
+/// To the keeper: the card's number, or 0 to go back.
+const N_CARD: u8 = 60
+/// Its lists of speeds. A card can have two video parts, and each has two clocks.
+const CLOCKS: [str; 4] = ["pp_dpm_vclk", "pp_dpm_vclk1", "pp_dpm_dclk", "pp_dpm_dclk1"]
+const SAVING: str = "power_dpm_force_performance_level"
+/// Says that the setting is ours, in case even the keeper is stopped by force. Like the setting, it's gone after a restart.
+const MARK: str = "/run/mesmer-card"
+
+fn mark(node: u64) needs { std.sys.Fs } { try { std.sys.Fs.write(MARK, std.bytes.of_str("$node"))? } catch { std.sys.IoError { .. } => () } }
+fn unmark() needs { std.sys.Fs } { try { std.sys.Fs.remove(MARK)? } catch { std.sys.IoError { .. } => () } }
+fn marked() -> u64 needs { std.sys.Fs } { number_in(try { std.sys.Fs.read_text(MARK)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }) }
+
+/// The number of the highest speed in a list such as "0: 812Mhz *", one per line. Nothing if there's no choice.
+fn highest(list: str) -> Option<u64> {
+    let (best, at, n): (u64, u64, u64) = (0, 0, 0)
+    for l in std.text.split(list, "\n") {
+        let v = std.text.split(l, ":")
+        if v.len() != 2 { continue }
+        n += 1
+        if number_in(v[1]) > best { best = number_in(v[1]); at = number_in(v[0]) }
+    }
+    if n < 2 { .None } else { .Some(at) }
+}
+
+fn about_card(node: u64, name: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text("/sys/class/drm/renderD$node/device/$name")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+}
+
+/// Settings of the card take one short text at a time.
+fn tell_card(node: u64, name: str, what: str) -> bool needs { C } {
+    let fd = C.open(with_zero("/sys/class/drm/renderD$node/device/$name"), 0x80001) ?? return false
+    let b: Vec<u8> = std.bytes.of_str(what)
+    let ok = C.write(fd, b, b.len()) == b.len().to_i64()
+    let _ = C.close(fd)
+    ok
+}
+
+/// The card back to choosing its own speeds, unless someone changed the setting meanwhile.
+fn let_go(node: u64) needs { C, std.sys.Fs, std.sys.Stdio } {
+    unmark()
+    if std.text.trim(about_card(node, SAVING)) != "manual" { return }
+    if tell_card(node, SAVING, "auto") { say("The graphics card chooses its video speed itself again") }
+    else { say("The graphics card's video part stays fast until the PC restarts: it didn't take the setting back") }
+}
+
+/// Only the video part gets faster. Graphics and memory go on saving power. Returns whether there's something to take back.
+fn hold_fast(node: u64) -> bool needs { C, std.sys.Fs, std.sys.Stdio } {
+    let saving: str = std.text.trim(about_card(node, SAVING))
+    // Not an AMD card, or one whose video speed can't be chosen
+    if saving == "" || highest(about_card(node, CLOCKS[0])) is .None { return false }
+    // Someone chose something else, and that stays
+    if saving != "auto" { say("The graphics card's power saving is set to \"$saving\", so its video speed stays as it is"); return false }
+    if !tell_card(node, SAVING, "manual") { say("The graphics card didn't let its video speed be chosen"); return false }
+    mark(node)
+    let fast = false
+    for c in CLOCKS { if highest(about_card(node, c)) is .Some(n) { if tell_card(node, c, "$n") { fast = true } } }
+    if !fast { say("The graphics card didn't take a video speed"); let_go(node); return false }
+    say("The graphics card's video part stays fast while the viewer is connected")
+    true
+}
+
+/// Runs beside the part that sees the screen, and outlives it for a moment: then it lets go of the card. So that also happens if
+/// everything else is stopped by force. For the same reason it doesn't mind Ctrl+C.
+fn keep(line: i32) needs { C, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    for s in [1i32, 2, 15] { let _ = C.on_signal(s, 1) }
+    let from = Line.new(line)
+    let (held, last): (u64, u64) = (0, 0)
+    // From a time when the keeper was stopped too
+    if marked() != 0 { let_go(marked()) }
+    while !from.broken {
+        wait_for_any([line], 60000)
+        let want = last
+        for n in from.take() { if n.kind == N_CARD && n.body.len() == 4 { want = std.bytes.load_u32_le(n.body, 0).to_u64() } }
+        if want == last { continue }
+        if held != 0 { let_go(held); held = 0 }
+        if want != 0 && hold_fast(want) { held = want }
+        last = want
+    }
+    if held != 0 { let_go(held) }
+}
+
+/// Start the keeper, before anything of the graphics card is open. `mine` is the line that it must not hold on to.
+fn start_keeper(mine: i32) -> Line needs { C, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.os.Errno } {
+    let both: [i32; 2] = [0; 2]
+    let _ = C.pair(1, 0x80001, 0, mut both)?
+    if C.fork()? == 0 {
+        let _ = C.close(mine)
+        let _ = C.close(both[0])
+        keep(both[1])
+        C.leave(0)
+    }
+    let _ = C.close(both[1])
+    Line.new(both[0])
+}
+
+fn Line.hold(mut l: Line, node: u64) needs { C } {
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_u32_le(node.to_u32())
+    l.send(N_CARD, b.view_of())
+}
+
+/// The slowest that pictures are thought to come. So a few in a second don't get enormous.
+const SLOWEST: u64 = 60
+
+/// The encoder gives each picture the bits of a second, divided by the screen's rate. A desktop at 240 a second may draw only 80,
+/// and then two thirds of the bits would go unused. So this follows how fast pictures really come.
+struct Rhythm { times: Vec<u64>, planned: u64, now: u64, slower: u64 }
+
+fn Rhythm.new(planned: u64) -> Rhythm { Rhythm { times: [], planned: std.num.max(planned, 1), now: std.num.max(planned, 1), slower: 0 } }
+
+/// A picture came at `t`. True if there's a new rate to share by. Faster counts at once, as the network would fill up, but
+/// slower only after a second.
+fn Rhythm.beat(mut r: Rhythm, t: u64) -> bool {
+    r.times.push(t)
+    if r.times.len() < 7 { return false }
+    if r.times.len() > 7 { r.times = r.times[1..r.times.len()].to_vec() }
+    let seen = 6000000 / std.num.max(t - r.times[0], 1)
+    let rate = std.num.min(std.num.max(seen, SLOWEST), r.planned)
+    if rate * 4 > r.now * 5 || (rate == r.planned && r.now != rate) { r.now = rate; r.slower = 0; return true }
+    if rate * 10 >= r.now * 9 { r.slower = 0; return false }
+    if r.slower == 0 { r.slower = t; return false }
+    if t < r.slower + 1000000 { return false }
+    r.now = rate
+    r.slower = 0
+    true
+}
+
+/// What to tell the encoder, so that a second of pictures has `bits`.
+fn Rhythm.share(r: Rhythm, bits: u64) -> u64 { bits * r.planned / r.now }
+
+test "bits are shared by how many pictures come" {
+    let r = Rhythm.new(240)
+    let t: u64 = 0
+    for _ in 0..160 { t += 12500; let _ = r.beat(t) }
+    assert r.now == 80 && r.share(80000000) == 240000000
+    // A game starts: within seven pictures each gets fewer
+    for _ in 0..7 { t += 4166; let _ = r.beat(t) }
+    assert r.now >= 239 && r.share(80000000) < 81000000
+    // Very few still count as 60
+    for _ in 0..40 { t += 100000; let _ = r.beat(t) }
+    assert r.now == 60
+    // A screen with 60 never changes anything
+    let s = Rhythm.new(60)
+    for i in 0..300u64 { assert !s.beat(i * 16667 + i % 3 * 4000) }
+    assert s.share(30000000) == 30000000
+}
+
+test "the highest speed is found in the card's list" {
+    assert highest("0: 25Mhz\n1: 1250Mhz *\n2: 2934Mhz\n") is .Some(n) && n == 2
+    assert highest("0: 2934Mhz *\n") is .None && highest("") is .None
+}
