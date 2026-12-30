@@ -4,7 +4,7 @@ Updated 29 December 2026, for 0.10.0. Milestones 1 to 4 are built and in use on 
 
 **Name:** Mesmer since 27 December 2026, before that Blood Remote. What you see has the new name. The folder in Program Files, the service `BloodRemote`, the mouse driver, `~/.blood-remote` and the app's identifier `local.blood-remote.viewer` keep the old one, so that updates find the pairing.
 
-**Versions:** in git since 28 December 2026, in `~/Dev/mesmer` and only on this Mac. The first commit is the state before version numbers. The release number is in `remote/core/version.blood`, and the build number is the number of commits. The [README](remote/README.md#which-version-is-it) has the rest.
+**Versions:** in git since 28 December 2026, in `~/Dev/mesmer` on the Mac. Since 30 December 2026 also in a private repository on GitHub, for the work on the Linux PC. The first commit is the state before version numbers. The release number is in `remote/core/version.blood`, and the build number is the number of commits. The [README](remote/README.md#which-version-is-it) has the rest.
 
 ## Goal
 
@@ -520,7 +520,7 @@ How the PC does it (`server/asking.blood` looks, `server/unlock.blood` types):
 
 #### A Linux server (begun 29 December 2026)
 
-The user's PC runs Fedora from a live system, with GNOME on Wayland. It has a Radeon RX 7900 XTX with the monitor on it, and Intel graphics. On the branch `linux-server`.
+The user's PC runs Fedora with GNOME on Wayland, first from a live system and by 30 December 2026 installed. It has a Radeon RX 7900 XTX with the monitor on it, and Intel graphics. On the branch `linux-server`.
 
 - **Picture:** straight from the graphics driver, as administrator, so it also covers the lock screen. The [test](experiments/f_linux_screen/README.md) worked on the PC: about half a millisecond to take a picture and convert it on the card.
 - **Video:** AV1, because Fedora's drivers leave out encoding H.264 and HEVC. Angiogram does it through VA-API, and the picture never leaves the card. The Mac app decodes AV1 on its video chip, which takes an M3 or later. A bit in each frame says that it's AV1.
@@ -562,7 +562,8 @@ Asked for by the user, for after the Linux server's clipboard. Nothing is built.
 - **After a restart** the disk is locked if FileVault is on, and no program of ours can run. Since macOS 26, a login over SSH with the password unlocks it (`man apple_ssh_and_filevault`), if Remote Login is on. That's the user's tip. It doesn't sign in to the desktop, so the sign-in screen still has to be shown and typed into.
 - **The lock and sign-in screens** are the uncertain part. Developers report empty pictures and ignored input there, depending on the version of macOS.
 - **Order:** a small test of capture, encoding and input; a server for someone who's signed in; sound, copying and HDR; then the sign-in screen as an experiment of its own.
-- **To see it from** a PC there would have to be a viewer for Windows or Linux. From another Mac, the one there is does.
+- **To see it from the Linux PC,** a chat there builds a Linux client at the same time. [LINUX-CLIENT.md](LINUX-CLIENT.md) says who does what.
+- **What the two need from each other:** Macs can't encode AV1, and on AMD's cards angiogram can only decode AV1 and VP9 on the card so far. So the Linux client needs H.264 on the card too, which is work in angiogram.
 
 #### HDR (28 December 2026)
 
