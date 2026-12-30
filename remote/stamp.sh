@@ -1,6 +1,6 @@
 #!/bin/zsh
 # stamp.sh FOLDER [server | linux]: copy the source there with the build number filled in, ready to build. Prints the version.
-# With "server" (for Windows) or "linux", the Mac's part and the other server stay out. Only that one needs a package from elsewhere, so the PC has nothing to fetch.
+# With "server" (for Windows) or "linux", the Mac's part and the other server stay out. Windows needs no package from elsewhere, so the PC has nothing to fetch.
 # The number counts the commits, and "changed" means that something wasn't committed.
 set -e
 to="${1:?Which folder?}"; mkdir -p "$to"; to="${to:A}"
@@ -10,7 +10,8 @@ cd "${0:A:h}"
 build="$(git rev-list --count HEAD), $(git rev-parse --short=7 HEAD)"
 [[ -z "$(git status --porcelain -- .)" ]] || build="$build, changed"
 other=linux; [[ "$2" != linux ]] || other=server
-leave=(); [[ -z "$2" ]] || leave=(':!viewer' ':!icon' ":!$other" ':!package.lock')
+leave=(); [[ -z "$2" ]] || leave=(':!viewer' ':!icon' ":!$other")
+[[ "$2" != server ]] || leave+=(':!package.lock')
 git ls-files -co --exclude-standard -- . $leave | rsync -a --files-from=- ./ "$to/"
 [[ -z "$2" ]] || perl -pi -e 's/, "(viewer|icon|'$other')"//g' "$to/workspace.blood"
 perl -pi -e "s/^const BUILD: str = \".*\"/const BUILD: str = \"$build\"/" "$to/core/version.blood"
