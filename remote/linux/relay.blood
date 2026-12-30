@@ -2,13 +2,14 @@
 /// can't open a file, see the screen or press a key. It calls the viewer, so the firewall can stay closed to incoming traffic.
 namespace linux
 
-/// Nobody has this number. Linux needs no name for it.
-const NOBODY: u32 = 64780
-/// An empty folder that nobody can write to, and all that the network part gets to see.
+/// Nobody has these numbers. Linux needs no names for them. One is for the network part, and one for the part with the keys.
+pub const NOBODY: u32 = 64780
+pub const NOBODY_ELSE: u32 = 64781
+/// An empty folder that nobody can write to, and all that those parts get to see.
 const CELL: str = "/run/mesmer"
 
-/// Give up every right for good.
-pub fn drop_rights() needs { C, std.sys.Fs } fails { Trouble } {
+/// Give up every right for good, and be user `who`.
+pub fn drop_rights(who: u32) needs { C, std.sys.Fs } fails { Trouble } {
     let step = "make an empty folder"
     try {
         if !std.sys.Fs.exists(CELL)? { std.sys.Fs.create_dir_mode(CELL, 0o755)? }
@@ -16,8 +17,8 @@ pub fn drop_rights() needs { C, std.sys.Fs } fails { Trouble } {
         let _ = C.shut_in(with_zero(CELL))?
         let _ = C.go(with_zero("/"))?
         let _ = C.groups(0, 0)?
-        let _ = C.be_group(NOBODY, NOBODY, NOBODY)?
-        let _ = C.be_user(NOBODY, NOBODY, NOBODY)?
+        let _ = C.be_group(who, who, who)?
+        let _ = C.be_user(who, who, who)?
         // No program it starts can get any back, nobody may look inside, and it ends when the screen part does
         let _ = C.rule(38, 1, 0, 0, 0)?
         let _ = C.rule(4, 0, 0, 0, 0)?
@@ -28,13 +29,18 @@ pub fn drop_rights() needs { C, std.sys.Fs } fails { Trouble } {
     }
     // This has to fail
     let still = try { let _ = C.be_user(0, 0, 0)?; true } catch { std.os.Errno { .. } => false }
-    if still || C.user() != NOBODY { fail Trouble { step: "give up its rights", code: 0 } }
+    if still || C.user() != who { fail Trouble { step: "give up its rights", code: 0 } }
 }
+
+/// The ways to the part that sees the screen, and to the one that presses keys.
+struct Parts { screen: Line, hands: Line }
 
 /// The connection to one viewer. `places` are the Mac's addresses, called in turn. `hellos` are the latest calls that nobody has answered.
 struct Link { me: [u8; 32], peer: [u8; 32], to: std.sys.SocketAddr, places: Vec<std.sys.SocketAddr>, tries: u64, hellos: Vec<(std.sys.SocketAddr, remote.Handshake)>, session: remote.Session, live: bool, asked: u64, heard: u64, outbox: remote.Outbox, again: u64, unsent: u64, id: u32, hands: remote.InputIn
     /// How the network is doing, the share of the bitrate that the screen part knows of, all of it, and how many bits went out.
-    health: remote.Governor, told: u64, full: u64, bits: u64
+    health: remote.Governor, told: u64, full: u64, bits: u64,
+    /// How many connections there have been. A frame that was meant for an earlier one is of no use.
+    turns: u64
 }
 
 /// Send a packet. False if Linux wouldn't take it, which is no problem: lost pieces are asked for again.
@@ -63,16 +69,16 @@ fn Link.call(mut l: Link, fd: std.os.Fd) needs { std.sys.Net, std.sys.Random, st
 }
 
 /// Handle everything the viewer has sent. Strangers and damaged packets get no answer and no line in the output.
-fn Link.listen(mut l: Link, fd: std.os.Fd, mut screen: Line) needs { std.sys.Net, std.sys.Clock, C } {
+fn Link.listen(mut l: Link, fd: std.os.Fd, mut parts: Parts) needs { std.sys.Net, std.sys.Clock, C } {
     let b = std.bytes.Bytes.with_capacity(2048)
     for _ in 0..256 {
         b.clear()
         let from = std.sys.Net.recv_from(fd, mut b, 2048) ?? return
-        if from.len > 0 { l.handle(fd, mut screen, b.view_of()) ?? () }
+        if from.len > 0 { l.handle(fd, mut parts, b.view_of()) ?? () }
     }
 }
 
-fn Link.handle(mut l: Link, fd: std.os.Fd, mut screen: Line, p: [u8]) needs { std.sys.Net, std.sys.Clock, C } fails { remote.BadPacket } {
+fn Link.handle(mut l: Link, fd: std.os.Fd, mut parts: Parts, p: [u8]) needs { std.sys.Net, std.sys.Clock, C } fails { remote.BadPacket } {
     if p[0] == remote.REPLY {
         // Where it came from can be faked, but only the right call fits
         let hit: Option<(std.sys.SocketAddr, remote.Keys)> = .None
@@ -92,9 +98,11 @@ fn Link.handle(mut l: Link, fd: std.os.Fd, mut screen: Line, p: [u8]) needs { st
         l.unsent = 0
         l.health = remote.Governor.new()
         l.told = 1000
-        screen.send(N_LOG, std.bytes.of_str("Viewer connected at ${to.ip()}"))
-        // The screen part lets go of everything and starts with a complete picture
-        screen.send(N_LIVE, [1])
+        l.turns += 1
+        parts.screen.send(N_LOG, std.bytes.of_str("Viewer connected at ${to.ip()}"))
+        // One lets go of everything, and the other starts with a complete picture
+        parts.hands.send(N_LIVE, [1])
+        parts.screen.send(N_LIVE, [1])
         // Any message tells the viewer that the new keys work
         l.send(fd, [remote.MSG_PING])?
         return
@@ -103,7 +111,7 @@ fn Link.handle(mut l: Link, fd: std.os.Fd, mut screen: Line, p: [u8]) needs { st
     let m = l.session.open(p)?
     l.heard = now()
     if m.len() == 0 { return }
-    if m[0] == remote.MSG_NEED_KEY { screen.send(N_NEED_KEY, []) }
+    if m[0] == remote.MSG_NEED_KEY { parts.screen.send(N_NEED_KEY, []) }
     if m[0] == remote.MSG_REPORT {
         l.health.hear(m, l.session.sent, l.bits, l.full, now())
         let s = l.health.share
@@ -114,16 +122,16 @@ fn Link.handle(mut l: Link, fd: std.os.Fd, mut screen: Line, p: [u8]) needs { st
             b.push_u16_le(s.to_u16())
             b.push_u16_le((l.health.pause / 1000).to_u16())
             l.health.pause = 0
-            screen.send(N_SHARE, b.view_of())
+            parts.screen.send(N_SHARE, b.view_of())
         }
     }
     if m[0] == remote.MSG_AGAIN { for part in l.outbox.find(m) { l.again += 1; l.send(fd, part)? } }
     if m[0] == remote.MSG_INPUT || m[0] == remote.MSG_MOVE {
-        for e in l.hands.take(m) { let (p, place) = e.plain(); screen.send(N_EVENT, pack_event(p, place)) }
+        for e in l.hands.take(m) { let (p, place) = e.plain(); parts.hands.send(N_EVENT, pack_event(p, place)) }
         if m[0] == remote.MSG_INPUT { l.send(fd, l.hands.confirmation())? }
     }
     if m[0] == remote.MSG_ABOUT { l.send(fd, remote.pack_version())? }
-    if m[0] == remote.MSG_BYE { l.gone("Viewer closed", 0, mut screen) }
+    if m[0] == remote.MSG_BYE { l.gone("Viewer closed", 0, mut parts) }
     if m[0] == remote.MSG_PING && m.len() == 9 {
         let b = std.bytes.Bytes.with_capacity(17)
         b.push_byte(remote.MSG_PONG)
@@ -133,19 +141,20 @@ fn Link.handle(mut l: Link, fd: std.os.Fd, mut screen: Line, p: [u8]) needs { st
     }
 }
 
-fn Link.gone(mut l: Link, why: str, how: u8, mut screen: Line) needs { C } {
+fn Link.gone(mut l: Link, why: str, how: u8, mut parts: Parts) needs { C } {
     l.live = false
     l.tries = 0
-    screen.send(N_LIVE, [how])
-    screen.send(N_LOG, std.bytes.of_str("$why. Of ${l.session.sent} packets, ${l.again} were sent again and Linux refused ${l.unsent}"))
+    parts.hands.send(N_LIVE, [how])
+    parts.screen.send(N_LIVE, [how])
+    parts.screen.send(N_LOG, std.bytes.of_str("$why. Of ${l.session.sent} packets, ${l.again} were sent again and Linux refused ${l.unsent}"))
 }
 
 /// Notice a silent viewer. Keys are released soon, the rest of the connection gets more time.
-fn Link.watch(mut l: Link, mut screen: Line) needs { std.sys.Clock, C } {
+fn Link.watch(mut l: Link, mut parts: Parts) needs { std.sys.Clock, C } {
     if !l.live { return }
     let t = now()
-    if t > l.heard + 1500000 { for e in l.hands.let_go() { screen.send(N_EVENT, pack_event(e, false)) } }
-    if t > l.heard + 5000000 { l.gone("Viewer gone", 2, mut screen) }
+    if t > l.heard + 1500000 { for e in l.hands.let_go() { parts.hands.send(N_EVENT, pack_event(e, false)) } }
+    if t > l.heard + 5000000 { l.gone("Viewer gone", 2, mut parts) }
 }
 
 fn Link.send(mut l: Link, fd: std.os.Fd, m: [u8]) needs { std.sys.Net } fails { remote.BadPacket } {
@@ -160,31 +169,34 @@ const PACE: u64 = 500
 const BURST: u64 = 64
 
 /// Pass on what the screen part made.
-fn Link.pass(mut l: Link, fd: std.os.Fd, n: Note) needs { std.sys.Net, std.sys.Clock } fails { remote.BadPacket } {
+fn Link.pass(mut l: Link, fd: std.os.Fd, n: Note, mut parts: Parts) needs { std.sys.Net, std.sys.Clock, C } fails { remote.BadPacket } {
     if n.kind == N_FULL && n.body.len() == 4 { l.full = std.bytes.load_u32_le(n.body, 0).to_u64() }
     if n.kind == N_PACE && n.body.len() == 5 { l.send(fd, n.body)? }
     if n.kind != N_FRAME || !l.live { return }
     let .Some(info) = unpack_frame(n.body, l.id) else { return }
     let video = n.body.view_of()[25..n.body.len()]
-    let parts = remote.split_frame(info, video)
-    let since = now()
+    let pieces = remote.split_frame(info, video)
+    // Kept in case some get lost. The viewer may ask for them before all are sent.
+    l.outbox.keep(l.id, pieces.clone())
+    l.id += 1
+    let (since, turn) = (now(), l.turns)
     let (sent, bits): (u64, u64) = (0, 0)
-    for m in parts {
+    for m in pieces {
         l.send(fd, m)?
         sent += 1
         bits += m.len() * 8
-        if sent > BURST { while now() < since + bits / PACE {} }
+        // Keys and clicks don't wait for it
+        if sent > BURST { while now() < since + bits / PACE { l.listen(fd, mut parts) } }
+        // The viewer may have left or called anew
+        if !l.live || l.turns != turn { return }
     }
     for m in remote.spare_pieces(info, video, l.health.spare()) { l.send(fd, m)?; bits += m.len() * 8 }
     l.bits += bits
-    // Kept in case some get lost anyway
-    l.outbox.keep(l.id, parts)
-    l.id += 1
 }
 
-/// Runs until the screen part is gone. `line` leads there, and `secret` is this PC's key.
-pub fn run_relay(line: i32, secret: [u8; 32], mac: Mac) needs { std.sys.Net, std.sys.Random, std.sys.Clock, C } fails { std.os.Errno, std.sys.IoError, std.Malformed, remote.BadPacket } {
-    let screen = Line.new(line)
+/// Runs until another part is gone. The lines lead to the screen part and to the one with the keys. `secret` is this PC's key.
+pub fn run_relay(line: i32, keys: i32, secret: [u8; 32], mac: Mac) needs { std.sys.Net, std.sys.Random, std.sys.Clock, C } fails { std.os.Errno, std.sys.IoError, std.Malformed, remote.BadPacket } {
+    let parts = Parts { screen: Line.new(line), hands: Line.new(keys) }
     let places: Vec<std.sys.SocketAddr> = []
     for a in mac.places { places.push(std.sys.SocketAddr.parse_ip(a, remote.PORT)?) }
     let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?
@@ -193,13 +205,15 @@ pub fn run_relay(line: i32, secret: [u8; 32], mac: Mac) needs { std.sys.Net, std
     // Room for a whole big frame. Linux may give less, and then lost pieces are sent again.
     let _ = C.option(fd.borrow().raw_fd(), 1, 7, [0, 0, 64, 0], 4)
     let raw = fd.borrow().raw_fd()
-    let l = Link { me: secret, peer: remote.arr32(remote.unhex(mac.key)?), to: places[0], places, tries: 0, hellos: [], session: remote.Session.unused(), live: false, asked: 0, heard: 0, outbox: remote.Outbox.new(), again: 0, unsent: 0, id: 0, hands: remote.InputIn.new(), health: remote.Governor.new(), told: 1000, full: 30000000, bits: 0 }
+    let l = Link { me: secret, peer: remote.arr32(remote.unhex(mac.key)?), to: places[0], places, tries: 0, hellos: [], session: remote.Session.unused(), live: false, asked: 0, heard: 0, outbox: remote.Outbox.new(), again: 0, unsent: 0, id: 0, hands: remote.InputIn.new(), health: remote.Governor.new(), told: 1000, full: 30000000, bits: 0, turns: 0 }
     // Frame numbers must not wrap around, so start afresh long before
-    while !screen.broken && l.id < 4000000000 {
-        wait_for_any([raw, line], 50)
+    while !parts.screen.broken && !parts.hands.broken && l.id < 4000000000 {
+        wait_for_any([raw, line, keys], 50)
         l.call(fd)?
-        l.listen(fd, mut screen)
-        l.watch(mut screen)
-        for n in screen.take() { l.pass(fd, n)? }
+        l.listen(fd, mut parts)
+        l.watch(mut parts)
+        for n in parts.screen.take() { l.pass(fd, n, mut parts)? }
+        // It never says anything, but this notices when it's gone
+        let _ = parts.hands.take()
     }
 }

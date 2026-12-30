@@ -1,15 +1,18 @@
-/// The part that sees the screen and presses keys. It never touches the network.
+/// The part that sees the screen. It never touches the network.
 namespace linux
 
-/// Bits per second for a good network. The network part says how much of it there's room for.
+/// Bits per second on a good network, for screens of up to `PLAIN` dots. Larger ones get more. The network part says how much
+/// of it there's room for.
 const BITRATE: u64 = 30000000
+const PLAIN: u64 = 3840 * 1080
+const MOST_BITS: u64 = 80000000
 /// After motion stops, a few repeats sharpen the still picture.
 const REPEATS: u64 = 6
 /// A picture that stays is sent again after this long, in microseconds. Linux's text screens draw into the same one all the time.
 const STILL: u64 = 500000
 
 /// `share` is how much of the bitrate to use, in thousandths.
-struct Seat { relay: Line, hands: Hands, live: bool, need_key: bool, share: u64, pause_until: u64 }
+struct Seat { relay: Line, live: bool, need_key: bool, share: u64, pause_until: u64 }
 
 /// Do what the network part passed on. Waits up to `ms` for something.
 fn Seat.listen(mut s: Seat, ms: i32) needs { std.sys.Stdio, std.sys.Clock, C } {
@@ -17,7 +20,6 @@ fn Seat.listen(mut s: Seat, ms: i32) needs { std.sys.Stdio, std.sys.Clock, C } {
     for n in s.relay.take() {
         if n.kind == N_LOG { say(std.text.from_utf8_lossy(n.body)) }
         if n.kind == N_LIVE {
-            s.hands.release()
             s.live = n.body == [1]
             s.need_key = true
             s.share = 1000
@@ -28,11 +30,24 @@ fn Seat.listen(mut s: Seat, ms: i32) needs { std.sys.Stdio, std.sys.Clock, C } {
             s.share = std.bytes.load_u16_le(n.body, 0).to_u64()
             s.pause_until = now() + std.bytes.load_u16_le(n.body, 2).to_u64() * 1000
         }
-        if n.kind == N_EVENT && unpack_event(n.body) is .Some((e, place)) { s.hands.act(e, place) }
     }
 }
 
-fn part_of(share: u64) -> u64 { std.num.max(BITRATE * share / 1000, 100000) }
+/// All the bits per second for a screen. Four times the dots don't need four times the bits, as neighbors look alike. So it's
+/// the number of dots to the power of three quarters: not quite three times.
+fn bits_for(w: u64, h: u64) -> u64 {
+    let more = (w * h).to_f64() / PLAIN.to_f64()
+    if more <= 1.0 { return BITRATE }
+    std.num.min((BITRATE.to_f64() * more.sqrt() * more.sqrt().sqrt()).to_u64(), MOST_BITS)
+}
+
+test "larger screens get more bits, within reason" {
+    assert bits_for(1920, 1080) == 30000000 && bits_for(3840, 1080) == 30000000
+    assert bits_for(3840, 2160) > 50000000 && bits_for(3840, 2160) < 51000000
+    assert bits_for(7680, 2160) == 80000000 && bits_for(8192, 4352) == 80000000
+}
+
+fn part_of(full: u64, share: u64) -> u64 { std.num.max(full * share / 1000, 100000) }
 
 fn gap(from: u64, to: u64) -> u32 { if to > from { (to - from).to_u32() } else { 0 } }
 
@@ -42,12 +57,16 @@ fn Seat.stream(mut s: Seat, mut told: str) needs { std.sys.Stdio, std.sys.Clock,
     defer screen.close()
     // The encoder wants even numbers
     let (w, h) = (screen.w / 2 * 2, screen.h / 2 * 2)
+    let full = bits_for(w, h)
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_u32_le(full.to_u32())
+    s.relay.send(N_FULL, b.view_of())
     let share = s.share
-    let e = angiogram.open_encoder(angiogram.Options { width: w, height: h, codec: .Av1, bitrate: part_of(share), rate: screen.rate, key_seconds: 3600, live: true, card: screen.node })?
+    let e = angiogram.open_encoder(angiogram.Options { width: w, height: h, codec: .Av1, bitrate: part_of(full, share), rate: screen.rate, key_seconds: 3600, live: true, card: screen.node })?
     defer e.close()
     let round = Round.new()
     defer round.close()
-    let about = "Screen ${w}x$h, sending it as AV1 at up to ${BITRATE / 1000000} Mbps, planned for ${screen.rate} frames per second, from graphics card ${screen.node}"
+    let about = "Screen ${w}x$h, sending it as AV1 at up to ${full / 1000000} Mbps, planned for ${screen.rate} frames per second, from graphics card ${screen.node}"
     s.need_key = true
     let last: u32 = 0
     let (repeats, sent_at, dark): (u64, u64, u64) = (0, 0, 0)
@@ -55,10 +74,9 @@ fn Seat.stream(mut s: Seat, mut told: str) needs { std.sys.Stdio, std.sys.Clock,
     // Times only go up
     let stamp: i64 = 0
     loop {
-        // Short waits. A key or a click ends them early.
         s.listen(1)
         if !s.live || s.relay.broken { return }
-        if s.share != share { share = s.share; e.set_bitrate(part_of(share))? }
+        if s.share != share { share = s.share; e.set_bitrate(part_of(full, share))? }
         let t = now()
         if t >= counted + 1000000 {
             s.relay.send(N_PACE, remote.pack_pace(drew, sent))
@@ -106,13 +124,9 @@ fn Seat.stream(mut s: Seat, mut told: str) needs { std.sys.Stdio, std.sys.Clock,
 }
 
 /// Runs until the network part is gone.
-pub fn run_screen(line: i32) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, C, angiogram.Chip, std.Unsafe } fails { Trouble, remote.BadPacket } {
-    let hands = try { new_hands()? } catch { std.os.Errno { code } => fail Trouble { step: "make a keyboard and a mouse", code } }
-    let s = Seat { relay: Line.new(line), hands, live: false, need_key: true, share: 1000, pause_until: 0 }
+pub fn run_screen(line: i32) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, C, angiogram.Chip, std.Unsafe } fails { remote.BadPacket } {
+    let s = Seat { relay: Line.new(line), live: false, need_key: true, share: 1000, pause_until: 0 }
     let nothing = blank()?
-    let full = std.bytes.Bytes.with_capacity(4)
-    full.push_u32_le(BITRATE.to_u32())
-    s.relay.send(N_FULL, full.view_of())
     say("Calling the Mac. Press Ctrl+C to stop.")
     let problem = ""
     let told = ""
@@ -133,9 +147,8 @@ pub fn run_screen(line: i32) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, C
         failed = now()
         if !again { s.listen(20); continue }
         s.relay.send(N_FRAME, nothing)
-        // Keys and moves go on, and may wake the screen
+        // A key or a move may wake the screen
         let until = now() + 500000
         while s.live && !s.relay.broken && now() < until { s.listen(100) }
     }
-    s.hands.release()
 }

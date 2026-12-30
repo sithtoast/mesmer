@@ -18,16 +18,19 @@ pub fn blank() -> Vec<u8> fails { remote.BadPacket } {
     pack_frame(info, remote.unhex(BLANK)?)
 }
 
-/// Start both parts. The network part comes first, so that it never has anything of the other.
+/// Start all three parts. The network part comes first, so that it never has anything of the others.
 fn start() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Clock, C, angiogram.Chip, std.Unsafe }
     fails { Trouble, std.sys.IoError, std.os.Errno, std.Malformed, remote.BadPacket } {
     let .Some((secret, mac)) = load()? else { say("Not paired yet. Open Mesmer on the Mac, and run here:  sudo ./mesmer pair MAC-ADDRESS..."); return 1 }
-    let both: [i32; 2] = [0; 2]
+    // Two ways from the network part: to the screen, which is this part, and to the keys
+    let (seen, pressed): ([i32; 2], [i32; 2]) = ([0; 2], [0; 2])
     // Local, one long stream, not inherited by other programs
-    let _ = C.pair(1, 0x80001, 0, mut both)?
+    let _ = C.pair(1, 0x80001, 0, mut seen)?
+    let _ = C.pair(1, 0x80001, 0, mut pressed)?
     if C.fork()? == 0 {
-        let _ = C.close(both[0])
-        try { drop_rights()?; run_relay(both[1], secret, mac)? } catch {
+        let _ = C.close(seen[0])
+        let _ = C.close(pressed[0])
+        try { drop_rights(NOBODY)?; run_relay(seen[1], pressed[1], secret, mac)? } catch {
             Trouble { step, code } => say("The network part stopped: could not $step ($code)")
             std.sys.IoError { path, .. } => say("The network part stopped: $path")
             std.os.Errno { code } => say("The network part stopped ($code)")
@@ -35,9 +38,16 @@ fn start() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Net,
         }
         C.leave(1)
     }
-    let _ = C.close(both[1])
-    run_screen(both[0])?
-    say("The network part is gone, so this stops too.")
+    let _ = C.close(seen[1])
+    let _ = C.close(pressed[1])
+    if C.fork()? == 0 {
+        let _ = C.close(seen[0])
+        try { run_hands(pressed[0])? } catch { Trouble { step, code } => say("The part with the keys stopped: could not $step ($code)") }
+        C.leave(1)
+    }
+    let _ = C.close(pressed[0])
+    run_screen(seen[0])?
+    say("Another part is gone, so this stops too.")
     1
 }
 

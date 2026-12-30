@@ -148,3 +148,19 @@ pub fn Hands.release(mut h: Hands) needs { C } {
     h.keys = []
     h.held = []
 }
+
+/// The part that presses keys and moves the mouse. It's on its own so that nothing keeps it waiting, such as a large picture that's
+/// being encoded. Once it has its devices, it gives up every right as well. Runs until the network part is gone.
+pub fn run_hands(line: i32) needs { C, std.sys.Fs } fails { Trouble } {
+    let hands = try { new_hands()? } catch { std.os.Errno { code } => fail Trouble { step: "make a keyboard and a mouse", code } }
+    drop_rights(NOBODY_ELSE)?
+    let relay = Line.new(line)
+    while !relay.broken {
+        wait_for_any([line], 1000)
+        for n in relay.take() {
+            if n.kind == N_LIVE { hands.release() }
+            if n.kind == N_EVENT && unpack_event(n.body) is .Some((e, place)) { hands.act(e, place) }
+        }
+    }
+    hands.release()
+}

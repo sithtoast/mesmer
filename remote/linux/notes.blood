@@ -1,4 +1,4 @@
-/// Messages between the part that handles the network and the part that sees the screen, over a pair of sockets.
+/// Messages between the part that handles the network and the other two, over pairs of sockets.
 /// They look the same as on Windows.
 namespace linux
 
