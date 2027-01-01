@@ -313,3 +313,7 @@ Put that `server.exe` in `out` on the Mac, and `./pack-pc.sh` makes `out/mesmer-
 | `server` | Windows: the service, screen capture, encoding, recording sound, sending, pressing keys, moving the mouse and showing a controller |
 | `icon` | Draws the app's icon while `make-app.sh` runs |
 | `viewer` | Mac: key storage, receiving, decoding, drawing, playing sound, reading the keyboard, mouse and controllers |
+
+## License
+
+[MIT](../LICENSE).
