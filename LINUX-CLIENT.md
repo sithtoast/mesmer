@@ -94,4 +94,17 @@ Things about Blood that cost time here:
 4. **What makes it useful every day:** resolution, the pointer's picture, sound, copy and paste, a list of computers.
 5. HDR.
 
+## To measure first: drawing with ferritin
+
+The user wants numbers before deciding how the client draws (1 January 2027). This is a trial, for step 2 of the order above.
+
+- **What it is:** [ferritin](https://github.com/sithtoast/ferritin) 0.3.5, the user's own public package for drawing. `ferritin.any` draws with Vulkan on Linux, and its tests passed on a Radeon like this one under Fedora 45. Its guide has a part about Linux.
+- **What speaks against it:** converting the colors takes a small shader of ours, and all code of the product is Blood. **That rule still holds.** The trial may have one, in `experiments`, and not in `remote/linux-viewer`. The user decides after seeing the numbers.
+- **What it can't do on Linux:** open a window, hear keys and the mouse, or show HDR. It draws in windows of X11 only, which GNOME shows through Xwayland. Pictures have to be copied from the computer's memory to the card.
+- **Compare it with a way without a shader:** a Wayland window that hands GNOME the picture as it is (`NV12`), if GNOME takes that. Look into it, as it isn't known yet.
+- **Measure for both,** at 1920x1080 and at 3840x2160: from the decoded picture to handing it over, from there to the screen, as the middle and the slowest 1%, and how much the processor does. Say how each was measured and what it leaves out, such as the time the monitor takes.
+- **Use pictures made for the test,** in a window of its own. Ask before changing the resolution or going to full screen.
+
+Then stop, and give the user the numbers in a small table with what you'd choose.
+
 Work in small steps, and let the user try each one. Test without the real desktop where possible. Commit to `linux-client` as you go and push that branch, so that a problem with the PC costs nothing.
