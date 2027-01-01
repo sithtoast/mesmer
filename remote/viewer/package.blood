@@ -344,6 +344,7 @@ Package {
             "setEDRMetadata:",
             "HDR10MetadataWithMinLuminance:maxLuminance:opticalOutputScale:",
             "maximumPotentialExtendedDynamicRangeColorComponentValue",
+            "maximumExtendedDynamicRangeColorComponentValue",
         ]
         macos: Link { frameworks: ["CoreFoundation", "CoreVideo", "QuartzCore", "Metal", "AppKit", "CoreImage", "CoreGraphics", "Security", "SystemConfiguration", "AudioToolbox", "ImageIO", "GameController"] }
     }
