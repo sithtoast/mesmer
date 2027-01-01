@@ -78,7 +78,7 @@ At the bottom left of the picture is a strip like the one in Mac OS 9. Each icon
 | Lock | Yellow while the PC is locked and you saved its PIN. Then a click unlocks it with Touch ID. Open while the PC isn't locked, crossed out without a PIN | Unlock with Touch ID, and keeping the PIN |
 
 - **Fold it** with the tab at its right end or the box at its left. Click the tab to unfold it. Mesmer remembers which it was, and folds it by itself while a game has the mouse.
-- **Stats for Nerds** opens a small window on the strip: the picture's size and speed, the delay at each step, how much arrives, and how much gets lost on the way. The delays stay as they were while nothing moves. It stays open in games and in full screen, until you click its box or choose it again. It's also under **Mesmer**, and works without the strip.
+- **Stats for Nerds** opens a small window on the strip: the picture's size and speed, whether it's in HDR, how bright the PC's screen and this one can go, the delay at each step, how much arrives, and how much gets lost on the way. The delays stay as they were while nothing moves. It stays open in games and in full screen, until you click its box or choose it again. It's also under **Mesmer**, and works without the strip.
 - **Take it away** with **Mesmer > Show Control Strip**. Everything in it is also in the menus at the top of the screen.
 - **Clicks on it stay on the Mac.** With a menu open, the next click elsewhere only closes that menu, and so does Escape.
 - **It adds no delay** that we could measure, in a window or in full screen.
@@ -211,6 +211,7 @@ If the PC's screen is in HDR, Mesmer sends HDR, and the Mac shows it. There's no
 
 - **White matches.** What Windows shows as plain white is the Mac's plain white, however bright "SDR content brightness" is set in Windows. Games and films go above that, as far as the Mac's screen can.
 - **Turn it off** with **Resolution > HDR if the PC Uses It**. The PC then sends plain color, also from a screen in HDR: everything up to plain white looks as it should, and what's brighter becomes plain white.
+- **To see how bright it gets,** open [Stats for Nerds](#the-control-strip). Both screens are in times plain white. If the PC's brightest is more than this screen can show right now, macOS dims the brightest parts to fit.
 - **If HDR doesn't work on the PC,** it sends plain color by itself, and its log says why. The software encoder never sends HDR.
 - **To see what the graphics card can do,** run `.\server.exe check` on the PC. It sends known colors through every way to HDR video and compares what comes out. While connected, the server uses the first way that gets them all right. If there's none, it uses one that is only wrong for colors that plain color can't show either.
 

@@ -601,7 +601,7 @@ fn watch(all: Vec<Pairing>, fd: std.os.Fd, seconds: u64, lose: u64, pair: bool)
             let seen = choice
             if win.captured { seen.open = false }
             strip.show(Facts { choice: seen, live: d.live, about: about_pc(pc_version, d.live), now: stats.now, drawn, sent,
-                shining: d.live && info.hdr, can_glow: win.can_glow(), lit: glow.on, game, pad: gamepad.name.clone(), pcs: book.names(), which: book.now, zoom: win.lens.tenths(), pin: key.saved, locked: key.locked() }, choice.strip, win)
+                shining: d.live && info.hdr, can_glow: win.can_glow(), lit: glow.on, brightest: glow.peak.to_u64() * 10 / remote.WHITE.to_u64(), reach: win.reach(), game, pad: gamepad.name.clone(), pcs: book.names(), which: book.now, zoom: win.lens.tenths(), pin: key.saved, locked: key.locked() }, choice.strip, win)
         }
         // Not when it only takes a moment. The PC's call is shown at once.
         if cover.shown && (if cover.waiting { t > noticed + 0.1 || d.live } else { t > turned + 1.0 && !d.live }) { cover.wait(book.name(), d.live, win) }

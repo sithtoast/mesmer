@@ -77,10 +77,10 @@ const COMING: u64 = 3
 const ALL_STEPS: u64 = 6
 
 /// What the strip shows. `now` is the numbers, `drawn` and `sent` what the PC counted. `shining` is whether the picture is in HDR now, `can_glow` whether this
-/// screen can show it, and `lit` whether the PC's is in it.
+/// screen can show it, and `lit` whether the PC's is in it. `brightest` is the PC's brightest and `reach` what this screen can show right now, both in tenths of plain white.
 @derive(Eq)
 pub struct Facts { choice: Choice, live: bool, about: str, now: Figures, drawn: u64, sent: u64,
-    shining: bool, can_glow: bool, lit: bool, game: bool, pad: str,
+    shining: bool, can_glow: bool, lit: bool, brightest: u64, reach: u64, game: bool, pad: str,
     /// The names of the PCs, and which one this is.
     pcs: Vec<str>, which: u64,
     /// How much the picture is magnified, in tenths.
@@ -268,18 +268,22 @@ fn draw_menu(rows: Vec<Row>, over: Option<u64>) -> Dots {
 fn sheet_rows(f: Facts) -> Vec<(str, str)> {
     let n = f.now
     let timed = n.times[ALL_STEPS] > 0
-    let v: Vec<(str, str)> = [("Picture", if n.w == 0 { "–" } else { "${n.w} × ${n.h}" }), ("Shown here", "${n.fps} fps"), ("Drawn on the PC", "${f.drawn} fps"), ("Sent by the PC", "${f.sent} fps"), ("", "")]
+    let v: Vec<(str, str)> = [("Picture", if n.w == 0 { "–" } else { "${n.w} × ${n.h}" }), ("Shown here", "${n.fps} fps"), ("Drawn on the PC", "${f.drawn} fps"), ("Sent by the PC", "${f.sent} fps"),
+        ("HDR", if f.shining { "On" } else { "Off" }), ("PC's brightest", if f.lit { whites(f.brightest) } else { "–" }), ("This screen now", whites(f.reach)), ("", "")]
     let steps = ["Capture", "Convert", "Encode", "Network", "Decode", "Draw", "Total delay"]
     for i in 0..steps.len() { v.push((steps[i].clone(), if timed { "${ms(n.times[i])} ms" } else { "–" })) }
     for (name, value) in [("", ""), ("Arriving", "${n.speed / 10}.${n.speed % 10} Mbps"), ("Lost on the way", "${n.lost / 10}.${n.lost % 10}%")] { v.push((name.clone(), value.clone())) }
     if f.live { v } else { [(name.clone(), if name.is_empty() { "" } else { "–" }) for (name, _) in v] }
 }
 
+/// How many times brighter than plain white, from tenths.
+fn whites(n: u64) -> str { "${n / 10}.${n % 10} × white" }
+
 /// In dots: how wide that is, how high its title and its rows are, and how many rows it has.
 const SHEET: u64 = 136
 const TITLE: u64 = 13
 const LOW_ROW: u64 = 11
-const SHEET_ROWS: u64 = 15
+const SHEET_ROWS: u64 = 18
 /// Two of the rows are lines.
 const SHEET_TALL: u64 = TITLE + (SHEET_ROWS - 2) * LOW_ROW + 2 * THIN + 7
 
@@ -541,7 +545,7 @@ fn put(l: Obj, d: Dots, space: u64) needs { Art, Cf, Input, Sys, std.Unsafe } {
 }
 
 fn test_facts() -> Facts {
-    Facts { choice: read_choice(""), live: true, about: "The PC runs 1", now: Figures { w: 1920, h: 1200, fps: 82, times: [400, 300, 3000, 4000, 2000, 500, 13800], speed: 123, lost: 4 }, drawn: 84, sent: 84, shining: true, can_glow: true, lit: true, game: true, pad: "", pcs: ["Gaming PC", "VM"], which: 0, zoom: 23, pin: true, locked: .Some(false) }
+    Facts { choice: read_choice(""), live: true, about: "The PC runs 1", now: Figures { w: 1920, h: 1200, fps: 82, times: [400, 300, 3000, 4000, 2000, 500, 13800], speed: 123, lost: 4 }, drawn: 84, sent: 84, shining: true, can_glow: true, lit: true, brightest: 49, reach: 160, game: true, pad: "", pcs: ["Gaming PC", "VM"], which: 0, zoom: 23, pin: true, locked: .Some(false) }
 }
 
 fn test_grip() -> Grip {
@@ -681,7 +685,12 @@ test "the numbers fit, and say nothing while there's no PC" {
     let f = test_facts()
     let rows = sheet_rows(f)
     assert rows.len() == SHEET_ROWS && sheet_top(rows, SHEET_ROWS) + 4 == SHEET_TALL
-    assert rows[0].1 == "1920 × 1200" && rows[1].1 == "82 fps" && rows[7].1 == "3.0 ms" && rows[11].1 == "13.8 ms" && rows[13].1 == "12.3 Mbps" && rows[14].1 == "0.4%"
+    assert rows[0].1 == "1920 × 1200" && rows[1].1 == "82 fps" && rows[10].1 == "3.0 ms" && rows[14].1 == "13.8 ms" && rows[16].1 == "12.3 Mbps" && rows[17].1 == "0.4%"
+    assert rows[4].1 == "On" && rows[5].1 == "4.9 × white" && rows[6].1 == "16.0 × white"
+    // The PC's brightest is only known while its screen is in HDR
+    f.shining = false
+    f.lit = false
+    assert sheet_rows(f)[4].1 == "Off" && sheet_rows(f)[5].1 == "–" && sheet_rows(f)[6].1 == "16.0 × white"
     f.live = false
     for (name, value) in sheet_rows(f) { assert value == (if name.is_empty() { "" } else { "–" }) }
     let d = draw_sheet(rows)

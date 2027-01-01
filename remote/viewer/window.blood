@@ -86,6 +86,7 @@ pub extern service App {
     @objc("HDR10MetadataWithMinLuminance:maxLuminance:opticalOutputScale:") fn hdr10(c: Obj, least: f32, most: f32, scale: f32) -> Obj;
     /// How many times brighter than plain white this screen can get, if everything else allows it.
     @objc("maximumPotentialExtendedDynamicRangeColorComponentValue") fn headroom(s: Obj) -> f64;
+    @objc("maximumExtendedDynamicRangeColorComponentValue") fn reach(s: Obj) -> f64;
     @objc("presentedTime") fn presented(d: Obj) -> f64;
     @objc("width") fn width(t: Obj) -> u64;
     @objc("height") fn height(t: Obj) -> u64;
@@ -544,6 +545,10 @@ pub fn Window.color(mut s: Window, hdr: bool, peak: u16) needs { App, Gpu, Cf, s
 
 /// Whether the screen that the window is on can show HDR.
 pub fn Window.can_glow(s: Window) -> bool needs { App } { if App.screen(s.window) is .Some(d) { App.headroom(d) > 1.05 } else { false } }
+
+/// How many times brighter than plain white the screen can show something right now, in tenths. macOS changes it with the light in the room and the
+/// screen's brightness, and only raises it while something in HDR is shown.
+pub fn Window.reach(s: Window) -> u64 needs { App } { if App.screen(s.window) is .Some(d) { (std.num.max(App.reach(d), 1.0) * 10.0 + 0.5).to_u64() } else { 10 } }
 
 /// Match the window to the video's shape.
 pub fn Window.fit(mut s: Window, w: u64, h: u64) needs { App } {
