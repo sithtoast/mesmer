@@ -2,6 +2,8 @@
 
 A Windows service and a Mac app. You see and control the PC from the Mac, from its sign-in page on, while Windows' "only allow Windows Hello sign-in" setting stays on. Its sound plays on the Mac, a game controller connected to the Mac works in the PC's games, copied text, pictures and files are shared, and the PC can switch to a resolution that suits the Mac. The [plan](../PLAN.md) has the rest.
 
+This guide is about Windows. [A Linux PC](#a-linux-pc) has a part of its own.
+
 ## Set up the PC, once
 
 Open PowerShell with **Run as administrator**, in the folder with `server.exe`:
@@ -30,6 +32,25 @@ The Mac remembers up to 8 PCs. You see one at a time, and one Touch ID when you 
 - **Each PC has its own settings,** such as resolution, windows, sound and HDR. Mesmer opens the PC you used last.
 - **To rename or forget one,** choose **PC > Manage PCs**. That window lists them all, and you can switch and pair there too. The only PC can't be forgotten. A PC you paired before there was a list is called "My PC" at first.
 - **If the list can't be opened,** run `"out/Mesmer.app/Contents/MacOS/viewer" pair` to start a new one.
+
+## A Linux PC
+
+This is an early version. It has only run on one PC, with Fedora 45, GNOME on Wayland and an AMD Radeon RX 7900 XTX. It needs a graphics card that can encode AV1, and a Mac with an M3 or later.
+
+```
+chmod +x mesmer
+sudo ./mesmer pair 192.168.1.20
+sudo ./mesmer run
+```
+
+Use your Mac's address, which Mesmer on the Mac shows while it waits. Compare the 6-digit codes, as with Windows. `run` lets the Mac in until you press Ctrl+C there, or close that window. It doesn't start with the PC by itself.
+
+- **What works:** the picture, also of the lock screen, the keyboard and the mouse. With GNOME also the resolution, and copying text, pictures and files. Copying has only been tested without a real GNOME so far.
+- **What doesn't yet:** sound, HDR, the pointer's own picture, zoom, controllers, unlocking with Touch ID, and finding the Mac by its name.
+- **It runs as an administrator,** as it takes the picture from the graphics driver. The part that reads the network gives up those rights first.
+- **While you're connected to an AMD card,** its video part stays at full speed, which takes more power. It goes back when you disconnect.
+- **How fast it is:** `sudo ./mesmer run stats` says every 10 seconds how the graphics card is doing.
+- **Files from the Mac** are first kept in `~/.cache/mesmer`, and deleted when a viewer connects again. The keys are in `/etc/mesmer`.
 
 ## More than one address
 
@@ -305,15 +326,15 @@ blood build server.main --release --target windows-x64 -o server.exe
 
 Put that `server.exe` in `out` on the Mac, and `./pack-pc.sh` makes `out/mesmer-pc.zip`. It refuses a server that was built from another commit. Built without `stamp.sh`, a program calls itself "test build".
 
-**The Linux server** isn't part of releases yet. `./stamp.sh FOLDER linux` copies its source, and this builds it on the Mac:
+**The Linux server:** `./stamp.sh FOLDER linux` copies its source, and this builds it on the Mac:
 
 ```
 BLOOD_CC=... BLOOD_CPU=generic blood build linux.main --release --target x86_64-unknown-linux-gnu -o mesmer
 ```
 
-`BLOOD_CC` is a script that runs clang with `--sysroot` and `-fuse-ld=lld` on a folder with Linux's C library, as Heparin's `docker/build` does. On the PC, `sudo ./mesmer pair MAC-ADDRESS` and then `sudo ./mesmer run`. With `run stats`, it also says every 10 seconds how the graphics card is doing. Its keys are in `/etc/mesmer`. Copy and paste takes GNOME there. Files from the Mac are first kept in `~/.cache/mesmer` and deleted when a viewer connects again.
+`BLOOD_CC` is a script that runs clang with `--sysroot` and `-fuse-ld=lld` on a folder with Linux's C library, as Heparin's `docker/build` does.
 
-**A new release:** change the number in `core/version.blood`, commit, build both programs, and tag that commit, such as `git tag v0.6.0`.
+**A new release:** change the number in `core/version.blood`, commit, build all three programs, and tag that commit, such as `git tag v0.6.0`. To sign the Mac app with a Developer ID, build it with `MESMER_SIGN="Developer ID Application" ./make-app.sh`. Then have Apple check it with `notarytool`, and attach the result with `stapler`.
 
 `server.exe check` lists the PC's graphics cards and encoders and times them. `blood test` runs the tests. The encryption is checked against a published Noise test vector.
 
