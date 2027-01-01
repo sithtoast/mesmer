@@ -27,7 +27,7 @@ A program for Linux that shows and controls another computer, as `remote/viewer`
 - **PINs, passwords, keys pressed, copied text and names of copied files are never logged,** and never asked for in the chat. The user types them.
 - **Ask before** installing or downloading software, changing system or security settings, and anything that interrupts the desktop, such as another resolution, logging out or a restart.
 - **The user's own clipboard and screen are private.** Don't read the clipboard in tests, and take no screenshots of the desktop unless the user asks for it.
-- **The GitHub repository is private** and stays so unless the user says otherwise. Don't put addresses, names of computers or e-mail addresses in it. Commit with the address that GitHub makes for this, which ends in `users.noreply.github.com`.
+- **The GitHub repository is public** since 1 January 2027, so anyone can read what is pushed, on every branch. Don't put addresses, names of computers or e-mail addresses in it. Commit with the address that GitHub makes for this, which ends in `users.noreply.github.com`.
 - **Simple words,** in the app, the documents and the chat. Say what was checked and what wasn't.
 - **On hold:** testing controllers, and RDP.
 

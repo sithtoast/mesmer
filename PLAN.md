@@ -4,7 +4,7 @@ Updated 29 December 2026, for 0.10.0. Milestones 1 to 4 are built and in use on 
 
 **Name:** Mesmer since 27 December 2026, before that Blood Remote. What you see has the new name. The folder in Program Files, the service `BloodRemote`, the mouse driver, `~/.blood-remote` and the app's identifier `local.blood-remote.viewer` keep the old one, so that updates find the pairing.
 
-**Versions:** in git since 28 December 2026, in `~/Dev/mesmer` on the Mac. Since 30 December 2026 also in a private repository on GitHub, for the work on the Linux PC. The first commit is the state before version numbers. The release number is in `remote/core/version.blood`, and the build number is the number of commits. The [README](remote/README.md#which-version-is-it) has the rest.
+**Versions:** in git since 28 December 2026, in `~/Dev/mesmer` on the Mac. Since 30 December 2026 also on GitHub, for the work on the Linux PC, and public since 1 January 2027. The first commit is the state before version numbers. The release number is in `remote/core/version.blood`, and the build number is the number of commits. The [README](remote/README.md#which-version-is-it) has the rest.
 
 ## Goal
 
