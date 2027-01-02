@@ -17,7 +17,7 @@ const LONGEST: u64 = 80
 /// Such as "0.6.0 (12, a1b2c3d)".
 pub fn version() -> str { "$RELEASE ($BUILD)" }
 
-/// Such as "Built with Blood 0.0.22 and angiogram 0.3.1".
+/// Such as "Built with Blood 0.0.30 and angiogram 0.3.1".
 pub fn built_with() -> str { built(BLOOD, LIBRARIES) }
 
 fn built(blood: str, libraries: str) -> str { if libraries.is_empty() { "Built with $blood alone, without other libraries" } else { "Built with $blood and $libraries" } }

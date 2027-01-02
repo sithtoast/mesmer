@@ -38,7 +38,7 @@ Fedora 45, installed, with GNOME on Wayland. A Radeon RX 7900 XTX has the monito
 
 ## Building
 
-Blood is pinned to **0.0.22** in `remote/workspace.blood`. The [installer](https://github.com/anomalyco/blood) gets the newest one, and Blood then downloads the pinned one itself. It needs Clang 16 or newer. Moving to a newer Blood is a decision for both sides at once.
+Blood is pinned to **0.0.30** in `remote/workspace.blood`. The [installer](https://github.com/anomalyco/blood) gets the newest one, and Blood then downloads the pinned one itself. It needs Clang 16 or newer. Moving to a newer Blood is a decision for both sides at once.
 
 ```bash
 export PATH="$HOME/.blood/bin:$PATH"
@@ -49,7 +49,7 @@ blood test linux
 blood build linux.main --release -o mesmer
 ```
 
-`BLOOD_CC` in the README is only for building Linux programs on a Mac. Blood's reference for its library is in `~/.blood/toolchains/v0.0.22/share/skill`. The new package has to be added to `members` in `remote/workspace.blood`. `remote/stamp.sh` leaves out folders by name, so look at it when adding one.
+`BLOOD_CC` in the README is only for building Linux programs on a Mac. Blood's reference for its library is in `~/.blood/toolchains/v0.0.30/share/skill`. The new package has to be added to `members` in `remote/workspace.blood`. `remote/stamp.sh` leaves out folders by name, so look at it when adding one.
 
 Things about Blood that cost time here:
 

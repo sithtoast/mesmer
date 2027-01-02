@@ -2,6 +2,10 @@
 
 What's new in each version of Mesmer, newest first. 0.11.0 is the first that can be downloaded. Those before it were only built and used at home.
 
+## Unreleased
+
+- Built with Blood 0.0.30. The programs are about a fifth smaller, and work as before.
+
 ## 0.11.0 - 2027-01-01
 
 The first version to download: an app for the Mac, a server for Windows, and an early server for Linux.
