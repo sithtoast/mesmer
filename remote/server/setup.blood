@@ -1,19 +1,26 @@
 /// Installing, removing and pairing. All of it needs an administrator.
 namespace server
 
-/// What Windows shows in its list of services. The folder, the service and the driver keep their first name,
-/// Blood Remote, so that an update finds the pairing and the mouse of an earlier version.
+/// What Windows shows in its list of services.
 const TITLE: str = "Mesmer"
+/// The service up to 0.11.0, when this was still called Blood Remote. Its mouse driver keeps that name, as it would
+/// have to be installed anew.
+const OLD_NAME: str = "BloodRemote"
 
 /// Where the program lives. Only administrators can change files in Program Files, so no ordinary program
 /// can put itself in the service's place. Windows is asked for the folder, because environment variables
 /// can be changed by anyone.
-fn home() -> str needs { Sys, Media, std.Unsafe } fails { WinError } {
+fn home() -> str needs { Sys, Media, std.Unsafe } fails { WinError } { "${programs()?}\\Mesmer" }
+
+/// The same up to 0.11.0.
+fn old_home() -> str needs { Sys, Media, std.Unsafe } fails { WinError } { "${programs()?}\\Blood Remote" }
+
+fn programs() -> str needs { Sys, Media, std.Unsafe } fails { WinError } {
     let p: u64 = 0
     hr(Sys.known_folder(guid(0x905e63b6u32, 0xc1bfu16, 0x494eu16, 0xb29c65b732d3d21au64), 0, 0, mut p), "find Program Files")?
     let path = text_at(p, 1000)
     Media.free_list(p)
-    "$path\\Blood Remote"
+    path
 }
 
 /// The files with the PC's secret key and the paired Mac, next to the installed program.
@@ -90,7 +97,98 @@ fn stop_service(s: u64) needs { Sys, Svc } fails { WinError } {
     fail WinError { step: "stop the service", code: 0 }
 }
 
-/// Copy this program to Program Files and have it start with the PC. Also updates an earlier version.
+/// The folder for the keys, if it isn't there yet: full access for the system and administrators, nothing for anyone else.
+fn make_keys(keys: str) needs { std.sys.Fs, Sys, Rights, std.Unsafe } fails { WinError, std.sys.IoError } {
+    if std.sys.Fs.exists(keys)? { return }
+    let sa = Sys.calloc(3, 8)
+    defer Sys.free(sa)
+    std.ffi.MutPtr.from_raw<u64>(sa).write_at(0, 24)
+    std.ffi.MutPtr.from_raw<u64>(sa).write_at(1, rules("D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")?)
+    yes(Sys.make_folder(wide(keys), sa), "create the folder for the keys")?
+}
+
+/// What else the server keeps next to itself: its log, whether the mouse is installed, and what it still has to put back
+/// for the person at the PC.
+const KEPT: [str; 4] = ["log.txt", "mouse.txt", "silenced.txt", "zoom.txt"]
+
+/// Copy the pairing and the rest from the old folder. Our own key comes last: with it there, all of it is.
+fn bring(old: str, folder: str) needs { std.sys.Fs, Sys, Rights, std.Unsafe } fails { WinError, std.sys.IoError } {
+    make_keys(keys_in(folder))?
+    let all: Vec<str> = [f.clone() for f in KEPT]
+    all.push("keys\\mac.txt")
+    all.push("keys\\secret.key")
+    for f in all {
+        if !std.sys.Fs.exists("$old\\$f")? { std.sys.Fs.remove("$folder\\$f") ?? (); continue }
+        let b = std.sys.Fs.read("$old\\$f")?
+        std.sys.Fs.write("$folder\\$f", b)?
+        if std.sys.Fs.read("$folder\\$f")? != b { fail WinError { step: "copy $f to $folder", code: 0 } }
+    }
+}
+
+/// Whether a service that was just started keeps running for 15 seconds, and its program stays there. Windows Defender
+/// can take a few seconds before it removes a program.
+fn stays_up(s: u64, exe: str) -> bool needs { std.sys.Fs, Sys, Svc } {
+    let st = ServiceStatus { kind: 0, state: 0, accepts: 0, exit: 0, step: 0, checkpoint: 0, hint: 0 }
+    for i in 0..60u64 {
+        Sys.sleep(250)
+        if Svc.query(s, mut st) == 0 || !(std.sys.Fs.exists(exe) ?? false) { return false }
+        // 2: still starting
+        if st.state != RUNNING && !(st.state == 2 && i < 20) { return false }
+    }
+    st.state == RUNNING
+}
+
+/// Whether the old service is gone for good, by Windows' number for why it didn't start. Windows Defender takes both its
+/// program and the service away. 2 and 3: no such program, 225: taken for a virus, 1072: about to be deleted.
+fn is_gone(code: u32, there: bool) -> bool { !there || code == 2 || code == 3 || code == 225 || code == 1072 }
+
+test "an old service that Defender took away is told from one that just didn't start" {
+    for code in [2u32, 3, 225, 1072] { assert is_gone(code, true) }
+    assert is_gone(5, false) && !is_gone(5, true) && !is_gone(1053, true)
+}
+
+/// The move didn't work: take the new service and its copy of the keys away, and let the old one go on.
+fn go_back(m: u64, old: u64, folder: str, was: str) needs { std.sys.Stdio, std.sys.Fs, Sys, Svc } {
+    let s = Svc.open(m, wide(NAME), 0xF01FF)
+    if s != 0 {
+        stop_service(s) ?? ()
+        let _ = Svc.delete(s)
+        let _ = Svc.close(s)
+    }
+    for f in ["keys\\secret.key", "keys\\mac.txt"] { std.sys.Fs.remove("$folder\\$f") ?? () }
+    // 1056: it still runs
+    if Svc.start(old, 0, 0) != 0 { say("That didn't work, so the earlier version goes on as before, with its pairing."); return }
+    let code = Sys.last_error()
+    if code == 1056 { say("That didn't work, so the earlier version goes on as before, with its pairing."); return }
+    if is_gone(code, std.sys.Fs.exists("$was\\server.exe") ?? true) {
+        say("The earlier version is gone too, so Mesmer doesn't run now. Windows Defender may have removed it: see \"Protection history\" in Windows Security.")
+        say("The pairing is still in $was. Run the same command again to install this version with it.")
+    } else { say("The earlier version didn't start again (code ${code_text(code)}). Its files and pairing are still there. Restart the PC to start it.") }
+}
+
+/// Delete one of our files. The helpers may need a moment to let go of it.
+fn drop_file(file: str) -> bool needs { std.sys.Fs, Sys } {
+    for _ in 0..20 {
+        if !(std.sys.Fs.exists(file) ?? false) { return true }
+        std.sys.Fs.remove(file) ?? ()
+        if !(std.sys.Fs.exists(file) ?? false) { return true }
+        Sys.sleep(100)
+    }
+    false
+}
+
+/// Delete what we put in a folder, and the folder if nothing else is in it. False if something is left.
+fn clear_out(folder: str) -> bool needs { std.sys.Stdio, std.sys.Fs, Sys } {
+    let all: Vec<str> = [f.clone() for f in KEPT]
+    for f in ["keys\\secret.key", "keys\\mac.txt", "server.old", "server.exe"] { all.push(f.clone()) }
+    for f in PARTS { all.push("mouse\\$f") }
+    for f in all { if !drop_file("$folder\\$f") { say("Could not remove $folder\\$f") } }
+    for f in ["$folder\\keys", "$folder\\mouse", folder.clone()] { let _ = Sys.remove_folder(wide(f)) }
+    !(std.sys.Fs.exists(folder) ?? false)
+}
+
+/// Copy this program to Program Files and have it start with the PC. Also updates an earlier version, and moves one that
+/// was still called Blood Remote. That one is only removed once the new one runs.
 /// `options` are the maximum height and the bitrate, if given.
 pub fn install(options: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, Sys, Svc, Rights, Media, std.Unsafe }
     fails { WinError, std.sys.IoError, std.os.Errno } {
@@ -101,6 +199,11 @@ pub fn install(options: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Ran
     // 0xF01FF: every right
     let s = Svc.open(m, wide(NAME), 0xF01FF)
     if s != 0 { stop_service(s)? }
+    let old = Svc.open(m, wide(OLD_NAME), 0xF01FF)
+    defer { if old != 0 { let _ = Svc.close(old) } }
+    let was = old_home()?
+    errdefer { if old != 0 { go_back(m, old, folder, was) } }
+    if old != 0 { stop_service(old)? }
     let _ = Sys.make_folder(wide(folder), 0)
     let here = exe_path()?
     if here != exe {
@@ -119,15 +222,12 @@ pub fn install(options: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Ran
         }
         if !copied { fail WinError { step: "copy the program to $folder", code: Sys.last_error() } }
     }
-    // Full access for the system and administrators, nothing for anyone else
     let keys = keys_in(folder)
-    if !std.sys.Fs.exists(keys)? {
-        let sa = Sys.calloc(3, 8)
-        defer Sys.free(sa)
-        std.ffi.MutPtr.from_raw<u64>(sa).write_at(0, 24)
-        std.ffi.MutPtr.from_raw<u64>(sa).write_at(1, rules("D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")?)
-        yes(Sys.make_folder(wide(keys), sa), "create the folder for the keys")?
-    }
+    // While the old service is there, its pairing is the one in use
+    let has = std.sys.Fs.exists("${keys_in(was)}\\secret.key")?
+    let moved = has && (old != 0 || !std.sys.Fs.exists("$keys\\secret.key")?)
+    if moved { bring(was, folder)? }
+    make_keys(keys)?
     if !std.sys.Fs.exists("$keys\\secret.key")? { std.sys.write_text("$keys\\secret.key", remote.hex(std.sys.Random.bytes(32)?))? }
     let cmd = "\"$exe\" service"
     for o in options { cmd.push(" $o") }
@@ -139,6 +239,17 @@ pub fn install(options: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Ran
     defer { let _ = Svc.close(s) }
     describe(s)
     yes(Svc.start(s, 0, 0), "start the service")?
+    if old != 0 {
+        say("Checking for 15 seconds that it keeps running under its new name...")
+        if !stays_up(s, exe) { fail WinError { step: "keep the service running under its new name", code: 0 } }
+        // 1072: it's being deleted already, as Windows Defender does when it removes the program
+        if Svc.delete(old) == 0 && Sys.last_error() != 1072 { fail WinError { step: "remove the service with the old name", code: Sys.last_error() } }
+    }
+    if old != 0 || moved {
+        say("Moved from $was, with the pairing.")
+        if !clear_out(was) { say("Something is left in $was. This version doesn't need it.") }
+        say("If you made an exception for the old folder in Windows Defender, it doesn't cover the new one.")
+    }
     say("Installed in $folder, and running. It starts with the PC.")
     if !std.sys.Fs.exists("$keys\\mac.txt")? { say("Next, open Mesmer on the Mac, and run here:  server.exe pair MAC-ADDRESS...") }
 }
@@ -164,27 +275,22 @@ fn describe(s: u64) needs { Sys, Svc, std.Unsafe } {
 pub fn uninstall() needs { std.sys.Stdio, std.sys.Fs, Sys, Svc, Media, Dev, std.Unsafe } fails { WinError } {
     let m = manager()?
     defer { let _ = Svc.close(m) }
-    let s = Svc.open(m, wide(NAME), 0xF01FF)
-    if s == 0 { say("The service isn't installed.") } else {
+    let found = false
+    for name in [NAME, OLD_NAME] {
+        let s = Svc.open(m, wide(name), 0xF01FF)
+        if s == 0 { continue }
         defer { let _ = Svc.close(s) }
+        found = true
         stop_service(s)?
         yes(Svc.delete(s), "remove the service")?
-        say("The service is gone.")
     }
+    say(if found { "The service is gone." } else { "The service isn't installed." })
     let left = undo()?
     if left != "" { say("Windows still has $left for our own mouse. Restart the PC and run  server.exe mouse off") }
-    // The helpers may need a moment to let go of the program
-    let folder = home()?
-    for f in ["keys\\secret.key", "keys\\mac.txt", "log.txt", "server.exe"] {
-        for _ in 0..20 {
-            if !(std.sys.Fs.exists("$folder\\$f") ?? false) { break }
-            let gone = try { std.sys.Fs.remove("$folder\\$f")?; true } catch { std.sys.IoError { .. } => false }
-            if gone { break }
-            Sys.sleep(100)
-        }
-        if std.sys.Fs.exists("$folder\\$f") ?? false { say("Could not remove $folder\\$f") }
+    for folder in [home()?, old_home()?] {
+        if !clear_out(folder) { say("Something is left in $folder. You can delete that folder.") }
     }
-    say("The keys are gone too. What's left of $folder is empty and can be deleted.")
+    say("The keys are gone too.")
 }
 
 /// Show where the PC looks for the Mac, or change it. The service notices within a second or so.

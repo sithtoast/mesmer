@@ -27,6 +27,8 @@ pub extern service Sys {
     fn clock(@ptr mut t: [u16]) = "GetLocalTime";
     fn keep_awake(flags: u32) -> u32 = "SetThreadExecutionState";
     fn windows_folder(@ptr mut to: [u16], room: u32) -> u32 = "GetSystemWindowsDirectoryW";
+    /// Only if nothing is in it.
+    fn remove_folder(@ptr path: [u16]) -> i32 = "RemoveDirectoryW";
     fn copy_file(@ptr from: [u16], @ptr to: [u16], keep: i32) -> i32 = "CopyFileW";
     fn make_folder(@ptr path: [u16], security: u64) -> i32 = "CreateDirectoryW";
     fn known_folder(@ptr id: [u8], flags: u32, token: u64, mut out: u64) -> i32 = "SHGetKnownFolderPath";
