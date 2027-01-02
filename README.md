@@ -28,6 +28,7 @@ Download it under [Releases](https://github.com/sithtoast/mesmer/releases), or [
 
 - [**The guide**](remote/README.md): setting up, pairing, daily use, and how it's kept safe
 - [`remote`](remote): the source of all the programs
+- [`CHANGELOG.md`](CHANGELOG.md): what's new in each version
 - [`PLAN.md`](PLAN.md): notes from building it, with measurements
 - [`experiments`](experiments): small tests from before there was a program
 

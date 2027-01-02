@@ -29,6 +29,7 @@ A program for Linux that shows and controls another computer, as `remote/viewer`
 - **The user's own clipboard and screen are private.** Don't read the clipboard in tests, and take no screenshots of the desktop unless the user asks for it.
 - **The GitHub repository is public** since 1 January 2027, so anyone can read what is pushed, on every branch. Don't put addresses, names of computers or e-mail addresses in it. Commit with the address that GitHub makes for this, which ends in `users.noreply.github.com`.
 - **Simple words,** in the app, the documents and the chat. Say what was checked and what wasn't.
+- **Keep the [changelog](CHANGELOG.md) up:** whatever someone who uses Mesmer can notice gets a line under "Unreleased", in the same commit as the change.
 - **On hold:** testing controllers, and RDP.
 
 ## The PC
