@@ -334,7 +334,9 @@ BLOOD_CC=... BLOOD_CPU=generic blood build linux.main --release --target x86_64-
 
 `BLOOD_CC` is a script that runs clang with `--sysroot` and `-fuse-ld=lld` on a folder with Linux's C library, as Heparin's `docker/build` does.
 
-**A new release:** change the number in `core/version.blood`, commit, build all three programs, and tag that commit, such as `git tag v0.6.0`. To sign the Mac app with a Developer ID, build it with `MESMER_SIGN="Developer ID Application" ./make-app.sh`. Then have Apple check it with `notarytool`, and attach the result with `stapler`.
+**What changed** goes in the [changelog](../CHANGELOG.md), under "Unreleased" and in the same commit as the change. It's for the people who use Mesmer, so leave out what they can't notice.
+
+**A new release:** change the number in `core/version.blood`, give "Unreleased" in the changelog that number and the day, such as `## 0.11.0 - 2027-01-01`, commit, build all three programs, and tag that commit, such as `git tag v0.6.0`. To sign the Mac app with a Developer ID, build it with `MESMER_SIGN="Developer ID Application" ./make-app.sh`. Then have Apple check it with `notarytool`, and attach the result with `stapler`.
 
 `server.exe check` lists the PC's graphics cards and encoders and times them. `blood test` runs the tests. The encryption is checked against a published Noise test vector.
 
