@@ -138,8 +138,17 @@ fn stays_up(s: u64, exe: str) -> bool needs { std.sys.Fs, Sys, Svc } {
     st.state == RUNNING
 }
 
+/// Whether the old service is gone for good, by Windows' number for why it didn't start. Windows Defender takes both its
+/// program and the service away. 2 and 3: no such program, 225: taken for a virus, 1072: about to be deleted.
+fn is_gone(code: u32, there: bool) -> bool { !there || code == 2 || code == 3 || code == 225 || code == 1072 }
+
+test "an old service that Defender took away is told from one that just didn't start" {
+    for code in [2u32, 3, 225, 1072] { assert is_gone(code, true) }
+    assert is_gone(5, false) && !is_gone(5, true) && !is_gone(1053, true)
+}
+
 /// The move didn't work: take the new service and its copy of the keys away, and let the old one go on.
-fn go_back(m: u64, old: u64, folder: str) needs { std.sys.Stdio, std.sys.Fs, Sys, Svc } {
+fn go_back(m: u64, old: u64, folder: str, was: str) needs { std.sys.Stdio, std.sys.Fs, Sys, Svc } {
     let s = Svc.open(m, wide(NAME), 0xF01FF)
     if s != 0 {
         stop_service(s) ?? ()
@@ -148,8 +157,13 @@ fn go_back(m: u64, old: u64, folder: str) needs { std.sys.Stdio, std.sys.Fs, Sys
     }
     for f in ["keys\\secret.key", "keys\\mac.txt"] { std.sys.Fs.remove("$folder\\$f") ?? () }
     // 1056: it still runs
-    if Svc.start(old, 0, 0) != 0 || Sys.last_error() == 1056 { say("That didn't work, so the earlier version goes on as before, with its pairing.") }
-    else { say("The earlier version didn't start again (code ${code_text(Sys.last_error())}). Its files and pairing are still there. Restart the PC to start it.") }
+    if Svc.start(old, 0, 0) != 0 { say("That didn't work, so the earlier version goes on as before, with its pairing."); return }
+    let code = Sys.last_error()
+    if code == 1056 { say("That didn't work, so the earlier version goes on as before, with its pairing."); return }
+    if is_gone(code, std.sys.Fs.exists("$was\\server.exe") ?? true) {
+        say("The earlier version is gone too, so Mesmer doesn't run now. Windows Defender may have removed it: see \"Protection history\" in Windows Security.")
+        say("The pairing is still in $was. Run the same command again to install this version with it.")
+    } else { say("The earlier version didn't start again (code ${code_text(code)}). Its files and pairing are still there. Restart the PC to start it.") }
 }
 
 /// Delete one of our files. The helpers may need a moment to let go of it.
@@ -188,7 +202,7 @@ pub fn install(options: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Ran
     let old = Svc.open(m, wide(OLD_NAME), 0xF01FF)
     defer { if old != 0 { let _ = Svc.close(old) } }
     let was = old_home()?
-    errdefer { if old != 0 { go_back(m, old, folder) } }
+    errdefer { if old != 0 { go_back(m, old, folder, was) } }
     if old != 0 { stop_service(old)? }
     let _ = Sys.make_folder(wide(folder), 0)
     let here = exe_path()?
@@ -228,7 +242,8 @@ pub fn install(options: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Ran
     if old != 0 {
         say("Checking for 15 seconds that it keeps running under its new name...")
         if !stays_up(s, exe) { fail WinError { step: "keep the service running under its new name", code: 0 } }
-        yes(Svc.delete(old), "remove the service with the old name")?
+        // 1072: it's being deleted already, as Windows Defender does when it removes the program
+        if Svc.delete(old) == 0 && Sys.last_error() != 1072 { fail WinError { step: "remove the service with the old name", code: Sys.last_error() } }
     }
     if old != 0 || moved {
         say("Moved from $was, with the pairing.")
