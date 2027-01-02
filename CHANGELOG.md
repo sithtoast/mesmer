@@ -2,6 +2,13 @@
 
 What's new in each version of Mesmer, newest first. 0.11.0 is the first that can be downloaded. Those before it were only built and used at home.
 
+## Unreleased
+
+- On Windows, the folder in Program Files and the service are called Mesmer now, and no longer Blood Remote. `server.exe install` moves them and keeps the pairing. If the new service doesn't keep running, it goes back to the old one.
+  - Do this at the PC, as the connection ends meanwhile.
+  - An exclusion in Windows Defender for the old folder doesn't cover the new one.
+- `server.exe uninstall` also removes the empty folder, unless it was started from there.
+
 ## 0.11.0 - 2027-01-01
 
 The first version to download: an app for the Mac, a server for Windows, and an early server for Linux.
