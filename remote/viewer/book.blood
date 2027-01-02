@@ -40,7 +40,7 @@ pub fn Book.turn(mut b: Book, to: u64) needs { std.sys.Env, std.sys.Fs, Sys, App
 }
 
 /// What to run on the PC to pair it, once the server is installed there.
-fn command() -> str needs { std.sys.Net } { "& \"C:\\Program Files\\Blood Remote\\server.exe\" pair ${addresses()}" }
+fn command() -> str needs { std.sys.Net } { "& \"C:\\Program Files\\Mesmer\\server.exe\" pair ${addresses()}" }
 
 /// Show the list.
 pub fn Book.manage(mut b: Book) needs { Sys, App, Cf, Menu, Box, Art, Input, Kit, std.Unsafe } {

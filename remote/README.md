@@ -12,9 +12,15 @@ Open PowerShell with **Run as administrator**, in the folder with `server.exe`:
 .\server.exe install
 ```
 
-That copies it to `C:\Program Files\Blood Remote` and starts it as a service, now and whenever the PC starts. Run the same to update it. The folder, the service (`BloodRemote`) and the mouse driver keep the project's first name, Blood Remote, and so do the Mac's settings in `~/.blood-remote`. That way an update keeps your pairing. You can add a maximum height and a bitrate in Mbps, such as `install 1080 20`. The defaults are 1440 and 30. Pictures are never wider than 4096 pixels, because graphics cards tend to refuse more. If yours refuses that too, the server tries smaller ones.
+That copies it to `C:\Program Files\Mesmer` and starts it as a service, now and whenever the PC starts. Run the same to update it. That keeps your pairing. You can add a maximum height and a bitrate in Mbps, such as `install 1080 20`. The defaults are 1440 and 30. Pictures are never wider than 4096 pixels, because graphics cards tend to refuse more. If yours refuses that too, the server tries smaller ones.
 
-**Windows Defender may remove it,** calling it `Behavior:Win32/DefenseEvasion.A!ml`. That's a guess from its behavior: a new, unsigned program that installs a SYSTEM service. Whether to allow it is your decision. An exception means Defender no longer protects you from that file, even if it has a flaw. An exclusion for just `C:\Program Files\Blood Remote\server.exe` is narrower than "Allow on device", which allows that warning for every program.
+**Windows Defender may remove it,** calling it `Behavior:Win32/DefenseEvasion.A!ml`. That's a guess from its behavior: a new, unsigned program that installs a SYSTEM service. Whether to allow it is your decision. An exception means Defender no longer protects you from that file, even if it has a flaw. An exclusion for just `C:\Program Files\Mesmer\server.exe` is narrower than "Allow on device", which allows that warning for every program.
+
+**Coming from 0.11.0 or earlier,** when the folder and the service were still called Blood Remote? The same command moves them to the new name, with your pairing. It removes the old one only after the new one has kept running for 15 seconds, and goes back to it otherwise.
+
+- **Do this at the PC, not through Mesmer,** as the connection ends during the move.
+- **An exclusion in Windows Defender for the old folder** doesn't cover the new one. If you had one, decide about the new folder before the move. The old exclusion is no longer needed.
+- **The mouse driver** keeps its old name in Windows, and so do the Mac's settings in `~/.blood-remote`.
 
 ## Pair, once
 
@@ -59,7 +65,7 @@ The PC can look for the Mac at up to 8 addresses, such as one on your home netwo
 You don't have to pair again. The Mac's window shows its current addresses while it waits for the PC. In PowerShell opened with **Run as administrator**, on the PC:
 
 ```powershell
-& "C:\Program Files\Blood Remote\server.exe" addresses 192.168.1.20 100.101.102.103
+& "C:\Program Files\Mesmer\server.exe" addresses 192.168.1.20 100.101.102.103
 ```
 
 - **List the fastest first.** It gets a small head start, so at home the local network is used and not Tailscale.
@@ -288,7 +294,7 @@ Click the window to start. That first click only brings it to the front.
 - **The PC needs a screen** or a dummy plug, and must be awake.
 - **It shows the screen at the PC itself.** If you're connected with Windows' own Remote Desktop, that's the sign-in page, and signing in there ends the Remote Desktop connection. Your programs stay open.
 - **On Wi-Fi, the picture may stutter twice a second.** That's Apple's device link (AWDL) borrowing the radio. `sudo ifconfig awdl0 down` on the Mac stops it, along with AirDrop and Sidecar, until you run the same with `up`.
-- **Problems on the PC** are written to `C:\Program Files\Blood Remote\log.txt`. What you type or copy never is, nor the names of files.
+- **Problems on the PC** are written to `C:\Program Files\Mesmer\log.txt`. What you type or copy never is, nor the names of files.
 - **Remove it** with `.\server.exe uninstall`, from a copy outside Program Files. That deletes its keys too.
 - If Windows says that VCRUNTIME140.dll is missing, install Microsoft's [Visual C++ runtime (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 

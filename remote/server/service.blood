@@ -2,7 +2,7 @@
 /// session at the PC, and the network part with almost no rights. It does nothing else.
 namespace server
 
-pub const NAME: str = "BloodRemote"
+pub const NAME: str = "Mesmer"
 const STOPPED: u32 = 1
 const RUNNING: u32 = 4
 const OWN_PROCESS: u32 = 0x10

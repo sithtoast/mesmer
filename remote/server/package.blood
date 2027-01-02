@@ -29,6 +29,7 @@ Package {
             "GetLocalTime",
             "SetThreadExecutionState",
             "CopyFileW",
+            "RemoveDirectoryW",
             "CreateDirectoryW",
             "SHGetKnownFolderPath",
             "CreateEventW",
