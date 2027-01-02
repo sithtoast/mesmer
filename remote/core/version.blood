@@ -2,7 +2,7 @@
 namespace remote
 
 /// The version of both programs. Change it here only.
-pub const RELEASE: str = "0.11.0"
+pub const RELEASE: str = "0.12.0"
 /// `stamp.sh` puts the number of commits and the newest one here, in the copy that it makes.
 const BUILD: str = "test build"
 /// Also from there: which Blood built it, and the packages of others that are in it.

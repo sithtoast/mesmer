@@ -4,6 +4,10 @@ What's new in each version of Mesmer, newest first. 0.11.0 is the first that can
 
 ## Unreleased
 
+## 0.12.0 - 2027-01-02
+
+The Windows server takes the name Mesmer too.
+
 - On Windows, the folder in Program Files and the service are called Mesmer now, and no longer Blood Remote. `server.exe install` moves them and keeps the pairing. If the new service doesn't keep running, it goes back to the old one.
   - Do this at the PC, as the connection ends meanwhile.
   - An exclusion in Windows Defender for the old folder doesn't cover the new one.
