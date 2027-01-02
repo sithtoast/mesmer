@@ -8,6 +8,7 @@ What's new in each version of Mesmer, newest first. 0.11.0 is the first that can
   - Do this at the PC, as the connection ends meanwhile.
   - An exclusion in Windows Defender for the old folder doesn't cover the new one.
 - `server.exe uninstall` also removes the empty folder, unless it was started from there.
+- Built with Blood 0.0.30. The programs are about a fifth smaller, and work as before.
 
 ## 0.11.0 - 2027-01-01
 

@@ -1,5 +1,5 @@
 /// Remote desktop: servers for Windows and Linux, and a Mac viewer.
 Workspace {
     members: ["core", "server", "linux", "viewer", "mouse", "icon"]
-    toolchain: "0.0.22"
+    toolchain: "0.0.30"
 }
